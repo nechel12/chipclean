@@ -29,7 +29,7 @@ tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = "3"
-walkdir = "2.5"
+walkdir = "3.1"
 
 [dev-dependencies]
 tempfile = "3"
