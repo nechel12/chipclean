@@ -1,0 +1,83 @@
+name: Coverage
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'audit/rc-integration-*']
+    paths:
+      - 'src/**'
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - '.github/workflows/coverage.yml'
+      - '.github/scripts/coverage_summary.py'
+      - '.github/tests/test_coverage_summary.py'
+  pull_request:
+    paths:
+      - 'src/**'
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - '.github/workflows/coverage.yml'
+      - '.github/scripts/coverage_summary.py'
+      - '.github/tests/test_coverage_summary.py'
+permissions:
+  contents: read
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  coverage:
+    name: Native Windows Rust coverage
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install minimum supported Rust and LLVM coverage tools
+        run: rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
+      - name: Fetch verified cargo-llvm-cov
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:RUNNER_TEMP 'coverage-tools'
+          New-Item -ItemType Directory -Path $bin | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP 'cargo-llvm-cov-v0.9.4.zip'
+          Invoke-WebRequest -Uri 'https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-pc-windows-msvc.zip' -OutFile $zip -MaximumRetryCount 3
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne 'dd6d75f0819ff6249a023d01d346fd82abe945ecee5157081ac6b326de6449e2') { throw 'cargo-llvm-cov archive hash mismatch' }
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entries = @($archive.Entries | Where-Object Name -ceq 'cargo-llvm-cov.exe')
+            if ($entries.Count -ne 1) { throw 'Expected one cargo-llvm-cov.exe in the archive' }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], (Join-Path $bin 'cargo-llvm-cov.exe'))
+          } finally { $archive.Dispose() }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
+      - name: Test coverage reporting fixtures
+        run: python -m unittest discover -s .github/tests -p test_coverage_summary.py -v
+      - name: Run the ordinary test suite with LLVM coverage
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path coverage | Out-Null
+          rustc +1.95.0 --version --verbose | Set-Content -Encoding utf8 coverage/toolchain.txt
+          if ($LASTEXITCODE -ne 0) { throw 'rustc version check failed' }
+          cargo +1.95.0 llvm-cov --version
+          if ($LASTEXITCODE -ne 0) { throw 'cargo-llvm-cov version check failed' }
+          cargo +1.95.0 llvm-cov --locked --target x86_64-pc-windows-msvc --no-cfg-coverage --json --summary-only --output-path coverage/llvm-cov.json
+          if ($LASTEXITCODE -ne 0) { throw 'Instrumented tests or coverage collection failed' }
+      - name: Summarize measured coverage
+        shell: pwsh
+        run: |
+          python -I .github/scripts/coverage_summary.py coverage/llvm-cov.json --root . --commit $env:GITHUB_SHA --output coverage/summary.md
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to summarize native coverage' }
+          Get-Content -LiteralPath coverage/summary.md -Raw | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-rust-coverage
+          path: |
+            coverage/toolchain.txt
+            coverage/llvm-cov.json
+            coverage/summary.md
+          if-no-files-found: error
+          retention-days: 7
