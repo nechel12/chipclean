@@ -311,7 +311,7 @@ fn inspect_backup_at(root: &Path, path: &Path) -> Result<RegistryBackup> {
     if backup.cleanup_only {
         bail!(reg_file::cleanup_backup_notice());
     }
-    let preview = registry_import::preview(path)?;
+    let preview = registry_import::preview_at(path, root)?;
     if preview.cleanup_candidate_backup {
         bail!(reg_file::cleanup_backup_notice());
     }
@@ -374,7 +374,7 @@ fn restore_registry_at(backup: &RegistryBackup, backups_root: &Path) -> Result<R
     let Some(expected_hash) = backup.hash else {
         bail!("Перед восстановлением требуется полный предпросмотр.");
     };
-    let preview = registry_import::preview(&backup.path)?;
+    let preview = registry_import::preview_at(&backup.path, backups_root)?;
     if preview.cleanup_candidate_backup {
         bail!(reg_file::cleanup_backup_notice());
     }
@@ -720,7 +720,8 @@ mod tests {
                     .to_string(),
                 reg_file::cleanup_backup_notice()
             );
-            let mut preview = registry_import::preview(&file).unwrap();
+            let mut preview = registry_import::preview_at(&file, root.path()).unwrap();
+            assert!(preview.cleanup_candidate_backup);
             item.cleanup_only = false;
             item.hash = Some(preview.hash);
             item.view = preview.provenance;
@@ -733,22 +734,44 @@ mod tests {
             // Clear all AST keys before direct calls: a test failure must
             // never result in a registry open, create, or value mutation.
             preview.keys.clear();
+            // The core must reject even if a stale/forged UI preview says
+            // this is not cleanup data. Its real file hash remains current.
+            preview.cleanup_candidate_backup = false;
             assert_eq!(
                 registry_import::restore_existing_at(&preview, root.path())
                     .unwrap_err()
                     .to_string(),
                 reg_file::cleanup_backup_notice()
             );
-            if preview.cleanup_candidate_backup {
-                assert_eq!(
-                    registry_import::import_at(&preview, root.path())
-                        .unwrap_err()
-                        .to_string(),
-                    reg_file::cleanup_backup_notice()
-                );
-            }
+            assert_eq!(
+                registry_import::import_at(&preview, root.path())
+                    .unwrap_err()
+                    .to_string(),
+                reg_file::cleanup_backup_notice()
+            );
             assert_eq!(fs::read(&file).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn unrelated_external_numbered_reg_remains_a_manual_preview() {
+        // An external numbered name is ambiguous, not proof this is a
+        // cleanup copy. It can reach explicit import confirmation. Empty
+        // AST ensures this test can never access the registry.
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let file = other.path().join("001-unrelated.reg");
+        let text = "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\ChipCleanTestNeverOpened]\r\n";
+        fs::write(&file, text).unwrap();
+        let mut preview = registry_import::preview_at(&file, root.path()).unwrap();
+        assert!(!preview.cleanup_candidate_backup);
+        preview.keys.clear();
+        assert_eq!(
+            registry_import::import_at(&preview, root.path())
+                .unwrap_err()
+                .to_string(),
+            "Предпросмотр не содержит разделов"
+        );
     }
 
     #[test]

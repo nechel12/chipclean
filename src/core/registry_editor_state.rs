@@ -892,11 +892,17 @@ impl EditorState {
             }
             return;
         }
-        if preview.deleted_value_count() > 0 && !self.import_ack {
+        if (preview.deleted_value_count() > 0
+            || crate::core::reg_file::legacy_cleanup_filename(&preview.path))
+            && !self.import_ack
+        {
             if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
                 *error = Some(
-                    "Отметьте подтверждение удаления разделов и значений перед импортом."
-                        .to_owned(),
+                    crate::i18n::tr(
+                        "Подтвердите явный импорт и возможную перезапись или удаление значений.",
+                        "Confirm explicit import and possible overwrite or deletion of values.",
+                    )
+                    .to_owned(),
                 );
             }
             return;

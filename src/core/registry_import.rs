@@ -1,5 +1,4 @@
 use std::{
-    fs,
     io::Read,
     path::{Path, PathBuf},
 };
@@ -118,28 +117,57 @@ pub(crate) fn pin_local_file(path: &Path) -> Result<crate::core::path_guard::Gua
     Ok(pinned)
 }
 
-pub fn preview(path: &Path) -> Result<ImportPreview> {
-    let pinned = pin_local_file(path)
-        .with_context(|| format!("не удалось безопасно открыть {}", path.display()))?;
+/// Read from the same immutable, no-follow handle used for provenance and
+/// scope checks. No path reopen; cap memory independently of reported size.
+fn read_pinned_contents(pinned: &crate::core::path_guard::GuardedPath) -> Result<Vec<u8>> {
     let metadata = pinned.metadata()?;
-    if !metadata.is_file() {
-        bail!("Выбранный путь не является файлом");
-    }
-    if metadata.len() > MAX_FILE_BYTES {
+    if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         bail!(
-            "Файл больше {} МБ; импорт через интерфейс ограничен",
+            "Файл больше {} МБ или недоступен; импорт ограничен",
             MAX_FILE_BYTES / 1024 / 1024
         );
     }
-
     let mut bytes = Vec::new();
-    fs::File::open(path)
-        .with_context(|| format!("не удалось прочитать {}", path.display()))?
+    pinned
+        .file()
         .take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_FILE_BYTES || bytes.len() as u64 != metadata.len() {
         bail!("размер файла изменился или превышает лимит");
     }
+    Ok(bytes)
+}
+
+/// Compare held file/ancestor identities, not case-sensitive path strings.
+/// A missing backup root cannot contain an existing file. Any other
+/// uncertainty fails closed for ambiguous numbered filenames.
+fn is_numbered_backup_in_store(
+    path: &Path,
+    pinned: &crate::core::path_guard::GuardedPath,
+    backups_root: &Path,
+) -> Result<bool> {
+    if !reg_file::legacy_cleanup_filename(path) {
+        return Ok(false);
+    }
+    let root = match crate::core::path_guard::GuardedPath::pin(backups_root) {
+        Ok(root) => root,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).context("Не удалось определить происхождение .reg-копии."),
+    };
+    if !root.metadata()?.is_dir() {
+        bail!("Каталог бэкапов недоступен.");
+    }
+    Ok(pinned.within_root(root.identity()?)?)
+}
+
+pub fn preview(path: &Path) -> Result<ImportPreview> {
+    preview_at(path, &config::backups_dir())
+}
+
+pub(crate) fn preview_at(path: &Path, backups_root: &Path) -> Result<ImportPreview> {
+    let pinned = pin_local_file(path)
+        .with_context(|| format!("не удалось безопасно открыть {}", path.display()))?;
+    let bytes = read_pinned_contents(&pinned)?;
     let encoding = if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         "UTF-16"
     } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -149,8 +177,9 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
     };
     let text = reg_file::decode_text_checked(&bytes)?;
     let provenance = parse_view_provenance(&text)?;
-    let cleanup_candidate_backup =
-        reg_file::cleanup_candidate_path(path) || reg_file::cleanup_candidate_text(&text);
+    let cleanup_candidate_backup = reg_file::cleanup_candidate_path(path)
+        || reg_file::cleanup_candidate_text(&text)
+        || is_numbered_backup_in_store(path, &pinned, backups_root)?;
     let view = provenance.unwrap_or_else(|| registry_editor::current_view().concrete());
     if !text
         .lines()
@@ -245,7 +274,7 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
     Ok(ImportPreview {
         path: path.to_path_buf(),
         file_name,
-        size: metadata.len(),
+        size: bytes.len() as u64,
         encoding,
         hash: hash::sha256_bytes(&bytes),
         view,
@@ -560,6 +589,24 @@ fn import_at_view(
         bail!(reg_file::cleanup_backup_notice());
     }
     let _mutation = registry_editor::mutation_guard()?;
+
+    // Pin and re-read the exact bytes that authorize this operation. Do not
+    // trust a stale/forged preview flag, even if its digest is current.
+    let pinned = pin_local_file(&preview.path)?;
+    if is_numbered_backup_in_store(&preview.path, &pinned, backups_root)? {
+        bail!(reg_file::cleanup_backup_notice());
+    }
+    let bytes = read_pinned_contents(&pinned)?;
+    if bytes.len() as u64 != preview.size || hash::sha256_bytes(&bytes) != preview.hash {
+        bail!("Файл изменился после предпросмотра; выберите его заново");
+    }
+    let text = reg_file::decode_text_checked(&bytes)?;
+    if reg_file::cleanup_candidate_text(&text) {
+        bail!(reg_file::cleanup_backup_notice());
+    }
+    drop(text);
+    drop(bytes);
+
     if preview.keys.is_empty() {
         bail!("Предпросмотр не содержит разделов");
     }
@@ -570,22 +617,10 @@ fn import_at_view(
             preview.skipped_values
         );
     }
-
     if preview.keys.iter().any(|key| key.delete) {
         bail!(
             "Импорт с удалением целых разделов отключён: нельзя гарантировать восстановление прав доступа."
         );
-    }
-    // Pin the file and every ancestor before reading or hashing. A reparse
-    // path or concurrent writer cannot retarget the elevated import.
-    let pinned = pin_local_file(&preview.path)?;
-    let metadata = pinned.metadata()?;
-    if !metadata.is_file() || metadata.len() != preview.size || metadata.len() > MAX_FILE_BYTES {
-        bail!("Размер файла изменился после предпросмотра; выберите его заново");
-    }
-    let current_hash = hash::sha256_file(&preview.path)?;
-    if current_hash != preview.hash {
-        bail!("Файл изменился после предпросмотра; выберите его заново");
     }
 
     let stamp = crate::core::unique_stamp();
@@ -787,6 +822,7 @@ fn journal(event: serde_json::Value) {
 mod tests {
     use super::*;
     use crate::core::registry_editor::{EditorHive, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD};
+    use std::fs;
     use windows_registry::CURRENT_USER;
 
     #[test]

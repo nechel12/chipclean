@@ -1052,6 +1052,14 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                         if preview.cleanup_candidate_backup {
                             widgets::inline_hint(ui, ph::WARNING, crate::core::reg_file::cleanup_backup_notice(), WARNING);
                         }
+                        let ambiguous_name = crate::core::reg_file::legacy_cleanup_filename(&preview.path)
+                            && !preview.cleanup_candidate_backup;
+                        if ambiguous_name {
+                            widgets::inline_hint(ui, ph::WARNING, crate::i18n::tr(
+                                "Имя похоже на копию очистки. Импортируйте только независимый .reg-файл после проверки значений.",
+                                "This filename resembles a cleanup copy. Import only an unrelated .reg after reviewing its values."
+                            ), WARNING);
+                        }
                         if preview.delete_count() > 0 || preview.deleted_value_count() > 0 {
                             ui.add_space(4.0);
                             widgets::inline_hint(
@@ -1064,10 +1072,15 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 ),
                                 WARNING,
                             );
+                        }
+                        if ambiguous_name || preview.delete_count() > 0 || preview.deleted_value_count() > 0 {
                             ui.add_space(6.0);
                             ui.add(egui::Checkbox::new(
                                 &mut state.import_ack,
-                                "Подтверждаю удаление этих разделов и значений при импорте.",
+                                crate::i18n::tr(
+                                    "Подтверждаю явный импорт и возможную перезапись или удаление значений.",
+                                    "Confirm explicit import and possible overwrite or deletion of values."
+                                ),
                             ));
                         }
                         if preview.skipped_keys > 0 || preview.skipped_values > 0 {
@@ -1169,7 +1182,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 );
                             });
                         } else {
-                            let needs_ack = preview.delete_count() > 0
+                            let needs_ack = ambiguous_name || preview.delete_count() > 0
                                 || preview.deleted_value_count() > 0;
                             let ready = !preview.cleanup_candidate_backup
                                 && preview.delete_count() == 0
