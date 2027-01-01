@@ -54,6 +54,7 @@ pub struct TracesState {
     pub selected: BTreeSet<TraceCategoryId>,
     pub scanned_categories: BTreeSet<TraceCategoryId>,
     pub entries: Vec<TraceEntry>,
+    pub selected_rows: BTreeSet<usize>,
     pub quarantined: Vec<QuarantinedTrace>,
     pub scan: TraceScanState,
     pub pending_action: Option<TraceAction>,
@@ -81,6 +82,7 @@ impl TracesState {
             selected,
             scanned_categories: BTreeSet::new(),
             entries: Vec::new(),
+            selected_rows: BTreeSet::new(),
             quarantined: Vec::new(),
             scan: TraceScanState::Idle,
             pending_action: None,
@@ -103,11 +105,12 @@ impl TracesState {
     }
 
     pub fn start_scan(&mut self) {
-        if self.is_scanning() || self.selected.is_empty() {
+        if self.is_scanning() || self.is_mutating() || self.selected.is_empty() {
             return;
         }
 
         self.entries.clear();
+        self.selected_rows.clear();
         self.scanned_categories = self.selected.clone();
         self.pending_action = None;
         self.confirm_ack = false;
@@ -146,7 +149,7 @@ impl TracesState {
         self.focus_program = Some(program.to_owned());
         self.message = Some(Message {
             text: format!(
-                "Проверка следов после удаления «{program}». Дождитесь завершения деинсталлятора; отметьте оставшиеся папки и ярлыки."
+                "Общая диагностика после деинсталляции «{program}». Принадлежность найденных объектов программе не установлена; удаление отключено."
             ),
             is_error: false,
         });
@@ -164,6 +167,18 @@ impl TracesState {
             self.rx = None;
             self.handle = None;
         }
+        self.cancel_action();
+        self.start_scan();
+    }
+
+    /// The user explicitly initiates an independent scan outside the diagnostic context.
+    pub fn start_independent_scan(&mut self) {
+        if self.is_scanning() || self.is_mutating() {
+            return;
+        }
+        self.focus_program = None;
+        self.entries.clear();
+        self.selected_rows.clear();
         self.start_scan();
     }
 
@@ -184,19 +199,23 @@ impl TracesState {
     }
 
     pub fn can_process(&self) -> bool {
-        !self.is_scanning()
+        self.focus_program.is_none()
+            && matches!(
+                self.scan,
+                TraceScanState::Done {
+                    cancelled: false,
+                    ..
+                }
+            )
             && !self.is_mutating()
-            && !self.entries.is_empty()
             && self.selected == self.scanned_categories
-            && self
-                .entries
-                .iter()
-                .any(|entry| self.selected.contains(&entry.category))
+            && !self.selected_entries().is_empty()
     }
 
     pub fn selected_entries(&self) -> Vec<TraceEntry> {
-        self.entries
+        self.selected_rows
             .iter()
+            .filter_map(|index| self.entries.get(*index))
             .filter(|entry| self.selected.contains(&entry.category))
             .cloned()
             .collect()
@@ -233,7 +252,8 @@ impl TracesState {
         let Some(action) = self.pending_action else {
             return;
         };
-        if self.is_mutating() {
+        if !self.can_process() {
+            self.cancel_action();
             return;
         }
 
@@ -275,7 +295,7 @@ impl TracesState {
     }
 
     pub fn restore(&mut self, index: usize) {
-        if self.is_mutating() {
+        if self.focus_program.is_some() || self.is_mutating() {
             return;
         }
         let Some(entry) = self.quarantined.get(index).cloned() else {
@@ -399,5 +419,48 @@ impl Drop for TracesState {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diagnostic_and_cancelled_scans_cannot_mutate() {
+        let mut state = TracesState::new();
+        state.scanned_categories = state.selected.clone();
+        let sample = TraceEntry {
+            category: TraceCategoryId::BrokenShortcuts,
+            title: "Test shortcut".to_owned(),
+            detail: String::new(),
+            path: "example.lnk".into(),
+            kind: traces::TraceKind::Shortcut {
+                target: "missing.exe".into(),
+            },
+        };
+        state.entries.extend([sample.clone(), sample]);
+        state.scan = TraceScanState::Done {
+            findings: 2,
+            elapsed: Duration::ZERO,
+            cancelled: false,
+        };
+        assert!(!state.can_process()); // Nothing is selected by default.
+        state.selected_rows.insert(0);
+        assert!(state.can_process());
+        assert_eq!(state.selected_entries().len(), 1);
+        state.focus_program = Some("Example".to_owned());
+        state.scan = TraceScanState::Done {
+            findings: 1,
+            elapsed: Duration::ZERO,
+            cancelled: false,
+        };
+        assert!(!state.can_process());
+        state.focus_program = None;
+        state.scan = TraceScanState::Done {
+            findings: 1,
+            elapsed: Duration::ZERO,
+            cancelled: true,
+        };
+        assert!(!state.can_process());
     }
 }

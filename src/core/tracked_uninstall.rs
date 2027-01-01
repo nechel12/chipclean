@@ -2,9 +2,10 @@
 //!
 //! Перед запуском штатного деинсталлятора программа сохраняет список ключей
 //! в `HKCU\Software` и `HKLM\Software` (2 уровня). После завершения удаления
-//! список сканируется снова — исчезнувшие ключи предлагаются к очистке.
+//! сравниваются только подтверждённо отсутствующие ключи. Это диагностика,
+//! не доказательство принадлежности программе и не инструкция по удалению.
 
-use anyhow::{Context, Result};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
 /// Запись снимка: куст + относительный путь к ключу.
@@ -53,34 +54,40 @@ fn collect(
     }
 }
 
-/// Возвращает ключи из снимка, которые исчезли (были удалены).
+/// Only explicit NotFound indicates removal. Access denied is unknown.
 pub fn diff_removed(before: &[RegistrySnapshotEntry]) -> Vec<RegistrySnapshotEntry> {
     before
         .iter()
-        .filter(|entry| !entry_exists(entry))
+        .filter(|entry| {
+            let result = match entry.hive {
+                "HKCU" => CURRENT_USER.open(&entry.path),
+                "HKLM" => LOCAL_MACHINE.open(&entry.path),
+                _ => return false,
+            };
+            result.is_err_and(|err| is_missing(err.code().0))
+        })
         .cloned()
         .collect()
 }
 
-fn entry_exists(entry: &RegistrySnapshotEntry) -> bool {
-    match entry.hive {
-        "HKCU" => CURRENT_USER.open(&entry.path).is_ok(),
-        _ => LOCAL_MACHINE.open(&entry.path).is_ok(),
-    }
-}
-
-/// Удаляет ключ (вместе с поддеревом).
-pub fn remove_entry(entry: &RegistrySnapshotEntry) -> Result<()> {
-    match entry.hive {
-        "HKCU" => CURRENT_USER.remove_tree(&entry.path),
-        _ => LOCAL_MACHINE.remove_tree(&entry.path),
-    }
-    .with_context(|| format!("не удалось удалить ключ {}", entry.display()))
+fn is_missing(code: i32) -> bool {
+    code == ERROR_FILE_NOT_FOUND.to_hresult().0 || code == ERROR_PATH_NOT_FOUND.to_hresult().0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_not_found_is_removal() {
+        assert!(is_missing(ERROR_FILE_NOT_FOUND.to_hresult().0));
+        assert!(is_missing(ERROR_PATH_NOT_FOUND.to_hresult().0));
+        assert!(!is_missing(
+            windows::Win32::Foundation::ERROR_ACCESS_DENIED
+                .to_hresult()
+                .0
+        ));
+    }
 
     #[test]
     fn capture_finds_software_roots() {

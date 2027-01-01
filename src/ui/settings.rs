@@ -252,57 +252,27 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
         });
 
         ui.add_space(8.0);
-        let registered = crate::core::schedule::is_registered();
-        let startup_registered = crate::core::schedule::is_startup_check_registered();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if registered {
-                    "Задача создана"
-                } else {
-                    "Задача не создана"
-                })
-                .font(font(9.5))
-                .color(TEXT_DIM),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::badge(
-                    ui,
-                    if registered {
-                        "Активна"
-                    } else {
-                        "Выключена"
-                    },
-                    if registered { SUCCESS } else { TEXT_DIM },
-                );
+        for (label, status) in [
+            ("Ежедневная задача", crate::core::schedule::is_registered()),
+            ("Задача при входе", crate::core::schedule::is_startup_check_registered()),
+        ] {
+            let (status, color) = match status {
+                Ok(Some(true)) => ("Активна", SUCCESS),
+                Ok(Some(false)) => ("Выключена в планировщике", TEXT_DIM),
+                Ok(None) => ("Не создана", TEXT_DIM),
+                Err(err) => {
+                    tracing::debug!(%err, "could not read scheduled task");
+                    ("Неизвестно", WARNING)
+                }
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).font(font(9.5)).color(TEXT_DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    widgets::badge(ui, status, color);
+                });
             });
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if startup_registered {
-                    "Задача проверки при входе создана"
-                } else {
-                    "Задача проверки при входе не создана"
-                })
-                .font(font(9.5))
-                .color(TEXT_DIM),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::badge(
-                    ui,
-                    if startup_registered {
-                        "Активна"
-                    } else {
-                        "Выключена"
-                    },
-                    if startup_registered {
-                        SUCCESS
-                    } else {
-                        TEXT_DIM
-                    },
-                );
-            });
-        });
+            ui.add_space(4.0);
+        }
         ui.add_space(6.0);
         ui.label(
             RichText::new(

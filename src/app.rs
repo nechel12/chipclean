@@ -125,6 +125,12 @@ impl ChipCleanApp {
             elevated: win::elevation::is_elevated(),
             toast: None,
         };
+        if app.elevated
+            && let Err(err) = crate::core::schedule::migrate_legacy(&app.settings)
+        {
+            tracing::warn!(%err, "could not migrate scheduled tasks");
+            app.toast("Не удалось убрать старую задачу с повышенными правами; проверьте настройки");
+        }
         app.handle_preview_reg_arg();
         app
     }
@@ -294,12 +300,18 @@ impl eframe::App for ChipCleanApp {
                 Page::Help => ui::help::show(ui),
             });
 
-        if self.settings != settings_before
-            && let Err(err) = config::save(&self.settings)
-        {
-            tracing::warn!(%err, "failed to save settings");
-            self.toast("Не удалось сохранить настройки");
-        }
+        let settings_saved = if self.settings != settings_before {
+            match config::save(&self.settings) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(%err, "failed to save settings");
+                    self.toast("Не удалось сохранить настройки");
+                    false
+                }
+            }
+        } else {
+            true
+        };
 
         // Синхронизация языка интерфейса.
         if self.settings.lang != settings_before.lang {
@@ -312,6 +324,7 @@ impl eframe::App for ChipCleanApp {
             || self.settings.background_cleanup_hour != settings_before.background_cleanup_hour
             || self.settings.background_cleanup_minute != settings_before.background_cleanup_minute;
         if schedule_changed
+            && (settings_saved || !self.settings.background_cleanup_enabled)
             && let Err(err) = crate::core::schedule::apply_enabled(
                 self.settings.background_cleanup_enabled,
                 self.settings.background_cleanup_hour,
@@ -325,6 +338,7 @@ impl eframe::App for ChipCleanApp {
         let startup_check_changed =
             self.settings.startup_check_enabled != settings_before.startup_check_enabled;
         if startup_check_changed
+            && (settings_saved || !self.settings.startup_check_enabled)
             && let Err(err) = crate::core::schedule::apply_startup_check_enabled(
                 self.settings.startup_check_enabled,
             )

@@ -1,4 +1,4 @@
-use std::{path::PathBuf, process::Command};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -186,45 +186,13 @@ pub fn launch_program(entry: &ProgramEntry) -> Result<String> {
         bail!("Штатный деинсталлятор не найден.");
     };
 
-    if entry.source == ProgramSource::CurrentUser {
-        // HKCU is user-writable. Running its command from the elevated process
-        // would be a UAC bypass; use the interactive shell token instead.
-        let command_line = command_line(command)?;
-        crate::win::unelevated::launch(&command_line).with_context(|| {
-            format!(
-                "не удалось запустить пользовательский деинсталлятор в обычном (не elevated) процессе: {command_line}"
-            )
-        })?;
-    } else {
-        match command {
-            ProgramCommand::Msi { product_code } => {
-                Command::new("msiexec.exe")
-                    .arg("/X")
-                    .arg(product_code)
-                    .spawn()
-                    .context("не удалось запустить msiexec.exe")?;
-            }
-            ProgramCommand::Command {
-                executable,
-                arguments,
-            } => {
-                let lower = executable.to_ascii_lowercase();
-                if lower.ends_with(".bat") || lower.ends_with(".cmd") {
-                    Command::new("cmd.exe")
-                        .arg("/C")
-                        .arg(executable)
-                        .args(arguments)
-                        .spawn()
-                        .context("не удалось запустить командный деинсталлятор")?;
-                } else {
-                    Command::new(executable)
-                        .args(arguments)
-                        .spawn()
-                        .with_context(|| format!("не удалось запустить {executable}"))?;
-                }
-            }
-        }
-    }
+    // Do not inherit ChipClean's elevated token for either per-user or machine
+    // uninstall records. Installers requiring elevation must request it normally,
+    // or be opened from Windows Settings by the user.
+    let (application, command_line) = prepare_launch(command)?;
+    crate::win::unelevated::launch(&application, &command_line).context(
+        "Не удалось запустить деинсталлятор с правами пользователя; если приложению нужны права администратора, воспользуйтесь настройками Windows."
+    )?;
 
     journal(json!({
         "ts": chrono::Utc::now().to_rfc3339(),
@@ -247,31 +215,74 @@ fn is_one(key: &windows_registry::Key, name: &str) -> bool {
             .is_some_and(|value| value.trim() == "1")
 }
 
-fn command_line(command: &ProgramCommand) -> Result<String> {
-    Ok(match command {
-        ProgramCommand::Msi { product_code } => format!("msiexec.exe /X {product_code}"),
+fn valid_product_code(code: &str) -> bool {
+    code.len() == 38
+        && code.starts_with('{')
+        && code.ends_with('}')
+        && code.as_bytes()[1..37]
+            .iter()
+            .enumerate()
+            .all(|(index, ch)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    *ch == b'-'
+                } else {
+                    ch.is_ascii_hexdigit()
+                }
+            })
+}
+
+fn resolve_executable(executable: &str) -> Result<PathBuf> {
+    let path = Path::new(executable);
+    let extension = path
+        .extension()
+        .and_then(|part| part.to_str())
+        .unwrap_or("");
+    if !extension.eq_ignore_ascii_case("exe") {
+        bail!(
+            "Запуск скриптов и других типов деинсталляторов из ChipClean отключён; используйте настройки Windows."
+        );
+    }
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    // Only known system executables can be resolved without an absolute path.
+    if executable.eq_ignore_ascii_case("msiexec.exe")
+        || executable.eq_ignore_ascii_case("rundll32.exe")
+    {
+        let system =
+            crate::win::paths::windows_dir().context("не найден системный каталог Windows")?;
+        return Ok(system.join("System32").join(executable));
+    }
+    bail!("Путь к деинсталлятору должен быть абсолютным.");
+}
+
+fn prepare_launch(command: &ProgramCommand) -> Result<(PathBuf, String)> {
+    let (application, arguments) = match command {
+        ProgramCommand::Msi { product_code } => {
+            if !valid_product_code(product_code) {
+                bail!("Неверный код продукта MSI.");
+            }
+            (
+                resolve_executable("msiexec.exe")?,
+                vec!["/X".to_owned(), product_code.clone()],
+            )
+        }
         ProgramCommand::Command {
             executable,
             arguments,
-        } => {
-            let lower = executable.to_ascii_lowercase();
-            if lower.ends_with(".bat") || lower.ends_with(".cmd") {
-                let mut line = format!("cmd.exe /C {}", crate::win::quote_arg(executable));
-                for argument in arguments {
-                    line.push(' ');
-                    line.push_str(&crate::win::quote_arg(argument));
-                }
-                line
-            } else {
-                let mut line = crate::win::quote_arg(executable);
-                for argument in arguments {
-                    line.push(' ');
-                    line.push_str(&crate::win::quote_arg(argument));
-                }
-                line
-            }
-        }
-    })
+        } => (resolve_executable(executable)?, arguments.clone()),
+    };
+    let command_line = executable_line(&application, &arguments);
+    Ok((application, command_line))
+}
+
+fn executable_line(application: &Path, arguments: &[String]) -> String {
+    let mut result = crate::win::quote_arg(&application.to_string_lossy());
+    for argument in arguments {
+        result.push(' ');
+        result.push_str(&crate::win::quote_arg(argument));
+    }
+    result
 }
 
 fn build_program_command(
@@ -460,9 +471,17 @@ mod tests {
             arguments: vec!["/S".to_owned()],
         };
         assert_eq!(
-            command_line(&command).unwrap(),
+            prepare_launch(&command).unwrap().1,
             r#""C:\Program Files\App\uninstall.exe" /S"#
         );
+    }
+
+    #[test]
+    fn refuses_ambiguous_uninstall_launches() {
+        assert!(resolve_executable("uninstall.exe").is_err());
+        assert!(resolve_executable(r"C:\Folder\uninstall.cmd").is_err());
+        assert!(valid_product_code("{11111111-2222-3333-4444-555555555555}"));
+        assert!(!valid_product_code("{ABC}"));
     }
 
     #[test]

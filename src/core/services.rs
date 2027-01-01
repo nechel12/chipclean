@@ -246,16 +246,36 @@ fn enable_service(entry: &ServiceEntry) -> Result<String> {
     if current.start_type != SERVICE_DISABLED.0 {
         bail!("Тип запуска службы изменился извне; обновите список.");
     }
-    change_start_type(
+    if !current
+        .binary_path
+        .eq_ignore_ascii_case(&original.binary_path)
+    {
+        bail!("Конфигурация службы изменилась извне; восстановление отменено.");
+    }
+    if let Err(err) = change_start_type(
         service.0,
         SERVICE_START_TYPE(original.original_start_type),
         original.delayed,
-    )?;
+    ) {
+        // AUTO may already be written when configuring the delayed flag fails.
+        return match change_start_type(service.0, SERVICE_DISABLED, false) {
+            Ok(()) => Err(
+                err.context("не удалось полностью восстановить автозапуск; служба снова отключена")
+            ),
+            Err(rollback) => Err(anyhow!(
+                "Не удалось восстановить автозапуск: {err}; откат не удался: {rollback}"
+            )),
+        };
+    }
 
     store.entries.remove(position);
     if let Err(err) = save_store(&store_path, &store) {
-        let _ = change_start_type(service.0, SERVICE_DISABLED, false);
-        return Err(err.context("не удалось сохранить состояние; служба снова отключена"));
+        return match change_start_type(service.0, SERVICE_DISABLED, false) {
+            Ok(()) => Err(err.context("не удалось сохранить состояние; служба снова отключена")),
+            Err(rollback) => Err(anyhow!(
+                "Не удалось сохранить состояние: {err}; откат не удался: {rollback}"
+            )),
+        };
     }
 
     journal(json!({
@@ -326,19 +346,19 @@ fn service_definitely_missing(scm: &ScmHandle, name: &str) -> bool {
 }
 
 fn enumerate_services(scm: &ScmHandle) -> Result<Vec<(String, String, u32)>> {
-    const MAX_BUFFER: usize = 64 * 1024 * 1024;
-    let mut buffer_bytes: usize = 256 * 1024;
+    const BUFFER_BYTES: usize = 256 * 1024;
     let mut resume = 0_u32;
     let mut services = Vec::new();
 
     loop {
-        let mut buffer = vec![0_u64; buffer_bytes.div_ceil(8)];
+        let mut buffer = vec![0_u64; BUFFER_BYTES.div_ceil(8)];
         let mut needed = 0_u32;
         let mut returned = 0_u32;
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(buffer.as_mut_ptr() as *mut u8, buffer.len() * 8)
         };
 
+        let previous_resume = resume;
         let result = unsafe {
             EnumServicesStatusExW(
                 scm.0,
@@ -353,16 +373,14 @@ fn enumerate_services(scm: &ScmHandle) -> Result<Vec<(String, String, u32)>> {
             )
         };
 
-        if let Err(err) = result {
-            if err.code() != HRESULT::from_win32(ERROR_MORE_DATA.0) {
-                return Err(err).context("не удалось перечислить службы");
-            }
-            buffer_bytes = next_enum_buffer_size(buffer_bytes, needed);
-            if buffer_bytes > MAX_BUFFER {
-                bail!("перечисление служб требует буфер больше 64 МиБ");
-            }
-            continue;
-        }
+        let more = match result {
+            Ok(()) => false,
+            Err(err) if err.code() == HRESULT::from_win32(ERROR_MORE_DATA.0) => true,
+            Err(err) => return Err(err).context("не удалось перечислить службы"),
+        };
+        // EnumServicesStatusEx returns real rows even when MORE_DATA advances
+        // the resume handle. Never discard such a page, or exceed the API limit.
+        ensure_enum_progress(more, returned, previous_resume, resume)?;
 
         let items = buffer.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW;
         for index in 0..returned as usize {
@@ -378,19 +396,22 @@ fn enumerate_services(scm: &ScmHandle) -> Result<Vec<(String, String, u32)>> {
             ));
         }
 
-        if resume == 0 {
+        if !more && resume == 0 {
             return Ok(services);
         }
     }
 }
 
-fn next_enum_buffer_size(current: usize, needed: u32) -> usize {
-    let required = needed as usize;
-    if required > current {
-        required
-    } else {
-        current.saturating_mul(2)
+fn ensure_enum_progress(
+    more: bool,
+    returned: u32,
+    previous_resume: u32,
+    resume: u32,
+) -> Result<()> {
+    if more && (returned == 0 || resume == 0 || resume == previous_resume) {
+        bail!("перечисление служб не продвинулось");
     }
+    Ok(())
 }
 
 fn query_config(service: SC_HANDLE) -> Result<ServiceConfig> {
@@ -412,7 +433,7 @@ fn query_config(service: SC_HANDLE) -> Result<ServiceConfig> {
     let config = unsafe { &*(buffer.as_ptr() as *const QUERY_SERVICE_CONFIGW) };
     let start_type = config.dwStartType.0;
     let delayed = if start_type == SERVICE_AUTO_START.0 {
-        query_delayed(service).unwrap_or(false)
+        query_delayed(service)?
     } else {
         false
     };
@@ -609,11 +630,12 @@ mod tests {
     }
 
     #[test]
-    fn enumeration_buffer_grows_on_more_data() {
-        assert_eq!(next_enum_buffer_size(256 * 1024, 300 * 1024), 300 * 1024);
-        assert_eq!(next_enum_buffer_size(256 * 1024, 0), 512 * 1024);
-        assert_eq!(next_enum_buffer_size(256 * 1024, 1024), 512 * 1024);
-        assert_eq!(next_enum_buffer_size(4, 4), 8);
+    fn enumeration_requires_progress_without_rejecting_partial_pages() {
+        assert!(ensure_enum_progress(true, 12, 0, 12).is_ok());
+        assert!(ensure_enum_progress(true, 7, 12, 19).is_ok());
+        assert!(ensure_enum_progress(false, 0, 19, 0).is_ok());
+        assert!(ensure_enum_progress(true, 0, 12, 12).is_err());
+        assert!(ensure_enum_progress(true, 12, 7, 7).is_err());
     }
 
     #[test]

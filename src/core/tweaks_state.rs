@@ -65,10 +65,11 @@ impl TweaksState {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
-        match entry.pending {
-            Some(pending) if pending == enable => entry.pending = None,
-            _ => entry.pending = Some(enable),
-        }
+        entry.pending = if entry.current == Some(enable) {
+            None
+        } else {
+            Some(enable)
+        };
     }
 
     pub fn pending_count(&self) -> usize {
@@ -124,6 +125,8 @@ impl TweaksState {
             .collect();
 
         let mut applied = 0usize;
+        let mut failed = Vec::new();
+        let mut failures = Vec::new();
         let mut need_logoff = false;
         let mut need_reboot = false;
 
@@ -135,16 +138,30 @@ impl TweaksState {
                     need_reboot |= outcome.requires_reboot;
                 }
                 Err(err) => {
-                    self.error = Some(format!("Не удалось применить «{}»: {err}", info.title));
-                    continue;
+                    failures.push(format!("Не удалось применить «{}»: {err}", info.title));
+                    failed.push((info.id, enable));
                 }
             }
         }
 
         self.scan();
-        self.discard_changes();
-
-        let mut summary = format!("Применено изменений: {applied}.");
+        for entry in &mut self.entries {
+            if let Some((_, requested)) = failed.iter().find(|(id, _)| *id == entry.info.id)
+                && entry.current.is_some_and(|actual| actual != *requested)
+            {
+                entry.pending = Some(*requested);
+            }
+        }
+        if !failures.is_empty() {
+            if let Some(scan_error) = self.error.take() {
+                failures.push(scan_error);
+            }
+            self.error = Some(failures.join("\n"));
+        }
+        let mut summary = format!(
+            "Применено изменений: {applied}. Не подтверждено: {}.",
+            failed.len()
+        );
         if need_logoff {
             summary.push_str(" Для вступления в силу нужен выход из Windows (Logoff).");
         }

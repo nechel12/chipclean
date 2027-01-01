@@ -10,7 +10,8 @@ use std::{fs, path::PathBuf};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::json;
-use windows_registry::{CLASSES_ROOT, CURRENT_USER, Key, LOCAL_MACHINE, USERS};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+use windows_registry::{CLASSES_ROOT, CURRENT_USER, Key, LOCAL_MACHINE, Type, USERS, Value};
 
 use crate::config;
 use crate::core::journal::Journal;
@@ -137,22 +138,55 @@ pub fn full_path(info: &TweakInfo) -> String {
     format!("{}\\{}", info.root.short(), info.key)
 }
 
-/// Читает текущее значение твика (None — значение отсутствует).
-pub fn read_raw(info: &TweakInfo) -> Result<Option<String>> {
+fn missing(code: i32) -> bool {
+    code == ERROR_FILE_NOT_FOUND.to_hresult().0 || code == ERROR_PATH_NOT_FOUND.to_hresult().0
+}
+
+/// Read the actual registry value, including its exact type and bytes.
+fn read_value(info: &TweakInfo) -> Result<Option<Value>> {
     let key = match info.root.root().open(info.key) {
         Ok(key) => key,
-        Err(_) => return Ok(None),
+        Err(err) if missing(err.code().0) => return Ok(None),
+        Err(err) => return Err(err).context("не удалось открыть значение твика"),
     };
-    let name = info.value.unwrap_or("");
-    let value = if info.value_type == ValueType::Dword {
-        key.get_u32(name).map(|number| number.to_string())
-    } else {
-        key.get_string(name)
-    };
-    match value {
+    match key.get_value(info.value.unwrap_or("")) {
         Ok(value) => Ok(Some(value)),
-        Err(_) => Ok(None),
+        Err(err) if missing(err.code().0) => Ok(None),
+        Err(err) => Err(err).context("не удалось прочитать значение твика"),
     }
+}
+
+fn display_value(info: &TweakInfo, value: &Value) -> Option<String> {
+    let bytes: &[u8] = value;
+    match (info.value_type, value.ty()) {
+        (ValueType::Dword, Type::U32) => {
+            Some(u32::from_le_bytes(bytes.try_into().ok()?).to_string())
+        }
+        (ValueType::String, Type::String) if bytes.len().is_multiple_of(2) => {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            let text = units.strip_suffix(&[0]).unwrap_or(&units);
+            String::from_utf16(text).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Read for display without conflating a mismatched type with missing data.
+pub fn read_raw(info: &TweakInfo) -> Result<Option<String>> {
+    Ok(read_value(info)?.as_ref().map(|value| {
+        display_value(info, value).unwrap_or_else(|| {
+            format!(
+                "REG type {} ({} bytes)",
+                u32::from(value.ty()),
+                value.as_ref().len()
+            )
+        })
+    }))
 }
 
 fn value_matches(raw: &str, expected: &TweakValue) -> bool {
@@ -173,13 +207,18 @@ pub fn current_enabled(info: &TweakInfo) -> Result<Option<bool>> {
     else {
         return Ok(None);
     };
-    let Some(raw) = read_raw(info)? else {
-        return Ok(None);
+    let actual = read_value(info)?;
+    let matches = |expected: &TweakValue| match expected {
+        TweakValue::Absent => actual.is_none(),
+        _ => actual
+            .as_ref()
+            .and_then(|value| display_value(info, value))
+            .is_some_and(|raw| value_matches(&raw, expected)),
     };
-    if value_matches(&raw, &on_value) {
+    if matches(&on_value) {
         return Ok(Some(true));
     }
-    if value_matches(&raw, &off_value) {
+    if matches(&off_value) {
         return Ok(Some(false));
     }
     Ok(None)
@@ -206,8 +245,11 @@ pub fn apply(info: &TweakInfo, enable: bool) -> Result<TweakApplyOutcome> {
         });
     };
 
-    let previous = read_raw(info)?;
-    backup_reg(info, previous.as_deref())?;
+    let previous = read_value(info)?;
+    backup_reg(info, previous.as_ref())?;
+    let previous = previous
+        .as_ref()
+        .and_then(|value| display_value(info, value));
 
     let target = if enable { on_value } else { off_value };
     let target = to_applied(target);
@@ -223,8 +265,11 @@ pub fn apply(info: &TweakInfo, enable: bool) -> Result<TweakApplyOutcome> {
 
 /// Восстанавливает значение твика по умолчанию.
 pub fn reset(info: &TweakInfo) -> Result<TweakApplyOutcome> {
-    let previous = read_raw(info)?;
-    backup_reg(info, previous.as_deref())?;
+    let previous = read_value(info)?;
+    backup_reg(info, previous.as_ref())?;
+    let previous = previous
+        .as_ref()
+        .and_then(|value| display_value(info, value));
 
     let target = match info.kind {
         TweakKind::Fixed {
@@ -279,8 +324,11 @@ pub fn apply_value(info: &TweakInfo, value: &str) -> Result<TweakApplyOutcome> {
         ValueType::String => AppliedValue::Text(value.to_owned()),
     };
 
-    let previous = read_raw(info)?;
-    backup_reg(info, previous.as_deref())?;
+    let previous = read_value(info)?;
+    backup_reg(info, previous.as_ref())?;
+    let previous = previous
+        .as_ref()
+        .and_then(|value| display_value(info, value));
     write_target(info, &target)?;
     record_journal(
         info,
@@ -296,6 +344,20 @@ pub fn apply_value(info: &TweakInfo, value: &str) -> Result<TweakApplyOutcome> {
 }
 
 fn write_target(info: &TweakInfo, target: &AppliedValue) -> Result<()> {
+    if matches!(target, AppliedValue::Absent)
+        || matches!(target, AppliedValue::Text(text) if text.is_empty())
+    {
+        let key = match info.root.root().options().read().write().open(info.key) {
+            Ok(key) => key,
+            Err(err) if missing(err.code().0) => return Ok(()),
+            Err(err) => return Err(err).context("не удалось открыть значение для удаления"),
+        };
+        return match key.remove_value(info.value.unwrap_or("")) {
+            Ok(()) => Ok(()),
+            Err(err) if missing(err.code().0) => Ok(()),
+            Err(err) => Err(err).context("не удалось удалить значение твика"),
+        };
+    }
     let key = info
         .root
         .root()
@@ -310,17 +372,10 @@ fn write_target(info: &TweakInfo, target: &AppliedValue) -> Result<()> {
             })?;
         }
         AppliedValue::Text(text) => {
-            if text.is_empty() {
-                let _ = key.remove_value(name);
-            } else {
-                key.set_string(name, text).with_context(|| {
-                    format!("не удалось записать значение `{text}` для {}", info.title)
-                })?;
-            }
+            key.set_string(name, text)
+                .with_context(|| format!("не удалось записать значение для {}", info.title))?;
         }
-        AppliedValue::Absent => {
-            let _ = key.remove_value(name);
-        }
+        AppliedValue::Absent => unreachable!("removal handled before key creation"),
     }
     Ok(())
 }
@@ -356,56 +411,81 @@ fn record_journal(
     journal.flush()
 }
 
-/// Создаёт резервную копию текущего значения в `.reg` формате.
-fn backup_reg(info: &TweakInfo, previous: Option<&str>) -> Result<PathBuf> {
+/// Restore exact prior type/bytes, including unexpected types and default values.
+fn backup_text(info: &TweakInfo, previous: Option<(u32, &[u8])>) -> String {
+    let mut text = format!(
+        "Windows Registry Editor Version 5.00\r\n; ChipClean-RegistryView: {}\r\n\r\n[{}\\{}]\r\n",
+        if cfg!(target_pointer_width = "64") {
+            "wow64"
+        } else {
+            "wow32"
+        },
+        info.root.reg_name(),
+        info.key
+    );
+    let name = info.value.unwrap_or("");
+    let name = if name.is_empty() {
+        "@".to_owned()
+    } else {
+        format!("\"{}\"", escape_reg_name(name))
+    };
+    if let Some((ty, bytes)) = previous {
+        let bytes = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        text.push_str(&format!("{name}=hex({ty:x}):{bytes}\r\n"));
+    } else {
+        text.push_str(&format!("{name}=-\r\n"));
+    }
+    text
+}
+
+fn validate_backup_type(ty: u32, bytes: &[u8]) -> Result<()> {
+    // Refuse to overwrite malformed values that the restore path may reject.
+    let valid = match ty {
+        1 | 2 => bytes.len().is_multiple_of(2) && bytes.ends_with(&[0, 0]),
+        7 => bytes.len().is_multiple_of(2) && (bytes == [0, 0] || bytes.ends_with(&[0, 0, 0, 0])),
+        4 | 5 => bytes.len() == 4,
+        11 => bytes.len() == 8,
+        _ => true,
+    };
+    if !valid {
+        anyhow::bail!(
+            "Исходное значение имеет некорректный формат; безопасное восстановление не гарантировано, изменение отменено."
+        );
+    }
+    Ok(())
+}
+
+fn backup_reg(info: &TweakInfo, previous: Option<&Value>) -> Result<PathBuf> {
+    if let Some(value) = previous {
+        validate_backup_type(u32::from(value.ty()), value.as_ref())?;
+    }
     let dir = config::backups_dir().join("tweaks");
     fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
-
     let id = info.id.trim_matches(|c| c == '{' || c == '}');
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f");
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S-%9f");
     let path = dir.join(format!("{id}-{stamp}.reg"));
-
-    let mut text = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
-    text.push('[');
-    text.push_str(info.root.reg_name());
-    text.push('\\');
-    text.push_str(info.key);
-    text.push_str("]\r\n");
-
-    let name = info.value.unwrap_or("");
-    if let Some(previous) = previous {
-        if info.value_type == ValueType::Dword {
-            let number = parse_dword(previous).unwrap_or(0);
-            text.push_str(&format!(
-                "\"{}\"=dword:{number:08x}\r\n",
-                escape_reg_name(name)
-            ));
-        } else {
-            text.push_str(&format!(
-                "\"{}\"=\"{}\"\r\n",
-                escape_reg_name(name),
-                escape_reg_value(previous)
-            ));
-        }
-    } else {
-        text.push_str(&format!("\"{}\"=-\r\n", escape_reg_name(name)));
+    let text = backup_text(
+        info,
+        previous.map(|value| (u32::from(value.ty()), value.as_ref())),
+    );
+    let encoded = super::registry_export::encode_reg_file(&text);
+    if encoded.len() > 64 * 1024 * 1024 {
+        anyhow::bail!("резервная копия слишком велика");
     }
-
-    fs::write(&path, text)
-        .with_context(|| format!("не удалось записать резервную копию {}", path.display()))?;
+    if path.exists() {
+        anyhow::bail!("резервная копия уже существует");
+    }
+    super::fs_atomic::write_bytes_atomic(&path, &encoded)
+        .context("не удалось полностью записать резервную копию")?;
     Ok(path)
 }
 
 fn escape_reg_name(name: &str) -> String {
     name.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-fn escape_reg_value(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\r', "\\r")
-        .replace('\n', "\\n")
 }
 
 #[cfg(test)]
@@ -452,6 +532,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn backup_preserves_actual_type_and_default_name() {
+        let mut info = all()[0];
+        info.value = None;
+        let bytes = [0x01, 0x00, 0x3f, 0x02, 0x00];
+        let backup = backup_text(&info, Some((2, &bytes)));
+        assert!(backup.contains("@=hex(2):01,00,3f,02,00"));
+        assert!(backup_text(&info, None).contains("@=-"));
+        info.value = Some("Test");
+        assert!(backup_text(&info, Some((3, &[0xff, 0x00]))).contains("\"Test\"=hex(3):ff,00"));
+        assert!(!missing(
+            windows::Win32::Foundation::ERROR_ACCESS_DENIED
+                .to_hresult()
+                .0
+        ));
+    }
+
+    #[test]
+    fn malformed_prior_values_fail_before_mutation() {
+        assert!(validate_backup_type(1, &[0x41, 0, 0, 0]).is_ok());
+        assert!(validate_backup_type(1, &[0x41, 0]).is_err());
+        assert!(validate_backup_type(7, &[0, 0]).is_ok());
+        assert!(validate_backup_type(7, &[0x41, 0, 0, 0]).is_err());
+        assert!(validate_backup_type(4, &[0, 0, 0]).is_err());
+        assert!(validate_backup_type(11, &[0; 8]).is_ok());
+        assert!(validate_backup_type(3, &[0xff, 0x00]).is_ok());
     }
 
     #[test]

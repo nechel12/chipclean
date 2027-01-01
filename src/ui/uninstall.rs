@@ -168,7 +168,7 @@ fn follow_up_card(ui: &mut Ui, state: &mut UninstallState) {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!(
-                            "Когда деинсталлятор «{program}» завершит работу, найдите оставшиеся папки и ярлыки в разделе «Следы» и отправьте их в карантин."
+                            "После завершения деинсталлятора «{program}» можно выполнить общий диагностический поиск. Результаты не привязаны к выбранной программе."
                         ))
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -226,9 +226,9 @@ fn tracked_results_card(ui: &mut Ui, state: &mut UninstallState) {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(if count == 0 {
-                            "Следы в реестре не найдены".to_owned()
+                            "Исчезнувшие ключи не обнаружены".to_owned()
                         } else {
-                            format!("После удаления остались ключи: {count}")
+                            format!("Подтверждённо исчезнувшие ключи: {count}")
                         })
                         .font(font_semibold(12.5))
                         .color(TEXT),
@@ -236,40 +236,21 @@ fn tracked_results_card(ui: &mut Ui, state: &mut UninstallState) {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "Исчезнувшие из снимка ключи — вероятные следы программы. Удаление создаёт резервную запись в журнале операций.",
+                            "Сравнение двух наблюдений не доказывает принадлежность ключей программе. Отсутствующие ключи нельзя очистить повторно; снимок предназначен только для диагностики.",
                         )
                         .font(font(9.5))
                         .color(TEXT_MUTED),
                     );
                 });
 
-                if count > 0 {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if state.tracked_pending_clean {
-                                if widgets::primary_button(ui, "Подтвердить удаление", ph::CHECK, true)
-                                    .clicked()
-                                {
-                                    state.confirm_clean_traces();
-                                }
-                                ui.add_space(8.0);
-                                if widgets::secondary_button(ui, "Отмена").clicked() {
-                                    state.cancel_clean_traces();
-                                }
-                            } else if widgets::danger_button(
-                                ui,
-                                "Почистить следы",
-                                true,
-                            )
-                            .clicked()
-                            {
-                                state.request_clean_traces();
-                            }
-                        },
-                    );
-                }
             });
+            if count > 0 {
+                egui::ScrollArea::vertical().id_salt("tracked-registry-diagnostics").max_height(130.0).show(ui, |ui| {
+                    for entry in &results {
+                        ui.label(entry.display());
+                    }
+                });
+            }
         });
 }
 

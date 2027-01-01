@@ -16,13 +16,19 @@ use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|arg| arg == "--background-cleanup") {
-        return run_background_cleanup();
-    }
+    let background = match args.as_slice() {
+        [_, arg] if arg == core::schedule::DAILY_ARG => Some(false),
+        [_, arg] if arg == core::schedule::LOGON_ARG => Some(true),
+        [_, arg] if arg == core::schedule::LEGACY_ARG => return Ok(()),
+        _ => None,
+    };
 
     let instance = match SingleInstance::new("ru.chipclean.single-instance") {
         Ok(instance) => instance,
         Err(err) => {
+            if background.is_some() {
+                return Err(err).context("не удалось получить блокировку фоновой очистки");
+            }
             win::dialog::error(
                 "ChipClean",
                 &format!("Не удалось инициализировать проверку единственного экземпляра:\n{err}"),
@@ -32,6 +38,9 @@ fn main() -> Result<()> {
     };
 
     if !instance.is_single() {
+        if background.is_some() {
+            return Ok(());
+        }
         // The context-menu entry starts a second process. Hand the file to the
         // already running instance instead of silently exiting.
         if let Some(path) = preview_reg_argument(&args)
@@ -43,6 +52,15 @@ fn main() -> Result<()> {
             );
         }
         return Ok(());
+    }
+
+    if let Some(logon) = background {
+        // A scheduled task never elevates and must share the GUI's instance lock.
+        let settings = config::load();
+        if win::elevation::is_elevated() || !background_enabled(&settings, logon) {
+            return Ok(());
+        }
+        return run_background_cleanup(settings);
     }
 
     let _log_guard = init_logging()?;
@@ -120,10 +138,17 @@ fn init_logging() -> Result<tracing_appender::non_blocking::WorkerGuard> {
     Ok(guard)
 }
 
+fn background_enabled(settings: &config::Settings, logon: bool) -> bool {
+    if logon {
+        settings.startup_check_enabled
+    } else {
+        settings.background_cleanup_enabled
+    }
+}
+
 /// Запускает фоновую очистку (планировщик задач) без графического интерфейса.
-fn run_background_cleanup() -> Result<()> {
+fn run_background_cleanup(settings: config::Settings) -> Result<()> {
     let _log_guard = init_logging()?;
-    let settings = config::load();
 
     let categories: Vec<_> = core::catalog::catalog()
         .into_iter()
@@ -192,4 +217,22 @@ fn run_background_cleanup() -> Result<()> {
 
     let _ = handle.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scheduled_triggers_require_independent_consent() {
+        let mut settings = config::Settings::default();
+        assert!(!background_enabled(&settings, false));
+        assert!(!background_enabled(&settings, true));
+        settings.background_cleanup_enabled = true;
+        assert!(background_enabled(&settings, false));
+        assert!(!background_enabled(&settings, true));
+        settings.background_cleanup_enabled = false;
+        settings.startup_check_enabled = true;
+        assert!(!background_enabled(&settings, false));
+        assert!(background_enabled(&settings, true));
+    }
 }

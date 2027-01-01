@@ -26,9 +26,14 @@ pub fn show(ui: &mut Ui, state: &mut TracesState) {
                 widgets::inline_hint(
                     ui,
                     ph::FOOTPRINTS,
-                    &format!("Следы после удаления «{program}»"),
+                    &format!("Общая диагностика после удаления «{program}» · только просмотр"),
                     ACCENT,
                 );
+            }
+            if state.focus_program.is_some()
+                && widgets::secondary_button(ui, "Начать отдельную проверку").clicked()
+            {
+                state.start_independent_scan();
             }
             ui.add_space(14.0);
             summary(ui, state);
@@ -37,7 +42,9 @@ pub fn show(ui: &mut Ui, state: &mut TracesState) {
             ui.add_space(14.0);
             findings(ui, state);
             ui.add_space(14.0);
-            quarantine(ui, state);
+            if state.focus_program.is_none() {
+                quarantine(ui, state);
+            }
         });
 
     if state.pending_action.is_some() {
@@ -343,7 +350,7 @@ fn categories(ui: &mut Ui, state: &mut TracesState) {
     }
 }
 
-fn findings(ui: &mut Ui, state: &TracesState) {
+fn findings(ui: &mut Ui, state: &mut TracesState) {
     if !matches!(state.scan, TraceScanState::Done { .. }) {
         return;
     }
@@ -378,11 +385,28 @@ fn findings(ui: &mut Ui, state: &TracesState) {
     );
     ui.add_space(6.0);
 
+    let can_select = state.focus_program.is_none()
+        && !state.is_mutating()
+        && state.selected == state.scanned_categories
+        && matches!(
+            state.scan,
+            TraceScanState::Done {
+                cancelled: false,
+                ..
+            }
+        );
+    ui.label(
+        RichText::new("Выберите отдельные объекты после проверки их назначения.")
+            .font(font(9.5))
+            .color(TEXT_DIM),
+    );
+
     for category in &state.categories {
         let items: Vec<_> = state
             .entries
             .iter()
-            .filter(|entry| entry.category == category.id)
+            .enumerate()
+            .filter(|(_, entry)| entry.category == category.id)
             .collect();
         if items.is_empty() {
             continue;
@@ -395,8 +419,24 @@ fn findings(ui: &mut Ui, state: &TracesState) {
         );
         ui.add_space(4.0);
 
-        for entry in items {
-            trace_row(ui, entry);
+        for (index, entry) in items {
+            ui.horizontal(|ui| {
+                let mut selected = state.selected_rows.contains(&index);
+                if ui
+                    .add_enabled(
+                        can_select && state.selected.contains(&entry.category),
+                        egui::Checkbox::new(&mut selected, ""),
+                    )
+                    .changed()
+                {
+                    if selected {
+                        state.selected_rows.insert(index);
+                    } else {
+                        state.selected_rows.remove(&index);
+                    }
+                }
+                ui.vertical(|ui| trace_row(ui, entry));
+            });
             ui.add_space(5.0);
         }
         ui.add_space(8.0);

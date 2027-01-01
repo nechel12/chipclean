@@ -6,18 +6,20 @@
 //! * `ChipClean Background Cleanup` — ежедневно в заданное время;
 //! * `ChipClean Startup Check` — при входе в систему.
 //!
-//! Обе запускают текущий исполняемый файл с аргументом `--background-cleanup`.
+//! Задачи выполняются без повышения прав, с отдельными аргументами для каждого триггера.
 
 use std::cell::Cell;
 
 use anyhow::{Context, Result};
 use windows::{
+    Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND},
     Win32::System::{
         Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
         TaskScheduler::{
-            IDailyTrigger, IExecAction, ILogonTrigger, ITaskDefinition, ITaskFolder, ITaskService,
-            TASK_ACTION_EXEC, TASK_CREATE_OR_UPDATE, TASK_LOGON_INTERACTIVE_TOKEN,
-            TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_DAILY, TASK_TRIGGER_LOGON, TaskScheduler,
+            IDailyTrigger, IExecAction, ILogonTrigger, IRegisteredTask, ITaskDefinition,
+            ITaskFolder, ITaskService, TASK_ACTION_EXEC, TASK_CREATE_OR_UPDATE,
+            TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST, TASK_RUNLEVEL_LUA,
+            TASK_RUNLEVEL_TYPE, TASK_TRIGGER_DAILY, TASK_TRIGGER_LOGON, TaskScheduler,
         },
         Variant::VARIANT,
     },
@@ -54,25 +56,98 @@ fn root_folder(service: &ITaskService) -> Result<ITaskFolder> {
     unsafe { service.GetFolder(&BSTR::from("\\")) }.context("не удалось открыть корневую папку")
 }
 
-/// Проверяет, зарегистрирована ли задача.
-pub fn is_registered() -> bool {
-    task_exists(TASK_NAME)
+pub const DAILY_ARG: &str = "--scheduled-daily-cleanup";
+pub const LOGON_ARG: &str = "--scheduled-logon-cleanup";
+pub const LEGACY_ARG: &str = "--background-cleanup";
+
+fn task_missing(code: i32) -> bool {
+    code == ERROR_FILE_NOT_FOUND.to_hresult().0 || code == ERROR_PATH_NOT_FOUND.to_hresult().0
 }
 
-/// Проверяет, зарегистрирована ли задача проверки при входе.
-pub fn is_startup_check_registered() -> bool {
-    task_exists(TASK_STARTUP_NAME)
+fn find_task(folder: &ITaskFolder, name: &str) -> Result<Option<IRegisteredTask>> {
+    match unsafe { folder.GetTask(&BSTR::from(name)) } {
+        Ok(task) => Ok(Some(task)),
+        Err(err) if task_missing(err.code().0) => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("не удалось проверить задачу {name}")),
+    }
 }
 
-fn task_exists(name: &str) -> bool {
+/// None means explicitly not found; false means registered but disabled.
+pub fn is_registered() -> Result<Option<bool>> {
+    task_status(TASK_NAME)
+}
+
+pub fn is_startup_check_registered() -> Result<Option<bool>> {
+    task_status(TASK_STARTUP_NAME)
+}
+
+fn task_status(name: &str) -> Result<Option<bool>> {
     init_com();
-    let Ok(service) = connect() else {
-        return false;
+    let service = connect()?;
+    let folder = root_folder(&service)?;
+    find_task(&folder, name)?
+        .map(|task| {
+            unsafe { task.Enabled() }
+                .map(|enabled| enabled.0 != 0)
+                .context("не удалось прочитать состояние задачи")
+        })
+        .transpose()
+}
+
+/// Migrate old high-privilege registrations without restoring a task which
+/// someone disabled outside ChipClean. Delete the old registration before
+/// creating a limited replacement, so a failed registration remains safe.
+pub fn migrate_legacy(settings: &crate::config::Settings) -> Result<()> {
+    init_com();
+    let service = connect()?;
+    let folder = root_folder(&service)?;
+    let mut failures = Vec::new();
+    for (name, requested) in [
+        (TASK_NAME, settings.background_cleanup_enabled),
+        (TASK_STARTUP_NAME, settings.startup_check_enabled),
+    ] {
+        if let Err(err) = migrate_task(&folder, name, requested, settings) {
+            failures.push(format!("{name}: {err:#}"));
+        }
+    }
+    if !failures.is_empty() {
+        anyhow::bail!("{}", failures.join("\n"));
+    }
+    Ok(())
+}
+
+fn migrate_task(
+    folder: &ITaskFolder,
+    name: &str,
+    requested: bool,
+    settings: &crate::config::Settings,
+) -> Result<()> {
+    let Some(task) = find_task(folder, name)? else {
+        return Ok(());
     };
-    let Ok(folder) = root_folder(&service) else {
-        return false;
-    };
-    unsafe { folder.GetTask(&BSTR::from(name)) }.is_ok()
+    let principal = unsafe { task.Definition()?.Principal()? };
+    let mut level = TASK_RUNLEVEL_TYPE::default();
+    unsafe { principal.RunLevel(&mut level) }
+        .context("не удалось прочитать уровень прав задачи")?;
+    if level != TASK_RUNLEVEL_HIGHEST {
+        return Ok(());
+    }
+    let was_enabled = unsafe { task.Enabled() }
+        .context("не удалось прочитать состояние задачи")?
+        .0
+        != 0;
+    delete_task(name)?;
+    if requested && was_enabled {
+        if name == TASK_NAME {
+            register(
+                settings.background_cleanup_hour,
+                settings.background_cleanup_minute,
+            )?;
+        } else {
+            register_startup_check()?;
+        }
+    }
+    Ok(())
 }
 
 /// Создаёт или обновляет ежедневную задачу очистки.
@@ -96,7 +171,7 @@ pub fn register(hour: u32, minute: u32) -> Result<()> {
         .context("не удалось задать время запуска")?;
     unsafe { daily.SetDaysInterval(1) }.context("не удалось задать интервал")?;
 
-    set_action(&definition, "--background-cleanup")?;
+    set_action(&definition, DAILY_ARG)?;
     set_principal(&definition)?;
 
     register_definition(&folder, TASK_NAME, &definition)
@@ -116,7 +191,7 @@ pub fn register_startup_check() -> Result<()> {
         .cast()
         .context("неверный тип триггера")?;
 
-    set_action(&definition, "--background-cleanup")?;
+    set_action(&definition, LOGON_ARG)?;
     set_principal(&definition)?;
 
     register_definition(&folder, TASK_STARTUP_NAME, &definition)
@@ -145,7 +220,7 @@ fn set_principal(definition: &ITaskDefinition) -> Result<()> {
         unsafe { definition.Principal() }.context("не удалось получить учётную запись задачи")?;
     unsafe { principal.SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN) }
         .context("не удалось задать тип входа")?;
-    unsafe { principal.SetRunLevel(TASK_RUNLEVEL_HIGHEST) }
+    unsafe { principal.SetRunLevel(TASK_RUNLEVEL_LUA) }
         .context("не удалось задать уровень прав")?;
     Ok(())
 }
@@ -183,14 +258,13 @@ pub fn unregister_startup_check() -> Result<()> {
 
 fn delete_task(name: &str) -> Result<()> {
     init_com();
-    if !task_exists(name) {
-        return Ok(());
-    }
     let service = connect()?;
     let folder = root_folder(&service)?;
-    unsafe { folder.DeleteTask(&BSTR::from(name), 0) }
-        .with_context(|| format!("не удалось удалить задачу {name}"))?;
-    Ok(())
+    match unsafe { folder.DeleteTask(&BSTR::from(name), 0) } {
+        Ok(()) => Ok(()),
+        Err(err) if task_missing(err.code().0) => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("не удалось удалить задачу {name}")),
+    }
 }
 
 /// Синхронизирует задачу очистки с настройками.
@@ -214,6 +288,17 @@ pub fn apply_startup_check_enabled(enabled: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_not_found_can_count_as_missing_task() {
+        assert!(task_missing(ERROR_FILE_NOT_FOUND.to_hresult().0));
+        assert!(task_missing(ERROR_PATH_NOT_FOUND.to_hresult().0));
+        assert!(!task_missing(
+            windows::Win32::Foundation::ERROR_ACCESS_DENIED
+                .to_hresult()
+                .0
+        ));
+    }
 
     #[test]
     fn task_names_are_stable() {
