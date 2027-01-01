@@ -26,6 +26,9 @@ pub fn show(ui: &mut Ui, state: &mut StartupState) {
     tabs(ui, state);
     ui.add_space(10.0);
     summary(ui, state);
+    if state.tab == StartupTab::Run {
+        ui.label(RichText::new(crate::i18n::tr("Автозагрузка в этом окне доступна только для просмотра. Используйте штатное управление автозагрузкой Windows. Переадресованные папки не проверяются; ранее сохранённые записи восстановления не удаляются.", "Startup entries in this window are read-only. Use Windows startup management. Redirected folders are not scanned; existing recovery records are preserved.")).font(font(10.0)).color(WARNING));
+    }
     ui.add_space(14.0);
     list(ui, state);
 
@@ -64,7 +67,7 @@ fn info_card(ui: &mut Ui) {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "Run/RunOnce, папки «Автозагрузка», задачи планировщика и службы. Отключение обратимо: реестр — .reg-бэкап, файлы — карантин, задачи и службы — переключатель ChipClean.",
+                            crate::i18n::tr("Run/RunOnce, стандартные папки автозагрузки, задачи планировщика и службы. Изменения пользовательской автозагрузки ограничены безопасным режимом; существующие резервные записи сохранены.", "Run/RunOnce, standard startup folders, scheduled tasks and services. User startup changes are restricted to a safe mode; existing recovery records are preserved."),
                         )
                         .font(font(10.5))
                         .color(TEXT_MUTED),
@@ -248,10 +251,10 @@ fn hint(tab: StartupTab) -> &'static str {
             "Каждое изменение подтверждается; отключение можно отменить этим же переключателем. Для реестра создаётся .reg-бэкап."
         }
         StartupTab::Tasks => {
-            "Отключение задачи не останавливает уже запущенный экземпляр. Задача не удаляется."
+            "Изменяется только подтверждённое состояние задачи с одним проверенным действием. Сложные или недоступные определения — только просмотр. Отключение не останавливает уже запущенную задачу."
         }
         StartupTab::Services => {
-            "Меняется только тип запуска; работающая служба продолжит работу до перезагрузки. Службы, отключённые вне ChipClean, отмечены предупреждением и переводятся только в ручной запуск."
+            "Меняется только подтверждённый тип запуска; работающая служба не останавливается. Неоднозначные или недоступные конфигурации и записи восстановления — только просмотр."
         }
     }
 }
@@ -368,11 +371,9 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut StartupState) {
                         .color(TEXT),
                 );
                 ui.add_space(3.0);
-                ui.label(
-                    RichText::new(&pending.command)
-                        .font(FontId::new(9.0, FontFamily::Monospace))
-                        .color(TEXT_DIM),
-                );
+                egui::ScrollArea::vertical().id_salt("startup-confirm-command").max_height(155.0).show(ui,|ui| {
+                    ui.label(RichText::new(&pending.command).font(FontId::new(9.0, FontFamily::Monospace)).color(TEXT_DIM));
+                });
                 if pending.system {
                     ui.add_space(5.0);
                     ui.label(
@@ -530,6 +531,7 @@ fn startup_row(ui: &mut Ui, entry: &StartupEntry, index: usize) -> bool {
         entry.enabled,
         entry.source.short_label(),
         false,
+        false,
         entry_icon(entry),
         if entry.enabled {
             source_color(entry.source)
@@ -559,6 +561,7 @@ fn task_row(ui: &mut Ui, entry: &TaskEntry, index: usize) -> bool {
             "Задача"
         },
         false,
+        entry.can_toggle(),
         if entry.enabled {
             ph::CALENDAR_CHECK
         } else {
@@ -588,6 +591,7 @@ fn service_row(ui: &mut Ui, entry: &ServiceEntry, index: usize) -> bool {
         entry.enabled,
         source,
         manual_restore,
+        entry.can_toggle(),
         if entry.enabled {
             ph::GEAR_SIX
         } else {
@@ -617,6 +621,7 @@ fn toggle_row(
     enabled: bool,
     source: &str,
     manual_restore: bool,
+    can_toggle: bool,
     icon: &str,
     accent: Color32,
     tooltip: &str,
@@ -657,10 +662,14 @@ fn toggle_row(
     let switch_response = ui.interact(
         switch_rect,
         ui.id().with(("startup-toggle", id_salt, index)),
-        Sense::click(),
+        if can_toggle {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     let t = ui.ctx().animate_bool(switch_response.id, enabled);
-    let background = if enabled {
+    let background = if enabled && can_toggle {
         ACCENT
     } else {
         Color32::from_rgb(72, 72, 82)
@@ -687,28 +696,34 @@ fn toggle_row(
     );
 
     let switch_response = switch_response
-        .on_hover_text(if enabled {
+        .on_hover_text(if !can_toggle {
+            crate::i18n::tr("Только просмотр", "Read-only")
+        } else if enabled {
             "Отключить автозапуск"
         } else if manual_restore {
             "Вернуть в ручной запуск"
         } else {
             "Включить автозапуск"
         })
-        .on_hover_cursor(CursorIcon::PointingHand);
+        .on_hover_cursor(if can_toggle {
+            CursorIcon::PointingHand
+        } else {
+            CursorIcon::Default
+        });
 
     let _ = row_response.on_hover_text(tooltip);
 
     switch_response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::Checkbox,
-            true,
+            can_toggle,
             enabled,
             format!("{title}. {source}"),
         )
     });
     widgets::focus_ring(ui, &switch_response, switch_rect, 11);
 
-    switch_response.clicked()
+    can_toggle && switch_response.clicked()
 }
 
 fn entry_icon(entry: &StartupEntry) -> &'static str {

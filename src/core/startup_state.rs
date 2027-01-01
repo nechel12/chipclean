@@ -28,12 +28,13 @@ enum ToggleEvent {
 pub struct PendingToggle {
     pub tab: StartupTab,
     pub index: usize,
-    pub identifier: String,
     pub title: String,
     pub command: String,
     pub enabling: bool,
     pub manual_restore: bool,
     pub system: bool,
+    task_snapshot: Option<TaskEntry>,
+    service_snapshot: Option<ServiceEntry>,
 }
 
 pub struct StartupState {
@@ -234,42 +235,59 @@ impl StartupState {
             }
     }
 
+    pub fn has_active_jobs(&self) -> bool {
+        self.run_job.is_some()
+            || self.tasks_job.is_some()
+            || self.services_job.is_some()
+            || self.toggle_job.is_some()
+    }
+
     pub fn request_toggle(&mut self, index: usize) {
-        if self.is_loading() {
+        if self.has_active_jobs() || self.pending.is_some() {
             return;
         }
-
         let pending = match self.tab {
             StartupTab::Run => self.entries.get(index).map(|entry| PendingToggle {
                 tab: StartupTab::Run,
                 index,
-                identifier: entry.title.clone(),
                 title: entry.title.clone(),
                 command: entry.command.clone(),
                 enabling: !entry.enabled,
                 manual_restore: false,
                 system: false,
+                task_snapshot: None,
+                service_snapshot: None,
             }),
-            StartupTab::Tasks => self.tasks.get(index).map(|entry| PendingToggle {
-                tab: StartupTab::Tasks,
-                index,
-                identifier: entry.path.clone(),
-                title: entry.title.clone(),
-                command: entry.path.clone(),
-                enabling: !entry.enabled,
-                manual_restore: false,
-                system: entry.system,
-            }),
-            StartupTab::Services => self.services.get(index).map(|entry| PendingToggle {
-                tab: StartupTab::Services,
-                index,
-                identifier: entry.name.clone(),
-                title: entry.title.clone(),
-                command: entry.command.clone(),
-                enabling: !entry.enabled,
-                manual_restore: !entry.enabled && !entry.managed,
-                system: entry.system,
-            }),
+            StartupTab::Tasks => self
+                .tasks
+                .get(index)
+                .filter(|entry| entry.can_toggle())
+                .map(|entry| PendingToggle {
+                    tab: StartupTab::Tasks,
+                    index,
+                    title: entry.title.clone(),
+                    command: format!("{}\n{}", entry.path, entry.command),
+                    enabling: !entry.enabled,
+                    manual_restore: false,
+                    system: entry.system,
+                    task_snapshot: Some(entry.clone()),
+                    service_snapshot: None,
+                }),
+            StartupTab::Services => self
+                .services
+                .get(index)
+                .filter(|entry| entry.can_toggle())
+                .map(|entry| PendingToggle {
+                    tab: StartupTab::Services,
+                    index,
+                    title: entry.title.clone(),
+                    command: entry.confirmation_command(),
+                    enabling: !entry.enabled,
+                    manual_restore: !entry.enabled && !entry.managed,
+                    system: entry.system,
+                    task_snapshot: None,
+                    service_snapshot: Some(entry.clone()),
+                }),
         };
         self.pending = pending;
     }
@@ -282,37 +300,53 @@ impl StartupState {
         let Some(pending) = self.pending.take() else {
             return;
         };
-
-        let index = match pending.tab {
-            StartupTab::Run => self
-                .entries
-                .get(pending.index)
-                .filter(|entry| entry.title == pending.title && entry.command == pending.command)
-                .map(|_| pending.index),
-            StartupTab::Tasks => self
-                .tasks
-                .iter()
-                .position(|entry| entry.path == pending.identifier),
-            StartupTab::Services => self
-                .services
-                .iter()
-                .position(|entry| entry.name.eq_ignore_ascii_case(&pending.identifier)),
-        };
-        let Some(index) = index else {
-            self.set_error("Запись изменилась; обновите список.".to_owned());
-            return;
-        };
-        self.toggle_at(pending.tab, index);
-    }
-
-    fn toggle_at(&mut self, tab: StartupTab, index: usize) {
-        if self.toggle_job.is_some() {
+        if self.has_active_jobs() {
+            self.set_error(
+                "Дождитесь завершения текущей операции и подтвердите заново.".to_owned(),
+            );
             return;
         }
-        match tab {
-            StartupTab::Run => self.toggle_run(index),
-            StartupTab::Tasks => self.toggle_task(index),
-            StartupTab::Services => self.toggle_service(index),
+        let matched = match pending.tab {
+            StartupTab::Run => {
+                let unchanged = self.entries.get(pending.index).is_some_and(|entry| {
+                    entry.title == pending.title
+                        && entry.command == pending.command
+                        && entry.enabled != pending.enabling
+                });
+                if unchanged {
+                    self.toggle_run(pending.index);
+                }
+                unchanged
+            }
+            StartupTab::Tasks => {
+                if let Some(expected) = pending.task_snapshot
+                    && self
+                        .tasks
+                        .iter()
+                        .any(|entry| expected.same_reviewed_action(entry, pending.enabling))
+                {
+                    self.toggle_task(expected, pending.enabling);
+                    true
+                } else {
+                    false
+                }
+            }
+            StartupTab::Services => {
+                if let Some(expected) = pending.service_snapshot
+                    && self
+                        .services
+                        .iter()
+                        .any(|entry| expected.same_reviewed_action(entry, pending.enabling))
+                {
+                    self.toggle_service(expected, pending.enabling);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !matched {
+            self.set_error("Запись изменилась; обновите список и подтвердите заново.".to_owned());
         }
     }
 
@@ -332,15 +366,12 @@ impl StartupState {
         ));
     }
 
-    fn toggle_task(&mut self, index: usize) {
-        let Some(entry) = self.tasks.get(index).cloned() else {
-            return;
-        };
+    fn toggle_task(&mut self, expected: TaskEntry, desired: bool) {
         self.toggle_job = Some(Job::spawn(
             "chipclean-startup-toggle",
             move |_cancel, tx| {
-                let result = tasks::set_task_enabled(&entry.path, !entry.enabled)
-                    .map_err(|err| err.to_string());
+                let result =
+                    tasks::set_task_enabled(&expected, desired).map_err(|err| err.to_string());
                 let _ = tx.send(ToggleEvent::Done {
                     tab: StartupTab::Tasks,
                     result,
@@ -349,14 +380,12 @@ impl StartupState {
         ));
     }
 
-    fn toggle_service(&mut self, index: usize) {
-        let Some(entry) = self.services.get(index).cloned() else {
-            return;
-        };
+    fn toggle_service(&mut self, expected: ServiceEntry, desired: bool) {
         self.toggle_job = Some(Job::spawn(
             "chipclean-startup-toggle",
             move |_cancel, tx| {
-                let result = services::toggle_service(&entry).map_err(|err| err.to_string());
+                let result =
+                    services::toggle_service(&expected, desired).map_err(|err| err.to_string());
                 let _ = tx.send(ToggleEvent::Done {
                     tab: StartupTab::Services,
                     result,
@@ -489,5 +518,35 @@ mod tests {
                 .as_ref()
                 .is_some_and(|message| message.is_error)
         );
+    }
+    #[test]
+    fn replaced_task_definition_never_starts_a_toggle_worker() {
+        let mut state = StartupState::new();
+        state.tab = StartupTab::Tasks;
+        state.tasks.push(TaskEntry {
+            title: "Fixture".into(),
+            path: r"\Fixture".into(),
+            command: "fixture.exe /old".into(),
+            status: "Ready".into(),
+            enabled: true,
+            system: false,
+            definition: Some([1; 32]),
+        });
+        state.request_toggle(0);
+        assert!(
+            state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.enabling && pending.command.contains("/old"))
+        );
+        state.tasks[0].definition = Some([2; 32]);
+        state.confirm_toggle();
+        assert!(!state.has_active_jobs());
+        assert!(state.message.as_ref().is_some_and(|msg| msg.is_error));
+        state.request_toggle(0);
+        state.tasks[0].enabled = false;
+        state.confirm_toggle();
+        assert!(!state.has_active_jobs());
+        assert!(state.message.as_ref().is_some_and(|msg| msg.is_error));
     }
 }

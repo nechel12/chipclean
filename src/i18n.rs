@@ -210,10 +210,10 @@ impl Page {
             (Lang::Ru, Page::Community) => "Правила очистки из открытой базы winapp2.ini.",
             (Lang::En, Page::Community) => "Cleanup rules from the open winapp2.ini database.",
             (Lang::Ru, Page::Express) => {
-                "Скан всех групп одной кнопкой: система, личные данные, автозагрузка, твики."
+                "Скан системы, личных данных и автозагрузки одной кнопкой."
             }
             (Lang::En, Page::Express) => {
-                "Scan all groups with one button: system, privacy, startup, tweaks."
+                "Scan system files, privacy data and startup with one button."
             }
             (Lang::Ru, Page::DiskAnalysis) => {
                 "Поиск крупнейших файлов и оценка занятого места на выбранном томе."
