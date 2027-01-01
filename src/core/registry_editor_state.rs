@@ -877,6 +877,12 @@ impl EditorState {
             return;
         };
         let preview = Arc::clone(preview);
+        if preview.cleanup_candidate_backup {
+            if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
+                *error = Some(crate::core::reg_file::cleanup_backup_notice().to_owned());
+            }
+            return;
+        }
         if preview.delete_count() > 0 {
             if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
                 *error = Some(
@@ -1506,6 +1512,7 @@ mod tests {
             hash: [0_u8; 32],
             view: registry_editor::RegistryView::Wow64,
             provenance: None,
+            cleanup_candidate_backup: false,
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),
@@ -1580,6 +1587,7 @@ mod tests {
             hash: [0_u8; 32],
             view: registry_editor::RegistryView::Wow64,
             provenance: None,
+            cleanup_candidate_backup: false,
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),

@@ -1049,6 +1049,9 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 .color(TEXT_MUTED),
                             );
                         });
+                        if preview.cleanup_candidate_backup {
+                            widgets::inline_hint(ui, ph::WARNING, crate::core::reg_file::cleanup_backup_notice(), WARNING);
+                        }
                         if preview.delete_count() > 0 || preview.deleted_value_count() > 0 {
                             ui.add_space(4.0);
                             widgets::inline_hint(
@@ -1168,7 +1171,8 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                         } else {
                             let needs_ack = preview.delete_count() > 0
                                 || preview.deleted_value_count() > 0;
-                            let ready = preview.delete_count() == 0
+                            let ready = !preview.cleanup_candidate_backup
+                                && preview.delete_count() == 0
                                 && preview.skipped_keys == 0
                                 && preview.skipped_values == 0
                                 && (!needs_ack || state.import_ack);

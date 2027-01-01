@@ -46,6 +46,8 @@ pub struct RegistryBackup {
     /// confirmation. The inventory intentionally does not hash every file.
     pub hash: Option<hash::Sha256Digest>,
     pub view: Option<RegistryView>,
+    /// Preserve these artifacts in inventory, but never offer generic restore.
+    pub cleanup_only: bool,
     pub targets: Vec<BackupTarget>,
     pub truncated: bool,
     pub deletes: usize,
@@ -187,14 +189,19 @@ fn read_backup(root: &Path, path: &Path) -> Result<RegistryBackup> {
     let pinned = registry_import::pin_local_file(path)
         .with_context(|| format!("не удалось безопасно открыть {}", path.display()))?;
     let metadata = pinned.metadata()?;
-    let relative = path.strip_prefix(root).unwrap_or(path);
+    let relative = path
+        .strip_prefix(root)
+        .context("backup path is outside the inventory root")?;
     let group = relative
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.to_string_lossy().to_string())
         .unwrap_or_else(|| "backups".to_owned());
 
-    let (targets, truncated, deletes, value_deletes) = parse_targets_preview(path)?;
+    let (targets, truncated, deletes, value_deletes, marked_cleanup) = parse_targets_preview(path)?;
+    let cleanup_only = reg_file::cleanup_candidate_path(relative)
+        || reg_file::legacy_cleanup_filename(relative)
+        || marked_cleanup;
 
     Ok(RegistryBackup {
         path: path.to_path_buf(),
@@ -204,6 +211,7 @@ fn read_backup(root: &Path, path: &Path) -> Result<RegistryBackup> {
         size: metadata.len(),
         hash: None,
         view: None,
+        cleanup_only,
         targets,
         truncated,
         deletes,
@@ -211,7 +219,7 @@ fn read_backup(root: &Path, path: &Path) -> Result<RegistryBackup> {
     })
 }
 
-fn parse_targets_preview(path: &Path) -> Result<(Vec<BackupTarget>, bool, usize, usize)> {
+fn parse_targets_preview(path: &Path) -> Result<(Vec<BackupTarget>, bool, usize, usize, bool)> {
     let mut file =
         File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
     let mut bytes = Vec::new();
@@ -232,6 +240,7 @@ fn parse_targets_preview(path: &Path) -> Result<(Vec<BackupTarget>, bool, usize,
         byte_truncated || target_truncated,
         deletes,
         value_deletes,
+        reg_file::cleanup_candidate_text(&text),
     ))
 }
 
@@ -299,7 +308,13 @@ pub fn inspect_backup(path: &Path) -> Result<RegistryBackup> {
 fn inspect_backup_at(root: &Path, path: &Path) -> Result<RegistryBackup> {
     ensure_inside(path, root)?;
     let mut backup = read_backup(root, path)?;
+    if backup.cleanup_only {
+        bail!(reg_file::cleanup_backup_notice());
+    }
     let preview = registry_import::preview(path)?;
+    if preview.cleanup_candidate_backup {
+        bail!(reg_file::cleanup_backup_notice());
+    }
     if preview.skipped_keys > 0 || preview.skipped_values > 0 {
         bail!("Не все данные .reg распознаны; восстановление отменено.");
     }
@@ -330,8 +345,8 @@ fn inspect_backup_at(root: &Path, path: &Path) -> Result<RegistryBackup> {
     Ok(backup)
 }
 
-/// Restores every `.reg` file in one cleanup backup directory. Used by the
-/// "undo last cleanup" action.
+/// Restore only confirmed-deleted values, using a manifest digest retained in
+/// the cleanup result in memory. Never recalculate authorization from disk.
 pub fn restore_backup_directory(
     dir: &Path,
     undo_digest: hash::Sha256Digest,
@@ -345,11 +360,24 @@ pub fn restore_backup_directory(
 
 fn restore_registry_at(backup: &RegistryBackup, backups_root: &Path) -> Result<RestoreReport> {
     ensure_inside(backup.path.as_path(), backups_root)?;
+    let relative = backup
+        .path
+        .strip_prefix(backups_root)
+        .context("backup path is outside the inventory root")?;
+    if backup.cleanup_only
+        || reg_file::cleanup_candidate_path(relative)
+        || reg_file::legacy_cleanup_filename(relative)
+    {
+        bail!(reg_file::cleanup_backup_notice());
+    }
 
     let Some(expected_hash) = backup.hash else {
         bail!("Перед восстановлением требуется полный предпросмотр.");
     };
     let preview = registry_import::preview(&backup.path)?;
+    if preview.cleanup_candidate_backup {
+        bail!(reg_file::cleanup_backup_notice());
+    }
     if preview.hash != expected_hash || preview.provenance != backup.view || backup.view.is_none() {
         bail!(
             "Файл бэкапа или его представление изменилось после предпросмотра; восстановление отменено."
@@ -657,6 +685,73 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_candidate_copies_cannot_bypass_targeted_undo() {
+        // Only file fixtures. The restore guard must reject before any
+        // registry query or mutation. Use an empty parsed section and pass
+        // no real value data, so even a regression cannot write anything.
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("REGISTRY-canceled");
+        let current = root.path().join("registry-cleanup-test");
+        fs::create_dir(&legacy).unwrap();
+        fs::create_dir(&current).unwrap();
+        let cases = [
+            (legacy.join("old.reg"), false),
+            (current.join("new.reg"), true),
+            (root.path().join("moved-copy.reg"), true),
+            (root.path().join("001-legacy-copy.reg"), false),
+        ];
+        for (file, marked) in cases {
+            let text = format!(
+                "Windows Registry Editor Version 5.00\r\n; ChipClean-RegistryView: {}\r\n{}\r\n[HKEY_CURRENT_USER\\Software\\ChipCleanTestNeverOpened]\r\n",
+                crate::core::registry_export::ExportView::Native.provenance(),
+                if marked {
+                    reg_file::CLEANUP_BACKUP_MARKER
+                } else {
+                    ""
+                },
+            );
+            let bytes = crate::core::registry_export::encode_reg_file(&text);
+            fs::write(&file, &bytes).unwrap();
+            let mut item = read_backup(root.path(), &file).unwrap();
+            assert!(item.cleanup_only, "{}", file.display());
+            assert_eq!(
+                inspect_backup_at(root.path(), &file)
+                    .unwrap_err()
+                    .to_string(),
+                reg_file::cleanup_backup_notice()
+            );
+            let mut preview = registry_import::preview(&file).unwrap();
+            item.cleanup_only = false;
+            item.hash = Some(preview.hash);
+            item.view = preview.provenance;
+            assert_eq!(
+                restore_registry_at(&item, root.path())
+                    .unwrap_err()
+                    .to_string(),
+                reg_file::cleanup_backup_notice()
+            );
+            // Clear all AST keys before direct calls: a test failure must
+            // never result in a registry open, create, or value mutation.
+            preview.keys.clear();
+            assert_eq!(
+                registry_import::restore_existing_at(&preview, root.path())
+                    .unwrap_err()
+                    .to_string(),
+                reg_file::cleanup_backup_notice()
+            );
+            if preview.cleanup_candidate_backup {
+                assert_eq!(
+                    registry_import::import_at(&preview, root.path())
+                        .unwrap_err()
+                        .to_string(),
+                    reg_file::cleanup_backup_notice()
+                );
+            }
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn refuses_legacy_directory_without_targeted_undo_manifest() {
         let _guard = crate::core::registry_test_guard();
         use windows_registry::CURRENT_USER;
@@ -715,6 +810,7 @@ mod tests {
             size: 0,
             hash: Some(digest),
             view: Some(RegistryView::Native.concrete()),
+            cleanup_only: false,
             targets: vec![BackupTarget {
                 hive: EditorHive::Hkcu,
                 path: path.clone(),
@@ -745,6 +841,7 @@ mod tests {
             size: 0,
             hash: None,
             view: None,
+            cleanup_only: false,
             targets: Vec::new(),
             truncated: false,
             deletes: 0,

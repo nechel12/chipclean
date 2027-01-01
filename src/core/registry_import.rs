@@ -61,6 +61,8 @@ pub struct ImportPreview {
     pub hash: hash::Sha256Digest,
     pub view: RegistryView,
     pub provenance: Option<RegistryView>,
+    /// Candidate copies are diagnostics only, not a proof of deletion.
+    pub cleanup_candidate_backup: bool,
     pub keys: Vec<ImportKey>,
     pub value_count: usize,
     pub skipped_keys: usize,
@@ -147,6 +149,8 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
     };
     let text = reg_file::decode_text_checked(&bytes)?;
     let provenance = parse_view_provenance(&text)?;
+    let cleanup_candidate_backup =
+        reg_file::cleanup_candidate_path(path) || reg_file::cleanup_candidate_text(&text);
     let view = provenance.unwrap_or_else(|| registry_editor::current_view().concrete());
     if !text
         .lines()
@@ -246,6 +250,7 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
         hash: hash::sha256_bytes(&bytes),
         view,
         provenance,
+        cleanup_candidate_backup,
         keys,
         value_count,
         skipped_keys,
@@ -545,6 +550,15 @@ fn import_at_view(
     backups_root: &Path,
     allow_create: bool,
 ) -> Result<ImportReport> {
+    // Only the targeted undo worker can use a candidate copy: it verifies
+    // the in-memory manifest digest, the deleted flag and current value.
+    // Generic manual or automatic import of recognized candidates is view-only.
+    if preview.cleanup_candidate_backup
+        || reg_file::cleanup_candidate_path(&preview.path)
+        || (!allow_create && reg_file::legacy_cleanup_filename(&preview.path))
+    {
+        bail!(reg_file::cleanup_backup_notice());
+    }
     let _mutation = registry_editor::mutation_guard()?;
     if preview.keys.is_empty() {
         bail!("Предпросмотр не содержит разделов");
