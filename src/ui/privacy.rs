@@ -78,7 +78,7 @@ fn info_card(ui: &mut Ui) {
                     );
                     ui.label(
                         RichText::new(
-                            "История браузеров, списки файлов, недавние документы и кэш уведомлений. В Firefox удаляются только посещения — закладки сохраняются. Удаление личных данных необратимо; браузеры лучше закрыть.",
+                            "История браузеров, списки файлов, недавние документы и кэш уведомлений. История Firefox доступна здесь только для проверки. Удаление личных данных необратимо; браузеры лучше закрыть.",
                         )
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -223,11 +223,13 @@ fn summary(ui: &mut Ui, state: &mut PrivacyState) {
 fn group_header(ui: &mut Ui, group: &str, targets: &[DataTarget], state: &PrivacyState) {
     let selected = targets
         .iter()
-        .filter(|target| target.group == group && state.is_selected(target))
+        .filter(|target| {
+            target.group == group && target.supports_cleanup() && state.is_selected(target)
+        })
         .count();
     let total = targets
         .iter()
-        .filter(|target| target.group == group)
+        .filter(|target| target.group == group && target.supports_cleanup())
         .count();
     ui.horizontal(|ui| {
         ui.label(RichText::new(group).font(font_semibold(13.0)).color(TEXT));
@@ -482,7 +484,19 @@ enum ModalAction {
 }
 
 fn selected_label(state: &PrivacyState) -> String {
-    format!("{} из {}", state.selected.len(), state.targets.len())
+    format!(
+        "{} из {}",
+        state
+            .targets
+            .iter()
+            .filter(|t| t.supports_cleanup() && state.is_selected(t))
+            .count(),
+        state
+            .targets
+            .iter()
+            .filter(|t| t.supports_cleanup())
+            .count()
+    )
 }
 
 fn unique_groups(targets: &[DataTarget]) -> Vec<&str> {

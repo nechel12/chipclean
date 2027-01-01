@@ -580,20 +580,83 @@ fn split_dir_mask(pattern: &str) -> Option<(String, String)> {
 fn scan_history(spec: &HistorySpec) -> (u64, u64) {
     let mut visits = 0;
     let mut errors = 0;
-    let mut seen = HashSet::new();
-    for path in expand_pattern(&spec.pattern) {
-        if !path.is_file() || !seen.insert(path.clone()) {
-            continue;
+    let paths = match history_candidates(&spec.pattern) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!(%err,"cannot enumerate Firefox profiles");
+            return (0, 1);
         }
+    };
+    for path in paths {
         match count_visits(&path) {
             Ok(count) => visits += count,
             Err(err) => {
-                tracing::warn!(path = %path.display(), %err, "failed to scan Firefox history");
+                tracing::warn!(path=%path.display(),%err,"failed to scan Firefox history");
                 errors += 1;
             }
         }
     }
     (visits, errors)
+}
+
+fn history_candidates(pattern: &str) -> Result<Vec<PathBuf>> {
+    use std::os::windows::fs::MetadataExt;
+    fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_attributes() & 0x400 != 0 => {
+                bail!("Ссылки или точки повторного анализа в пути профиля не поддерживаются")
+            }
+            Ok(m) => Ok(Some(m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("Не удалось проверить {}", path.display())),
+        }
+    }
+    fn db(path: PathBuf) -> Result<Option<PathBuf>> {
+        match metadata(&path)? {
+            None => Ok(None),
+            Some(m) if m.is_file() => Ok(Some(path)),
+            Some(_) => bail!("Ожидался файл базы: {}", path.display()),
+        }
+    }
+    let resolved = expand_env(pattern);
+    if pattern.starts_with('%') && resolved == pattern {
+        bail!("Не удалось определить каталог профилей Firefox");
+    }
+    let path = Path::new(&resolved);
+    if !path.is_absolute() {
+        bail!("Ожидался полный путь");
+    }
+    let (parent, search) = if let Some(root) = resolved.strip_suffix(r"\*\places.sqlite") {
+        (Path::new(root), true)
+    } else if resolved.contains(['*', '?']) {
+        bail!("Неподдерживаемая маска профилей");
+    } else {
+        (path.parent().context("Нет каталога для базы")?, false)
+    };
+    let components: Vec<_> = parent.ancestors().collect();
+    for p in components.into_iter().rev() {
+        match metadata(p)? {
+            Some(m) if m.is_dir() => {}
+            None => return Ok(vec![]),
+            Some(_) => bail!("Путь профиля не является каталогом: {}", p.display()),
+        }
+    }
+    if !search {
+        return Ok(db(path.to_owned())?.into_iter().collect());
+    }
+    let mut found = vec![];
+    for (i, entry) in fs::read_dir(parent)?.enumerate() {
+        if i >= 4096 {
+            bail!("Слишком много каталогов профилей Firefox");
+        }
+        let entry = entry?;
+        if metadata(&entry.path())?.is_some_and(|m| m.is_dir())
+            && let Some(file) = db(entry.path().join("places.sqlite"))?
+        {
+            found.push(file);
+        }
+    }
+    Ok(found)
 }
 
 // A plain READ_ONLY SQLite connection can still open or create shared-memory
@@ -1004,6 +1067,15 @@ mod tests {
         let scan = scan_target(&target);
         assert_eq!(scan.files, 1);
         assert_eq!(scan.bytes, 4);
+    }
+
+    #[test]
+    fn missing_history_is_distinct_from_unusable_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pattern = format!(r"{}\*\places.sqlite", tmp.path().display());
+        assert_eq!(scan_history(&history_spec(&pattern)), (0, 0));
+        fs::create_dir_all(tmp.path().join("profile").join("places.sqlite")).unwrap();
+        assert_eq!(scan_history(&history_spec(&pattern)), (0, 1));
     }
 
     #[test]
