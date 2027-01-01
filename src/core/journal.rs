@@ -1,7 +1,9 @@
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{BufWriter, ErrorKind, Write},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
 };
 
@@ -16,17 +18,15 @@ use super::{
 
 const MAX_JOURNAL_BYTES: u64 = 10 * 1024 * 1024;
 
-// Serializes open+rotate across worker threads so two concurrent rotations
-// cannot destroy the freshly rotated archive. Single-instance rules out a
-// second process, so a process-wide lock is sufficient.
-static JOURNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-// Several worker threads (cleanup, registry mutations, tweaks) keep their own
-// `Journal` handles. Serialize the actual buffer flushes so JSON lines cannot
-// interleave when more than one handle writes at the same time.
-static JOURNAL_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// One shared file per path. Rotation happens only when opening a new
+// generation, not while another worker can still write to its old handle.
+// The application's single-instance contract governs other processes.
+type SharedWriter = Arc<Mutex<File>>;
+static OPEN_JOURNALS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<File>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub struct Journal {
-    writer: BufWriter<File>,
+    writer: SharedWriter,
     path: PathBuf,
 }
 
@@ -40,26 +40,30 @@ impl Journal {
     }
 
     fn open_at_with_limit(path: PathBuf, max_bytes: u64) -> Result<Self> {
-        let _guard = JOURNAL_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("не удалось создать {}", parent.display()))?;
+        let parent = path.parent().context("journal parent missing")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("не удалось создать {}", parent.display()))?;
+        let key =
+            fs::canonicalize(parent)?.join(path.file_name().context("journal file name missing")?);
+        let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
+        open.retain(|_, writer| writer.strong_count() > 0);
+        if let Some(writer) = open.get(&key).and_then(Weak::upgrade) {
+            return Ok(Self { writer, path });
         }
 
-        if let Err(err) = rotate_if_needed(&path, max_bytes) {
-            tracing::warn!(%err, path = %path.display(), "failed to rotate operations journal");
-        }
+        // If rotation fails, do not report an available journal for a mutation
+        // or delete the previous archive in the hope that the rename succeeds.
+        rotate_if_needed(&path, max_bytes)
+            .with_context(|| format!("не удалось обновить журнал {}", path.display()))?;
 
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
             .with_context(|| format!("не удалось открыть {}", path.display()))?;
-
-        Ok(Self {
-            writer: BufWriter::new(file),
-            path,
-        })
+        let writer = Arc::new(Mutex::new(file));
+        open.insert(key, Arc::downgrade(&writer));
+        Ok(Self { writer, path })
     }
 
     pub fn started(&mut self, categories: &[CleanupCategory], downloads_days: u32) -> Result<()> {
@@ -132,22 +136,24 @@ impl Journal {
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        let _guard = JOURNAL_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.writer
-            .flush()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sync_data()
             .with_context(|| format!("не удалось записать {}", self.path.display()))
     }
 
     fn write(&mut self, value: serde_json::Value) -> Result<()> {
-        let _guard = JOURNAL_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        serde_json::to_writer(&mut self.writer, &value)
-            .with_context(|| format!("не удалось записать {}", self.path.display()))?;
+        // Serialize a complete JSON line before acquiring the writer. Two
+        // per-handle BufWriters can otherwise persist a prefix of one record,
+        // a complete second record, then the remaining bytes of the first.
+        let mut line = serde_json::to_vec(&value)
+            .with_context(|| format!("не удалось сформировать запись {}", self.path.display()))?;
+        line.push(b'\n');
         self.writer
-            .write_all(b"\n")
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .write_all(&line)
             .with_context(|| format!("не удалось записать {}", self.path.display()))
     }
 }
@@ -165,13 +171,8 @@ fn rotate_if_needed(path: &Path, max_bytes: u64) -> Result<()> {
     }
 
     let backup = rotated_path(path);
-    match fs::remove_file(&backup) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("не удалось удалить {}", backup.display()));
-        }
-    }
+    // Rename replaces the old archive in one same-directory operation. Do
+    // not unlink it first: a failed rename must preserve both generations.
     fs::rename(path, &backup).with_context(|| {
         format!(
             "не удалось переместить {} в {}",
@@ -294,5 +295,67 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("old"));
         assert!(text.contains("appended"));
+    }
+
+    #[test]
+    fn large_records_from_two_open_handles_keep_complete_json_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.jsonl");
+        let mut a = Journal::open_at(path.clone()).unwrap();
+        let mut b = Journal::open_at(path.clone()).unwrap();
+        a.record(json!({"event": "A", "payload": "a".repeat(20_000)}))
+            .unwrap();
+        b.record(json!({"event": "B"})).unwrap();
+        b.flush().unwrap();
+        a.flush().unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        let records = raw
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["event"], "A");
+        assert_eq!(records[0]["payload"].as_str().unwrap().len(), 20_000);
+        assert_eq!(records[1]["event"], "B");
+    }
+
+    #[test]
+    fn rotation_waits_until_previous_writer_generation_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.jsonl");
+        let backup = rotated_path(&path);
+        let mut a = Journal::open_at_with_limit(path.clone(), 4).unwrap();
+        a.record(json!({"event":"A"})).unwrap();
+        a.flush().unwrap();
+        let mut b = Journal::open_at_with_limit(path.clone(), 4).unwrap();
+        b.record(json!({"event":"B"})).unwrap();
+        a.record(json!({"event":"C"})).unwrap();
+        drop(a);
+        b.flush().unwrap();
+        assert!(!backup.exists());
+        drop(b);
+        let mut fresh = Journal::open_at_with_limit(path.clone(), 4).unwrap();
+        fresh.record(json!({"event":"D"})).unwrap();
+        fresh.flush().unwrap();
+        let old = fs::read_to_string(&backup).unwrap();
+        let active = fs::read_to_string(&path).unwrap();
+        assert_eq!(old.lines().count(), 3);
+        assert!(old.contains("\"C\""));
+        assert_eq!(active.lines().count(), 1);
+        assert!(active.contains("\"D\""));
+    }
+
+    #[test]
+    fn failed_rotation_preserves_both_existing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.jsonl");
+        let backup = rotated_path(&path);
+        fs::write(&path, b"old\n").unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("keep"), b"keep").unwrap();
+        assert!(Journal::open_at_with_limit(path.clone(), 4).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old\n");
+        assert_eq!(fs::read(backup.join("keep")).unwrap(), b"keep");
     }
 }
