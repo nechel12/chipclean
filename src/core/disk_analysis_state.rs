@@ -65,7 +65,7 @@ impl DiskAnalysisState {
     }
 
     pub fn start_scan(&mut self) {
-        if self.scanning {
+        if self.scanning || !self.roots.contains(&self.selected_root) {
             return;
         }
         self.top_files.clear();
