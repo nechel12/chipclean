@@ -1,8 +1,4 @@
-use std::{
-    mem::{offset_of, size_of},
-    os::windows::ffi::OsStrExt,
-    path::Path,
-};
+use std::{mem::size_of, os::windows::ffi::OsStrExt, path::Path};
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::Storage::FileSystem::{
@@ -64,24 +60,29 @@ pub(crate) fn move_path_scoped(
         bail!("Перенос между дисками недоступен: исходный объект сохранён");
     }
 
-    // FILE_RENAME_INFO has a variable-length UTF-16 name. Allocate storage
-    // aligned for the structure, include a terminating NUL, and leave the
-    // replace-if-exists union zero. The destination directory handle anchors
-    // the rename instead of resolving a potentially changed absolute path.
-    let mut name: Vec<u16> = name.encode_wide().collect();
+    // The full path form is supported by Windows runners that reject the
+    // relative RootDirectory form. Keep both the lexical and canonical parent
+    // paths pinned and verify they name the same directory before renaming.
+    let canonical_parent = path_guard::canonical_existing(parent)?;
+    let canonical_guard = GuardedPath::pin(&canonical_parent)?;
+    if canonical_guard.identity()? != destination_guard.identity()? {
+        bail!("Каталог назначения изменился после проверки");
+    }
+    let full_name = canonical_parent.join(name);
+    let mut name: Vec<u16> = full_name.as_os_str().encode_wide().collect();
     let name_len = u32::try_from(name.len() * size_of::<u16>())?;
     name.push(0);
-    let bytes = (offset_of!(FILE_RENAME_INFO, FileName) + name.len() * size_of::<u16>())
-        .max(size_of::<FILE_RENAME_INFO>());
+    // Use sizeof(header) plus the complete name (including the NUL) to cover
+    // the C structure's trailing padding as well as the variable array.
+    let bytes = size_of::<FILE_RENAME_INFO>() + name.len() * size_of::<u16>();
     let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
     let pointer = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
     let info = FILE_RENAME_INFO {
-        RootDirectory: destination_guard.handle(),
         FileNameLength: name_len,
         ..Default::default()
     };
     // SAFETY: the aligned buffer contains the header and the full UTF-16 name,
-    // and both the source and destination parent handles outlive the syscall.
+    // and the source and both verified destination parent handles outlive the syscall.
     unsafe {
         pointer.write(info);
         std::ptr::copy_nonoverlapping(
