@@ -83,6 +83,39 @@ class Notices(unittest.TestCase):
         self.assertEqual({n.text_file(f, "fixture") for f in forms}, {"Text\nLine\n"})
         self.assertEqual(len({n.sha(n.text_file(f, "fixture").encode()) for f in forms}), 1)
 
+    def test_native_graph_record_is_bound_to_inputs_and_features(self):
+        tree = ("chipclean v0.1.0 (/fixture)|\nepaint_default_fonts v0.36.2|\n"
+                "egui-phosphor v0.14.0|default,regular\nlibsqlite3-sys v0.41.0|bundled,cc\n")
+        packages, features = n.resolved_graph(tree)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"Cargo.lock").write_bytes(b"fixture lock\n")
+            (root/"Cargo.toml").write_bytes(b"fixture manifest\n")
+            snap = n.graph_record(root, packages, features)
+            raw = n.graph_record_bytes(snap)
+            self.assertEqual(n.read_recorded_graph(root, raw), packages)
+            for changed in (
+                {**snap, "host": "x86_64-unknown-linux-gnu"},
+                {**snap, "packages": list(reversed(snap["packages"]))},
+                {**snap, "packages": snap["packages"]+[snap["packages"][0]]},
+                {**snap, "required_features": {**features, "egui-phosphor": ["fill"]}},
+            ):
+                with self.assertRaises(ValueError):
+                    n.read_recorded_graph(root, n.graph_record_bytes(changed))
+            (root/"Cargo.toml").write_bytes(b"changed manifest\n")
+            with self.assertRaisesRegex(ValueError, "recorded native graph"):
+                n.read_recorded_graph(root, raw)
+
+    def test_recorded_graph_mode_cannot_replace_native_check(self):
+        with patch.object(n, "rust_host", return_value=n.TARGET):
+            with self.assertRaisesRegex(ValueError, "only for --check on a non-native host"):
+                n.main(["--check", "--recorded-native-graph"])
+        with patch.object(n, "rust_host", return_value="x86_64-unknown-linux-gnu"):
+            with self.assertRaisesRegex(ValueError, "requires native Windows"):
+                n.main(["--check"])
+            with self.assertRaisesRegex(ValueError, "only for --check"):
+                n.main(["--recorded-native-graph"])
+
     def test_notice_mismatch_retains_exact_candidate_and_graph(self):
         tree = ("chipclean v0.1.0 (/fixture)|\nepaint_default_fonts v0.36.2|\n"
                 "egui-phosphor v0.14.0|default,regular\nlibsqlite3-sys v0.41.0|bundled,cc\n")

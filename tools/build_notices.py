@@ -20,6 +20,8 @@ import tarfile
 import tomllib
 
 TARGET = "x86_64-pc-windows-msvc"
+GRAPH_RECORD = Path("docs/third-party/windows-native-graph.json")
+REQUIRED_FEATURE_PACKAGES = {"egui-phosphor", "epaint_default_fonts", "libsqlite3-sys"}
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 MAX_TEXT = 2 * 1024 * 1024
 LICENSE_NAME = re.compile(r"^(?:(?:license|licence|copying|notices?|copyright|unlicense|ofl|ufl)(?:$|[._-])|.*-(?:license|licence)(?:$|[._-]))", re.I)
@@ -42,7 +44,7 @@ def graph(tree):
         raise ValueError("incomplete Windows dependency graph")
     return sorted(item for item in result if item[0] != "chipclean")
 
-def checked_graph(tree):
+def resolved_graph(tree):
     rows = []
     features = collections.defaultdict(set)
     for raw in tree.splitlines():
@@ -57,15 +59,68 @@ def checked_graph(tree):
         flags = flags.removesuffix(" (*)").strip()
         features[match[1]].update(x for x in flags.split(",") if x)
         rows.append(name.strip())
-    if ("regular" not in features["egui-phosphor"] or
-            features["egui-phosphor"] - {"default", "regular"}):
+    packages = graph("\n".join(rows))
+    required = {name: sorted(features[name]) for name in sorted(REQUIRED_FEATURE_PACKAGES)}
+    validate_features(packages, required)
+    return packages, required
+
+
+def checked_graph(tree):
+    return resolved_graph(tree)[0]
+
+
+def validate_features(packages, required):
+    if set(required) != REQUIRED_FEATURE_PACKAGES or not REQUIRED_FEATURE_PACKAGES <= {n for n, _ in packages}:
+        raise ValueError("review a change to bundled fonts or SQLite")
+    for flags in required.values():
+        if not isinstance(flags, list) or not all(isinstance(f, str) and f for f in flags) or flags != sorted(set(flags)):
+            raise ValueError("invalid recorded feature list")
+    phosphor = set(required["egui-phosphor"])
+    if "regular" not in phosphor or phosphor - {"default", "regular"}:
         raise ValueError("review enabled Phosphor font variants")
-    if "epaint_default_fonts" not in features:
-        raise ValueError("review a change to the default font package")
-    sqlite = features["libsqlite3-sys"]
+    sqlite = required["libsqlite3-sys"]
     if "bundled" not in sqlite or any("sqlcipher" in f for f in sqlite):
         raise ValueError("review the bundled SQLite variant")
-    return graph("\n".join(rows))
+
+
+def graph_record(root, packages, features):
+    validate_features(packages, features)
+    return {"schema": 1, "host": TARGET, "target": TARGET,
+            "cargo_lock_sha256": sha((root/"Cargo.lock").read_bytes()),
+            "cargo_manifest_sha256": sha((root/"Cargo.toml").read_bytes()),
+            "packages": [list(row) for row in packages], "required_features": features}
+
+
+def graph_record_bytes(record):
+    return (json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
+
+
+def read_recorded_graph(root, data):
+    record = json.loads(data)
+    rows = record["packages"]
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("empty recorded native graph")
+    packages = []
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 2 or not all(isinstance(x, str) for x in row)
+                or TREE_LINE.fullmatch(f"{row[0]} v{row[1]}") is None
+                or row[0] == "chipclean" or any(c.isspace() for x in row for c in x)):
+            raise ValueError("invalid recorded package identity")
+        packages.append(tuple(row))
+    if packages != sorted(set(packages)):
+        raise ValueError("recorded package list must be sorted and unique")
+    expected = graph_record(root, packages, record["required_features"])
+    if record != expected or data != graph_record_bytes(expected):
+        raise ValueError("recorded native graph does not match the manifest, lock, host or canonical format")
+    return packages
+
+
+def rust_host(root):
+    info = subprocess.check_output(["rustc", "-vV"], cwd=root).decode()
+    hosts = [line.removeprefix("host: ") for line in info.splitlines() if line.startswith("host: ")]
+    if len(hosts) != 1:
+        raise ValueError("cannot identify the Rust build host")
+    return hosts[0]
 
 def checked_archive(node, cache):
     name, version = node["name"], node["version"]
@@ -233,11 +288,12 @@ def render(root, cache, packages):
     for source in cfg["sources"]:
         by_ref[source["ref"]].append(source)
     parts = ["ChipClean | Third-party notices for the Windows x64 build", "",
-             "Target: " + TARGET, "Cargo.lock SHA-256: " + sha(lock),
+             "Native build host and target: " + TARGET, "Cargo.lock SHA-256: " + sha(lock),
              f"External package versions in Cargo's Windows normal/build graph: {len(packages)}",
              "This is a conservative inventory: it includes build tools and proc macros,",
              "not a claim that every listed package is linked into the executable.",
-             "Build input: cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal,build.",
+             "Build input: native Windows Cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal,build.",
+             "Build/proc-macro dependencies follow the Windows host, not a Linux cross-compilation host.",
              "License expressions are the upstream crates' declarations, not ChipClean's license.",
              "Local Segoe UI files are not included. Separately downloaded Winapp2 rules and",
              "the project's tweak catalog are not licensed by this document.", "",
@@ -330,26 +386,47 @@ def main(argv=None):
     cli.add_argument("--output", type=Path, default=Path("THIRD_PARTY_NOTICES.txt"))
     cli.add_argument("--root", type=Path, help="source checkout to verify (defaults to this repository)")
     cli.add_argument("--diagnostic-dir", type=Path, help="retain the exact candidate and graph on a check mismatch")
+    cli.add_argument("--recorded-native-graph", action="store_true",
+                     help="offline off-host review only: reproduce the recorded Windows graph, not native CI")
     args = cli.parse_args(argv)
     root = args.root.resolve() if args.root else Path(__file__).resolve().parents[1]
     out = args.output if args.output.is_absolute() else root/args.output
-    tree = subprocess.check_output(["cargo","tree","--locked","--offline","--color","never",
-        "--target",TARGET,"--edges","normal,build","--prefix","none","--format","{p}|{f}"],cwd=root).decode()
+    record_path = root/GRAPH_RECORD
+    host = rust_host(root)
+    tree = None
+    if args.recorded_native_graph:
+        if not args.check or host == TARGET:
+            raise ValueError("recorded graph mode is only for --check on a non-native host")
+        record_bytes = record_path.read_bytes()
+        packages = read_recorded_graph(root, record_bytes)
+        print(f"Off-host review ({host}): reproducing recorded native Windows dependency notices, not measuring the native graph.")
+    else:
+        if host != TARGET:
+            raise ValueError("authoritative notice generation requires native Windows x64 MSVC; use --check --recorded-native-graph for off-host review")
+        tree = subprocess.check_output(["cargo","tree","--locked","--offline","--color","never",
+            "--target",TARGET,"--edges","normal,build","--prefix","none","--format","{p}|{f}"],cwd=root).decode()
+        packages, features = resolved_graph(tree)
+        record_bytes = graph_record_bytes(graph_record(root, packages, features))
     cache = Path(os.environ.get("CARGO_HOME") or Path.home()/".cargo")/"registry/cache"
-    result = render(root, cache, checked_graph(tree))
+    result = render(root, cache, packages)
     if args.check:
         committed = out.read_bytes() if out.is_file() else None
-        if committed != result:
-            if args.diagnostic_dir is not None:
+        recorded = record_path.read_bytes() if record_path.is_file() else None
+        if committed != result or recorded != record_bytes:
+            if args.diagnostic_dir is not None and tree is not None:
                 mismatch_diagnostics(args.diagnostic_dir, result, committed, tree, root)
+                (args.diagnostic_dir/"windows-native-graph.json").write_bytes(record_bytes)
+                if recorded is not None:
+                    (args.diagnostic_dir/"committed-native-graph.json").write_bytes(recorded)
             current = sha(committed) if committed is not None else "missing"
-            raise ValueError(f"notices are stale or absent: {out.name} (committed {current}, generated {sha(result)})")
+            raise ValueError(f"notices or native graph are stale or absent (committed {current}, generated {sha(result)})")
     else:
+        record_path.write_bytes(record_bytes)
         out.write_bytes(result)
     print(f"{out.name}: {len(result)} bytes, SHA-256 {sha(result)}")
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, struct.error, tarfile.TarError, subprocess.CalledProcessError) as err:
+    except (OSError, ValueError, KeyError, TypeError, struct.error, tarfile.TarError, subprocess.CalledProcessError) as err:
         sys.exit(f"Notice check failed: {err}")

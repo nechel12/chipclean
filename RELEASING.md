@@ -4,7 +4,7 @@ This release workflow is manually dispatched from the protected `main` branch af
 
 ## Prepare the version
 
-1. Use a pull request to update the ChipClean package version in both `Cargo.toml` and `Cargo.lock`. Move the corresponding entries out of **Unreleased** in [CHANGELOG.md](CHANGELOG.md). Review licenses and any required notices for data, fonts and other bundled material.
+1. Use a pull request to update the ChipClean package version in both `Cargo.toml` and `Cargo.lock`. Move the corresponding entries out of **Unreleased** in [CHANGELOG.md](CHANGELOG.md). Review licenses and any required notices for data, fonts and other bundled material. Regenerate the Windows native dependency graph record and notice after Cargo.toml or Cargo.lock changes.
 2. Let Windows CI, dependency checks and code scanning finish on the reviewed change. Do not count skipped or unavailable checks as a pass. Merge the reviewed commit into `main`.
 3. Tag that exact reviewed commit from the current `main` history, including the updated manually dispatched release workflow, with the release signing key. Use an annotated SSH signature. A version must match the `vMAJOR.MINOR.PATCH` form, optionally with a prerelease suffix such as `-rc.1`; it must agree with Cargo. Do not move an existing release tag.
 
