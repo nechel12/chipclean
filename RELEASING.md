@@ -1,34 +1,45 @@
-# Releasing
+# Making a Windows release
 
-## Signing keys
+This release workflow is manually dispatched from the protected `main` branch after review. On commits containing the new workflow, pushing a tag does not publish a release. Historical commits still contain the former tag-push publisher: do **not** create fresh version tags on pre-migration history. Repository rules restrict creation of `v*` tags to the owner and prohibit updating or deleting them, including by the owner. Do not publish while data-loss bugs, redistribution permission for bundled data or required Windows tests remain unresolved.
 
-Release tags from 0.1.0 on are signed with the SSH key whose public part is
-in [docs/chipclean-release.pub](docs/chipclean-release.pub).
+## Prepare the version
 
-To verify a tag:
+1. Use a pull request to update the ChipClean package version in both `Cargo.toml` and `Cargo.lock`. Move the corresponding entries out of **Unreleased** in [CHANGELOG.md](CHANGELOG.md). Review licenses and any required notices for data, fonts and other bundled material.
+2. Let Windows CI, dependency checks and code scanning finish on the reviewed change. Do not count skipped or unavailable checks as a pass. Merge the reviewed commit into `main`.
+3. Tag that exact reviewed commit from the current `main` history, including the updated manually dispatched release workflow, with the release signing key. Use an annotated SSH signature. A version must match the `vMAJOR.MINOR.PATCH` form, optionally with a prerelease suffix such as `-rc.1`; it must agree with Cargo. Do not move an existing release tag.
 
-```sh
-git cat-file tag v0.1.0
-git verify-tag v0.1.0   # after adding the pubkey to allowed signers
-```
-
-## Create a release
-
-1. Update `CHANGELOG.md` (move Unreleased → new version).
-2. Bump `version` in `Cargo.toml` if needed.
-3. Commit: `git commit -m "chore(release): 0.1.0"`.
-4. Tag (signed):
+Example for the **new** version you have actually prepared (replace placeholders):
 
 ```sh
-git tag -s v0.1.0 -m "ChipClean 0.1.0"
-git push origin v0.1.0
+git -c gpg.format=ssh -c user.signingkey=<path-to-your-signing-key> tag -s vX.Y.Z <reviewed-commit> -m "ChipClean X.Y.Z"
+git push origin refs/tags/vX.Y.Z
 ```
 
-5. The `release.yml` workflow builds `chipclean.exe` on Windows, writes
-   `SHA256SUMS.txt`, and creates the GitHub Release with artifacts.
-6. Verify the workflow result and the attached checksums.
+The signing key stays on the maintainer's machine. The release public key is in [docs/chipclean-release.pub](docs/chipclean-release.pub). Verify it against a known trusted copy or fingerprint before trusting tags. For the existing signing key, the public fingerprint is `SHA256:bmmJBVAhta2hB21rZMya+ErsKYmR9Dqppb6QomIdcFs`.
 
-## Rules
+## Verify a tag yourself
 
-- Never push tags without a signed release tag.
-- Do not attach registry data or personal files to releases.
+From a trusted checkout, in Git Bash or a POSIX shell:
+
+```sh
+signers=$(mktemp)
+printf 'chipclean-release %s\n' "$(cat docs/chipclean-release.pub)" > "$signers"
+git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$signers" verify-tag v0.1.1
+status=$?
+rm -f -- "$signers"
+test "$status" -eq 0
+```
+
+A valid historical signature is not proof of version consistency: v0.1.1 was signed, but its Cargo metadata still says 0.1.0. The new release gate rejects that mismatch on future tags. Tag protection and the integrity of the trusted key on `main` matter independently of this check.
+
+## Publish and check
+
+In **Actions → Release → Run workflow**, select **main** and enter the signed tag. The verification job checks the annotation, signer from the release workflow's immutable dispatch commit, ancestry to that same commit and Cargo versions before building; it does not execute code from the tag. The signed commit is then tested and built on Windows x64, checked on the declared minimum Rust toolchain (1.95.0), and the normal and build dependencies for its Windows x64 target are audited using the policy from the immutable dispatch commit, not an earlier version of the script from the source tag. The complete lockfile, including other targets and test-only dependencies, remains visible in the report. Only the final publishing job receives write permission. It rechecks the tag object and checksum before creating the release. A prerelease tag produces a GitHub **Pre-release**.
+
+The release contains `chipclean-x64.exe` and `SHA256SUMS.txt`. A regular CI run also provides a short-lived Windows build as an Actions artifact; it is **not** a published release. Download the assets from the new release and compare the entire SHA-256 from PowerShell:
+
+```powershell
+Get-FileHash .\chipclean-x64.exe -Algorithm SHA256
+```
+
+The checksum checks the published download. The source tag signature is not an Authenticode signature on the Windows executable.

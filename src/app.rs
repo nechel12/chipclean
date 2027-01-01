@@ -139,15 +139,16 @@ impl ChipCleanApp {
         let Some(path) = args.get(position + 1) else {
             return;
         };
-        self.registry_editor
-            .open_import_path(std::path::PathBuf::from(path));
-        self.page = Page::RegistryEditor;
-    }
-
-    fn poll_preview_requests(&mut self) {
-        for path in config::take_preview_requests() {
-            self.registry_editor.open_import_path(path);
+        if self
+            .registry_editor
+            .enqueue_import_path(std::path::PathBuf::from(path))
+        {
             self.page = Page::RegistryEditor;
+        } else {
+            self.toast(crate::i18n::tr(
+                "Очередь предпросмотра .reg заполнена",
+                ".reg preview queue is full",
+            ));
         }
     }
 
@@ -197,7 +198,6 @@ impl ChipCleanApp {
 
 impl eframe::App for ChipCleanApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_preview_requests();
         self.cleanup.poll();
         self.cleanup.poll_clean();
         self.registry.poll_scan();

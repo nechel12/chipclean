@@ -18,10 +18,17 @@ pub fn show(ui: &mut Ui, state: &mut DiskAnalysisState) {
     if state.failed && state.result_matches_selection() {
         ui.colored_label(
             ERROR_TEXT,
-            tr(
-                "Сканирование завершилось неожиданно. Полных результатов нет.",
-                "The scan ended unexpectedly. No complete results are available.",
-            ),
+            if state.root_unavailable {
+                tr(
+                    "Не удалось открыть выбранный том. Проверьте, что он подключён и доступен.",
+                    "The selected volume could not be opened. Check that it is connected and accessible.",
+                )
+            } else {
+                tr(
+                    "Сканирование завершилось неожиданно. Полных результатов нет.",
+                    "The scan ended unexpectedly. No complete results are available.",
+                )
+            },
         );
     }
     if !state.completed || !state.result_matches_selection() {
@@ -163,6 +170,16 @@ fn summary(ui: &mut Ui, state: &DiskAnalysisState) {
                     .color(TEXT),
             );
             if state.completed && state.result_matches_selection() {
+                if state.read_errors > 0 {
+                    ui.colored_label(
+                        WARNING,
+                        crate::trf!(
+                            "Неполный результат: ошибок чтения — {}. Недоступные данные не включены.",
+                            "Partial result: {} read errors. Inaccessible data is not included.",
+                            state.read_errors
+                        ),
+                    );
+                }
                 ui.label(
                     RichText::new(crate::trf!(
                         "Затрачено: {} · показано крупнейших: {}",
@@ -174,8 +191,8 @@ fn summary(ui: &mut Ui, state: &DiskAnalysisState) {
                     .color(TEXT_MUTED),
                 );
                 ui.label(RichText::new(tr(
-                    "Оценка учитывает только прочитанные файлы, а не весь объём, занятый на диске.",
-                    "The estimate includes accessible files, not all space used on the drive.",
+                    "Сумма размеров прочитанных файлов, а не занятое место: жёсткие ссылки считаются отдельно.",
+                    "This sums readable file lengths, not space used on the drive. Hard links are counted separately.",
                 )).font(font(9.5)).color(TEXT_DIM));
             }
         });

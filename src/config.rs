@@ -1,6 +1,5 @@
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -78,60 +77,6 @@ pub fn background_result_path() -> PathBuf {
     log_dir().join("last-background.json")
 }
 
-/// A running instance cannot receive `--preview-reg` as a command-line
-/// argument. The second process leaves the path here and exits; the first one
-/// polls this queue and opens the import preview.
-pub fn preview_queue_path() -> PathBuf {
-    log_dir().join("pending-preview-reg.txt")
-}
-
-pub fn queue_preview(path: &Path) -> Result<()> {
-    queue_preview_at(path, &preview_queue_path())
-}
-
-fn queue_preview_at(path: &Path, queue: &Path) -> Result<()> {
-    if let Some(parent) = queue.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("не удалось создать {}", parent.display()))?;
-    }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(queue)
-        .with_context(|| format!("не удалось открыть {}", queue.display()))?;
-    writeln!(file, "{}", path.display())
-        .with_context(|| format!("не удалось записать {}", queue.display()))
-}
-
-pub fn take_preview_requests() -> Vec<PathBuf> {
-    take_preview_requests_at(&preview_queue_path())
-}
-
-fn take_preview_requests_at(queue: &Path) -> Vec<PathBuf> {
-    let Ok(raw) = fs::read_to_string(queue) else {
-        return Vec::new();
-    };
-    if raw.trim().is_empty() {
-        return Vec::new();
-    }
-    // The UI runs on one thread; a second process may append a line while we
-    // read it. Keep the queue file and simply consume complete lines.
-    let mut paths = Vec::new();
-    for line in raw.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        let path = PathBuf::from(line);
-        if path.is_file() {
-            paths.push(path);
-        } else {
-            tracing::warn!(path = %path.display(), "preview request is not a file");
-        }
-    }
-    let _ = fs::write(queue, "");
-    paths
-}
-
 pub fn backups_dir() -> PathBuf {
     log_dir().join("backups")
 }
@@ -198,30 +143,4 @@ fn explorer_exe() -> PathBuf {
     crate::win::paths::windows_dir()
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
         .join("explorer.exe")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preview_requests_roundtrip_and_clear() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("sample.reg");
-        fs::write(&file, "Windows Registry Editor Version 5.00\r\n").unwrap();
-        let queue = dir.path().join("queue.txt");
-
-        queue_preview_at(&file, &queue).unwrap();
-        assert_eq!(take_preview_requests_at(&queue), vec![file.clone()]);
-        assert!(take_preview_requests_at(&queue).is_empty());
-    }
-
-    #[test]
-    fn preview_requests_ignore_missing_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let queue = dir.path().join("queue.txt");
-        let missing = dir.path().join("missing.reg");
-        queue_preview_at(&missing, &queue).unwrap();
-        assert!(take_preview_requests_at(&queue).is_empty());
-    }
 }

@@ -518,6 +518,7 @@ fn findings(ui: &mut Ui, state: &mut RegistryState) {
     for (index, selected) in selection_changes {
         if let Some(finding) = state.findings.get_mut(index)
             && !finding.ignored
+            && finding.actionable()
         {
             finding.selected = selected;
         }
@@ -539,7 +540,7 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
         .inner_margin(Margin::same(11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!finding.ignored, |ui| {
+                ui.add_enabled_ui(!finding.ignored && finding.actionable(), |ui| {
                     if ui.checkbox(selected, "").changed() {
                         // The caller commits the change after the immutable loop.
                     }
@@ -565,7 +566,19 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
                         if finding.ignored {
                             widgets::badge(ui, "игнорируется", TEXT_DIM);
                         }
+                        if !finding.actionable() {
+                            widgets::badge(ui, "только проверка", WARNING);
+                        }
                     });
+                    if !finding.actionable() {
+                        ui.label(
+                            RichText::new(
+                                "Удаление раздела отключено: .reg не сохраняет все права и данные.",
+                            )
+                            .font(font(9.5))
+                            .color(WARNING),
+                        );
+                    }
                     ui.label(
                         RichText::new(&finding.detail)
                             .font(font(9.5))
@@ -602,7 +615,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
     let findings: Vec<_> = state
         .findings
         .iter()
-        .filter(|finding| finding.selected && !finding.ignored)
+        .filter(|finding| finding.cleanup_selected())
         .cloned()
         .collect();
     let finding_categories = findings

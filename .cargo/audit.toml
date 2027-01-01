@@ -1,8 +1,5 @@
+# Plain cargo audit reports the whole lockfile without advisory exceptions.
+# .github/scripts/windows_audit.py distinguishes the shipped Windows graph
+# from other target packages; it also prints the unfiltered lockfile findings.
 [advisories]
-# eframe pulls the accesskit_unix/zbus stack only for Linux targets;
-# ChipClean is Windows-only, so these crates are never compiled.
-ignore = [
-    "RUSTSEC-2026-0370", # zvariant
-    "RUSTSEC-2026-0371", # zbus_names
-    "RUSTSEC-2026-0372", # zvariant_derive
-]
+ignore = []
