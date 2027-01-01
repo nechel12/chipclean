@@ -877,6 +877,12 @@ impl EditorState {
             return;
         };
         let preview = Arc::clone(preview);
+        if preview.cleanup_candidate_backup {
+            if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
+                *error = Some(crate::core::reg_file::cleanup_backup_notice().to_owned());
+            }
+            return;
+        }
         if preview.delete_count() > 0 {
             if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
                 *error = Some(
@@ -886,11 +892,17 @@ impl EditorState {
             }
             return;
         }
-        if preview.deleted_value_count() > 0 && !self.import_ack {
+        if (preview.deleted_value_count() > 0
+            || crate::core::reg_file::legacy_cleanup_filename(&preview.path))
+            && !self.import_ack
+        {
             if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
                 *error = Some(
-                    "Отметьте подтверждение удаления разделов и значений перед импортом."
-                        .to_owned(),
+                    crate::i18n::tr(
+                        "Подтвердите явный импорт и возможную перезапись или удаление значений.",
+                        "Confirm explicit import and possible overwrite or deletion of values.",
+                    )
+                    .to_owned(),
                 );
             }
             return;
@@ -1506,6 +1518,7 @@ mod tests {
             hash: [0_u8; 32],
             view: registry_editor::RegistryView::Wow64,
             provenance: None,
+            cleanup_candidate_backup: false,
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),
@@ -1580,6 +1593,7 @@ mod tests {
             hash: [0_u8; 32],
             view: registry_editor::RegistryView::Wow64,
             provenance: None,
+            cleanup_candidate_backup: false,
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),

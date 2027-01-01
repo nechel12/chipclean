@@ -1425,6 +1425,12 @@ struct CleanupUndoManifest {
     entries: Vec<UndoEntry>,
 }
 
+impl CleanupUndoManifest {
+    fn deleted_entries(&self) -> impl Iterator<Item = &UndoEntry> {
+        self.entries.iter().filter(|entry| entry.deleted)
+    }
+}
+
 const UNDO_MANIFEST: &str = "cleanup-undo.json";
 
 #[derive(Debug, Clone)]
@@ -1668,7 +1674,7 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
     if findings.iter().any(|finding| !finding.actionable()) {
         bail!("Удаление целых разделов отключено.");
     }
-    let directory = format!("registry-{}", crate::core::unique_stamp());
+    let directory = format!("registry-cleanup-{}", crate::core::unique_stamp());
     let dir = base.join(&directory);
     fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
 
@@ -1706,6 +1712,13 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
             }],
             ExportView::Native,
         )?;
+        // A copy may exist for a candidate that was never deleted. Keep a
+        // purpose marker inside it even if the user later moves the file.
+        let text = text.replacen(
+            "\r\n",
+            &format!("\r\n{}\r\n", crate::core::reg_file::CLEANUP_BACKUP_MARKER),
+            1,
+        );
         let encoded = registry_export::encode_reg_file(&text);
         let path = dir.join(&file);
         crate::core::fs_atomic::write_bytes_atomic(&path, &encoded)?;
@@ -1775,7 +1788,7 @@ pub(crate) fn undo_cleanup_directory(
     let mut seen = std::collections::BTreeSet::new();
     let mut restored = 0;
     let mut errors = 0;
-    for entry in manifest.entries.iter().filter(|entry| entry.deleted) {
+    for entry in manifest.deleted_entries() {
         if !seen.insert(entry.id.as_str()) {
             errors += 1;
             continue;
@@ -2372,6 +2385,36 @@ mod tests {
         CURRENT_USER.remove_tree(&parent).unwrap();
         assert!(result.is_err());
         assert!(still_exists);
+    }
+
+    #[test]
+    fn cleanup_undo_plan_excludes_candidates_not_deleted() {
+        let deleted = UndoEntry {
+            id: "deleted".to_owned(),
+            hive: "HKEY_CURRENT_USER".to_owned(),
+            key_path: "mock".to_owned(),
+            value_name: "recreated".to_owned(),
+            file: "a.reg".to_owned(),
+            digest: [0; 32],
+            deleted: true,
+        };
+        let never_deleted = UndoEntry {
+            id: "never_deleted".to_owned(),
+            value_name: "newer".to_owned(),
+            deleted: false,
+            ..deleted.clone()
+        };
+        let manifest = CleanupUndoManifest {
+            schema: 1,
+            directory: "mock".to_owned(),
+            view: "wow64".to_owned(),
+            entries: vec![deleted, never_deleted],
+        };
+        let ids: Vec<_> = manifest
+            .deleted_entries()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, ["deleted"]);
     }
 
     #[test]

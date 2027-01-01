@@ -456,7 +456,18 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                             .collect::<Vec<_>>()
                             .join("\n"),
                     );
-                    if backup.truncated {
+                    if backup.cleanup_only {
+                        ui.label(
+                            RichText::new(crate::i18n::tr(
+                                "Неясное происхождение · только просмотр",
+                                "Uncertain provenance · view only",
+                            ))
+                            .font(font(8.5))
+                            .color(WARNING),
+                        )
+                        .on_hover_text(crate::core::reg_file::cleanup_backup_notice());
+                    }
+                    if backup.truncated && !backup.cleanup_only {
                         ui.label(
                             RichText::new(
                                 "Предпросмотр сокращён; восстановление прочитает весь файл",
@@ -483,7 +494,7 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                         "Восстановить",
                         ph::CLOCK_COUNTER_CLOCKWISE,
                         ACCENT,
-                        true,
+                        !backup.cleanup_only,
                         ui.id().with(("rollback-restore", index)),
                     )
                     .clicked()
