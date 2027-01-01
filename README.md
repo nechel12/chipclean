@@ -18,8 +18,8 @@ ChipClean is a Windows desktop utility for finding files that take up space and 
 
 ## Download and first scan
 
-1. On the [release page](https://github.com/nechel12/chipclean/releases/latest), download `chipclean-x64.exe` and `SHA256SUMS.txt` from **Assets**. No installer is needed.
-2. In the download folder, run `Get-FileHash .\chipclean-x64.exe -Algorithm SHA256` in PowerShell. Compare the entire hash with the line for `chipclean-x64.exe` in `SHA256SUMS.txt`. A match checks the download against the published file; it is not a Windows publisher signature.
+1. Open **Assets** on the [release page](https://github.com/nechel12/chipclean/releases/latest). Future builds using the current source will include `chipclean-windows-x64.zip` (the executable and license notices). The older v0.1.1 release has no portable ZIP: use `chipclean-x64.exe`. No installer is needed. Download `SHA256SUMS.txt` alongside the chosen file.
+2. Run `Get-FileHash .\chipclean-windows-x64.zip -Algorithm SHA256` in PowerShell (or specify `chipclean-x64.exe` for the separate executable). Compare the entire hash with the matching line in `SHA256SUMS.txt`. Then extract the ZIP if you downloaded it. A match checks the download against the published file; it is not a Windows publisher signature.
 3. Use a fully updated Windows 10 x64 or Windows 11 x64 system for testing. Older Windows 10 builds are not verified; the development source uses newer Windows APIs. Launch the executable. It requests administrator access at startup. In **System Cleanup** (Очистка системы), select a cache category and choose **Scan** (Сканировать). Review the category totals before deciding whether to clean anything. Leave Downloads, the Recycle Bin and background cleanup off for a first test.
 
 ## What you can inspect
@@ -53,4 +53,4 @@ The local build is `target\release\chipclean.exe`; **chipclean-x64.exe** is its 
 
 ## License
 
-ChipClean's own code is licensed under [Apache-2.0](LICENSE). Dependencies, fonts and optional Winapp2 rules have their own licenses. The current tweak catalog identifies Reg Organizer configuration as its source; permission to redistribute that data under Apache-2.0 has not been established here.
+ChipClean's own code is licensed under [Apache-2.0](LICENSE). Dependencies, fonts and optional Winapp2 rules have their own licenses. For the planned Windows build, see the [third-party notices](THIRD_PARTY_NOTICES.txt) and how they are [generated](docs/third-party/README.md). The current tweak catalog identifies Reg Organizer configuration as its source; permission to redistribute that data under Apache-2.0 has not been established here.

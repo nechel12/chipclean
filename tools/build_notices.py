@@ -1,0 +1,316 @@
+"""Generate offline Windows license notices from the exact Cargo.lock and verified .crates.
+
+No archives are extracted and no build scripts are run. Fetch the locked dependencies first.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import struct
+import subprocess
+import sys
+import tarfile
+import tomllib
+
+TARGET = "x86_64-pc-windows-msvc"
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+MAX_TEXT = 2 * 1024 * 1024
+LICENSE_NAME = re.compile(r"^(?:(?:license|licence|copying|notices?|copyright|unlicense|ofl|ufl)(?:$|[._-])|.*-(?:license|licence)(?:$|[._-]))", re.I)
+TREE_LINE = re.compile(r"([a-zA-Z0-9][a-zA-Z0-9_-]*) v([0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?(?:\+[a-zA-Z0-9.-]+)?)(?:\s+.*)?")
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def graph(tree):
+    result = set()
+    for line in tree.splitlines():
+        line = line.strip()
+        if not line or line == "[build-dependencies]":
+            continue
+        match = TREE_LINE.fullmatch(line)
+        if not match:
+            raise ValueError(f"unrecognized cargo tree row: {line!r}")
+        result.add(match.groups())
+    if sum(name == "chipclean" for name, _ in result) != 1 or len(result) < 2:
+        raise ValueError("incomplete Windows dependency graph")
+    return sorted(item for item in result if item[0] != "chipclean")
+
+def checked_graph(tree):
+    rows = []
+    features = collections.defaultdict(set)
+    for raw in tree.splitlines():
+        if not raw.strip() or raw.strip() == "[build-dependencies]":
+            continue
+        if "|" not in raw:
+            raise ValueError(f"missing resolved Cargo features: {raw!r}")
+        name, flags = raw.rsplit("|", 1)
+        match = TREE_LINE.fullmatch(name.strip())
+        if not match:
+            raise ValueError(f"unrecognized Cargo package: {name!r}")
+        flags = flags.removesuffix(" (*)").strip()
+        features[match[1]].update(x for x in flags.split(",") if x)
+        rows.append(name.strip())
+    if ("regular" not in features["egui-phosphor"] or
+            features["egui-phosphor"] - {"default", "regular"}):
+        raise ValueError("review enabled Phosphor font variants")
+    if "epaint_default_fonts" not in features:
+        raise ValueError("review a change to the default font package")
+    sqlite = features["libsqlite3-sys"]
+    if "bundled" not in sqlite or any("sqlcipher" in f for f in sqlite):
+        raise ValueError("review the bundled SQLite variant")
+    return graph("\n".join(rows))
+
+def checked_archive(node, cache):
+    name, version = node["name"], node["version"]
+    if node.get("source") != REGISTRY or not re.fullmatch(r"[a-f0-9]{64}", node.get("checksum", "")):
+        raise ValueError(f"unsupported or unpinned package: {name} {version}")
+    for path in sorted(cache.glob(f"*/{name}-{version}.crate")):
+        data = path.read_bytes()
+        if sha(data) == node["checksum"]:
+            return data
+    raise ValueError(f"missing checksum-matching .crate: {name} {version}; run cargo fetch --locked --target {TARGET}")
+
+def text_file(data, label):
+    if not data or len(data) > MAX_TEXT or b"\0" in data:
+        raise ValueError(f"invalid or oversized notice: {label}")
+    try:
+        text = data.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeError as err:
+        raise ValueError(f"non-UTF-8 notice {label}; review manually") from err
+    if not text.strip():
+        raise ValueError(f"empty notice: {label}")
+    return text if text.endswith("\n") else text + "\n"
+
+def font_names(data):
+    """Preserve copyright and licensing fields from verified, bundled TrueType fonts."""
+    if len(data) < 12:
+        raise ValueError("short font directory")
+    count = struct.unpack_from(">H", data, 4)[0]
+    table = None
+    for i in range(count):
+        tag, _, start, size = struct.unpack_from(">4sIII", data, 12 + 16*i)
+        if tag == b"name":
+            if start + size > len(data):
+                raise ValueError("font name table outside file")
+            table = data[start:start+size]
+            break
+    if table is None:
+        raise ValueError("font has no name table")
+    _, count, offset = struct.unpack_from(">HHH", table)
+    result = set()
+    for i in range(count):
+        platform, encoding, _lang, name_id, length, start = struct.unpack_from(">HHHHHH", table, 6+12*i)
+        if name_id not in {0, 13, 14}:
+            continue
+        if offset+start+length > len(table):
+            raise ValueError("font name outside name table")
+        raw = table[offset+start:offset+start+length]
+        if platform in {0, 3}:
+            value = raw.decode("utf-16-be")
+        elif platform == 1 and encoding == 0:
+            value = raw.decode("mac_roman")
+        else:
+            raise ValueError("unrecognized font-name encoding; review the bundled font")
+        if value.strip():
+            result.add((name_id, value.strip()))
+    return "".join(f"name ID {idx}: {v}\n" for idx,v in sorted(result))
+
+def collect_archive(data, node):
+    """Read (never extract) checked crate members. Reject malformed or ambiguous paths."""
+    name, version = node["name"], node["version"]
+    prefix = f"{name}-{version}/"
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        by_path = {}
+        for file in archive:
+            if not file.name.startswith(prefix):
+                raise ValueError(f"unexpected crate entry: {name} {file.name}")
+            path = file.name[len(prefix):]
+            if not file.isfile():
+                continue
+            if (not path or path in by_path or "\\" in path or
+                    any(part in {"", ".", ".."} for part in path.split("/"))):
+                raise ValueError(f"ambiguous crate path: {name} {path}")
+            by_path[path] = file
+
+        def read(path, limit=MAX_TEXT):
+            member = by_path[path]
+            if member.size > limit:
+                raise ValueError(f"oversized entry: {name} {path}")
+            return archive.extractfile(member).read()
+
+        def prefix_bytes(path, limit):
+            return archive.extractfile(by_path[path]).read(limit)
+
+        manifest = tomllib.loads(read("Cargo.toml").decode())["package"]
+        if (manifest["name"], manifest["version"]) != (name, version):
+            raise ValueError("Cargo.lock identity does not match the archive")
+        records = {}
+        root_license = False
+        declared_file = manifest.get("license-file", "").removeprefix("./")
+        if declared_file and declared_file not in by_path:
+            raise ValueError(f"declared license file absent: {name} {declared_file}")
+        for path in sorted(by_path):
+            p = PurePosixPath(path)
+            if (LICENSE_NAME.match(p.name) or path == declared_file or
+                    any(x.lower() in {"licenses", "licences", "notices"} for x in p.parts[:-1]) or
+                    (name == "epaint_default_fonts" and path == "fonts/Hack-Regular.txt")):
+                records[path] = text_file(read(path), f"{name}:{path}")
+                root_license |= len(p.parts) == 1 or path == declared_file
+        vcs = (json.loads(read(".cargo_vcs_info.json"))["git"].get("sha1")
+               if ".cargo_vcs_info.json" in by_path else None)
+
+        if name in {"accesskit", "accesskit_consumer", "accesskit_windows", "accesskit_winit"}:
+            # Their upstream root MIT file omits copyright lines carried in the source files.
+            heads = set()
+            for path in sorted(k for k in by_path if k.startswith("src/") and k.endswith(".rs")):
+                head = prefix_bytes(path, 8192).decode("utf-8", errors="ignore")
+                heads.update(line[3:].strip() for line in head.splitlines() if line.startswith("// Copyright "))
+            if not heads:
+                raise ValueError(f"review changed copyright notices in {name}")
+            records["src/*.rs (source copyright notices)"] = "\n".join(sorted(heads)) + "\n"
+
+        # These are actually compiled in the application, not generic fonts installed on Windows.
+        if name == "epaint_default_fonts":
+            expected = {"Hack-Regular.ttf": "Hack-Regular.txt", "NotoEmoji-Regular.ttf": "OFL.txt",
+                        "Ubuntu-Light.ttf": "UFL.txt", "emoji-icon-font.ttf": "emoji-icon-font-mit-license.txt"}
+            if {k for k in by_path if k.startswith("fonts/") and k.lower().endswith(".ttf")} != {"fonts/"+k for k in expected}:
+                raise ValueError("changed epaint fonts: review their terms before packaging")
+            for font, notice in expected.items():
+                if "fonts/"+notice not in records:
+                    raise ValueError(f"no notice for bundled font {font}")
+                metadata = font_names(read("fonts/"+font))
+                if metadata:
+                    records["fonts/"+font+" (name table)"] = metadata
+        if name == "khronos_api":
+            # The Windows GL bindings are generated from these API registries.
+            for path in ("api/xml/gl.xml", "api/xml/wgl.xml"):
+                header = prefix_bytes(path, 16000).decode("utf-8")
+                match = re.search(r"<comment>\s*(.*?)\s*</comment>", header, re.S)
+                if not match or "Copyright" not in match[1]:
+                    raise ValueError(f"review changed Khronos registry copyright: {path}")
+                records[path + " (registry header)"] = match[1] + "\n"
+        if name == "libsqlite3-sys":
+            # Cargo enables bundled SQLite (not SQLCipher); preserve the source declaration too.
+            path = "sqlite3/sqlite3.c"
+            header = prefix_bytes(path, 16000).decode("utf-8")
+            match = re.search(r"^\*\* The author disclaims copyright.*?^\*\*    May you share freely, never taking more than you give\.$", header, re.M | re.S)
+            if not match:
+                raise ValueError("review changed SQLite source declaration")
+            records[path + " (source declaration)"] = re.sub(r"^\*\* ?", "", match[0], flags=re.M) + "\n"
+        font_sha = None
+        if name == "egui-phosphor":
+            data = read("res/Phosphor.ttf")
+            font_sha = sha(data)
+            records["res/Phosphor.ttf (name table)"] = font_names(data)
+        return manifest, vcs, root_license, records, font_sha
+
+def supplement(s, folder):
+    name = s["local"]
+    if PurePosixPath(name).name != name or "\\" in name:
+        raise ValueError("invalid supplemental file name")
+    data = (folder/"supplements"/name).read_bytes()
+    git_id = hashlib.sha1(b"blob "+str(len(data)).encode()+b"\0"+data, usedforsecurity=False).hexdigest()
+    if sha(data) != s["sha256"] or git_id != s["git_blob"]:
+        raise ValueError(f"checksum mismatch for supplement {name}")
+    url = f'https://github.com/{s["repo"]}/blob/{s["ref"]}/{s["path"]}'
+    return url, text_file(data, name)
+
+def render(root, cache, packages):
+    lock = (root/"Cargo.lock").read_bytes()
+    nodes = collections.defaultdict(list)
+    for p in tomllib.loads(lock.decode())["package"]:
+        nodes[p["name"], p["version"]].append(p)
+    folder = root/"docs/third-party"
+    cfg = json.loads((folder/"sources.json").read_text(encoding="utf-8"))
+    by_ref = collections.defaultdict(list)
+    for source in cfg["sources"]:
+        by_ref[source["ref"]].append(source)
+    parts = ["ChipClean | Third-party notices for the Windows x64 build", "",
+             "Target: " + TARGET, "Cargo.lock SHA-256: " + sha(lock),
+             f"External package versions in Cargo's Windows normal/build graph: {len(packages)}",
+             "This is a conservative inventory: it includes build tools and proc macros,",
+             "not a claim that every listed package is linked into the executable.",
+             "Build input: cargo tree --locked --offline --target x86_64-pc-windows-msvc --edges normal,build.",
+             "License expressions are the upstream crates' declarations, not ChipClean's license.",
+             "Local Segoe UI files are not included. Separately downloaded Winapp2 rules and",
+             "the project's tweak catalog are not licensed by this document.", "",
+             "Fonts: Hack Regular (Hack-Regular.txt); Noto Emoji (OFL.txt); Ubuntu Light (UFL.txt);",
+             "emoji-icon-font (emoji-icon-font-mit-license.txt); Phosphor Regular (upstream icon MIT).",
+             "SQLite: the bundled sqlite3.c declaration is listed with libsqlite3-sys.", "",
+             "Package index (notice IDs refer to the full texts below)", ""]
+    texts = {}
+    refs = set()
+    for n,v in packages:
+        if len(nodes[n,v]) != 1:
+            raise ValueError(f"missing or ambiguous locked package: {n} {v}")
+        node = nodes[n,v][0]
+        manifest, vcs, has_root, records, font_sha = collect_archive(checked_archive(node, cache), node)
+        key = f"{n}@{v}"
+        extras = cfg["missing_package_roots"].get(key)
+        if extras:
+            if vcs != extras or extras not in by_ref:
+                raise ValueError(f"review upstream revision for {key}")
+            for s in by_ref[extras]:
+                link, content = supplement(s, folder)
+                records[link] = content
+            refs.add(key)
+            has_root = True
+        if key == cfg["phosphor"]["package"]:
+            font = cfg["phosphor"]
+            if font_sha != font["font_sha256"]:
+                raise ValueError("bundled Phosphor font changed; check the upstream match")
+            if not by_ref.get(font["ref"]):
+                raise ValueError("missing upstream Phosphor font license")
+            for s in by_ref[font["ref"]]:
+                link, content = supplement(s, folder)
+                records[link + " (Phosphor Regular font)"] = content
+            refs.add(key)
+        elif n == "egui-phosphor":
+            raise ValueError("review the updated icon crate/font against its upstream release")
+        if not records or not has_root:
+            raise ValueError(f"review a missing root license for {key}")
+        expression = manifest.get("license") or manifest.get("license-file") or "(not declared)"
+        parts.extend([f"{n} {v} | declared: {expression}",
+                      f"  https://crates.io/crates/{n}/{v} | .crate SHA-256 {node['checksum']}"])
+        for path, content in sorted(records.items()):
+            digest = sha(content.encode())
+            texts[digest] = content
+            parts.append(f"  {digest} | {path}")
+    if refs != set(cfg["missing_package_roots"]) | {cfg["phosphor"]["package"]}:
+        raise ValueError("unused supplemental records: update the mapping after dependency changes")
+    parts += ["", f"Complete notices ({len(texts)} distinct texts; IDs hash UTF-8 with LF line endings)", ""]
+    for digest, content in sorted(texts.items()):
+        parts.extend(["="*72, digest, "", content])
+    return "\n".join(parts).encode("utf-8")
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--check", action="store_true", help="compare rather than overwrite")
+    cli.add_argument("--output", type=Path, default=Path("THIRD_PARTY_NOTICES.txt"))
+    cli.add_argument("--root", type=Path, help="source checkout to verify (defaults to this repository)")
+    args = cli.parse_args(argv)
+    root = args.root.resolve() if args.root else Path(__file__).resolve().parents[1]
+    out = args.output if args.output.is_absolute() else root/args.output
+    tree = subprocess.check_output(["cargo","tree","--locked","--offline","--color","never",
+        "--target",TARGET,"--edges","normal,build","--prefix","none","--format","{p}|{f}"],cwd=root).decode()
+    cache = Path(os.environ.get("CARGO_HOME") or Path.home()/".cargo")/"registry/cache"
+    result = render(root, cache, checked_graph(tree))
+    if args.check:
+        if not out.is_file() or out.read_bytes() != result:
+            current = sha(out.read_bytes()) if out.is_file() else "missing"
+            raise ValueError(f"notices are stale or absent: {out.name} (committed {current}, generated {sha(result)})")
+    else:
+        out.write_bytes(result)
+    print(f"{out.name}: {len(result)} bytes, SHA-256 {sha(result)}")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, struct.error, tarfile.TarError, subprocess.CalledProcessError) as err:
+        sys.exit(f"Notice check failed: {err}")

@@ -5,3 +5,7 @@
 *.ico binary
 *.png binary
 *.jpg binary
+
+# Preserve original license text and keep generated notices folded in code review.
+/THIRD_PARTY_NOTICES.txt text eol=lf linguist-generated=true whitespace=-trailing-space
+/docs/third-party/supplements/* -text linguist-vendored=true whitespace=-trailing-space
