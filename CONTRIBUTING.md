@@ -1,50 +1,30 @@
-# Contributing
+# Contributing to ChipClean
 
-Thanks for your interest! Bug reports and pull requests are welcome.
+Read the [Code of Conduct](CODE_OF_CONDUCT.md) before opening an issue or a pull request.
 
-## Code of Conduct
+## Report a bug
 
-All participation implies agreement with
-[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+Include the release tag or exact commit, Windows version, section of the application, expected result and what happened. A minimal example using invented filenames or registry entries is usually more useful than a full log. Do not attach real registry exports, snapshots, usernames or unredacted logs. Use the [security policy](SECURITY.md) for private reports of a security issue.
 
-## Bug reports
+## Change and test
 
-Include: version (Settings → О программе), OS, what was done, what happened,
-expected result, and relevant log lines from `%LOCALAPPDATA%\ChipClean`
-(`chipclean.log`, `operations.jsonl`). Do not attach registry dumps or
-personal files.
+ChipClean targets Windows x64. See the [build instructions](README.md#build-from-source) for the toolchain. Test in a disposable Windows VM or on temporary synthetic fixtures; do not clean a workstation or change its registry as a test.
 
-## Development
+- `src/core/`: scans, cleanup plans, rollback, registry operations and scheduling.
+- `src/win/`: Windows API bindings and helpers.
+- `src/ui/`: egui pages. Check user-facing labels in both languages.
+- `src/i18n.rs`: language selection and shared translations.
+- `src/core/tweaks_data.rs`: catalog entries. For additions, cite an independent, redistributable source and explain how to restore the previous setting. Do not copy descriptions or entries from another product merely because its configuration can be read.
 
-Requirements: Rust 1.95+, Windows 10/11.
+Use the committed lockfile:
 
-Checks a change must pass:
-
-```sh
+```powershell
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build --release
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
 ```
 
-Run the full set before pushing. AI-assisted changes are welcome but must be
-reviewed by a human before merge (branch protection requires a pull request).
+Open a focused pull request with the observed problem, the change and the checks you ran. List any scenarios that still need a Windows test. If a change can delete or overwrite data, include a regression test that checks what must remain untouched. AI-assisted changes still need review before merging.
 
-## Project structure
-
-- `src/core` — logic: cleaner, registry, startup, privacy, community, tweaks,
-  disk analysis, rollback, scheduling, shell integration.
-- `src/ui` — egui pages.
-- `src/i18n.rs` — ru/en localization.
-- `src/core/tweaks_data.rs` — generated tweak catalog (from Reg Organizer's
-  open config; keep the generator reproducible).
-
-## Commit style
-
-- Conventional Commits: `feat`, `fix`, `refactor`, `style`, `docs`, `ci`,
-  `chore`.
-- Keep commits thematic and buildable.
-
-## Release process
-
-See [RELEASING.md](RELEASING.md).
+See [RELEASING.md](RELEASING.md) for the release process.
