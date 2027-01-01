@@ -77,6 +77,23 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // UAC may have used credentials of another account. Do not initialize
+    // profile paths, logs or scheduled cleanup for a different interactive SID.
+    if let Err(err) = win::unelevated::verify_current_interactive_actor() {
+        if background.is_some() {
+            return Err(err).context(
+                "Не удалось подтвердить интерактивного пользователя; очистка не запущена",
+            );
+        }
+        win::dialog::error(
+            "ChipClean",
+            &format!(
+                "Не удалось подтвердить текущего пользователя Windows. Данные профиля не изменены.\n{err:#}"
+            ),
+        );
+        return Err(err);
+    }
+
     if let Some(logon) = background {
         // A scheduled task never elevates and must share the GUI's instance lock.
         let settings = config::load();

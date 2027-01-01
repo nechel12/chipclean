@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -8,12 +8,12 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+use anyhow::{Result, bail};
 use crossbeam_channel::Sender;
-use walkdir::WalkDir;
 
 use super::{
     model::{CategoryId, CleanupCategory, ScanTarget},
-    path_guard::{FileStamp, GuardedPath},
+    path_guard::{FileIdentity, FileStamp, GuardedPath},
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -21,6 +21,72 @@ pub struct ScanOutcome {
     pub bytes: u64,
     pub files: u64,
     pub errors: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlannedFile {
+    pub path: PathBuf,
+    pub stamp: FileStamp,
+    pub root: FileIdentity,
+}
+
+#[derive(Debug)]
+pub(crate) struct CategoryPlan {
+    pub id: CategoryId,
+    pub outcome: ScanOutcome,
+    pub files: Vec<PlannedFile>,
+    pub recycle_bin: Option<crate::win::recycle_bin::RecycleBinInfo>,
+    pub warnings: Vec<String>,
+}
+
+impl CategoryPlan {
+    pub(crate) fn empty(id: CategoryId) -> Self {
+        Self {
+            id,
+            outcome: ScanOutcome::default(),
+            files: Vec::new(),
+            recycle_bin: None,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// One budget per scan, across all categories. Exceeding it invalidates the
+/// scan instead of silently constructing a partial deletion plan.
+pub(crate) struct PlanBudget {
+    records: usize,
+    bytes: usize,
+    max_records: usize,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl Default for PlanBudget {
+    fn default() -> Self {
+        Self::new(200_000, 64 * 1024 * 1024)
+    }
+}
+
+impl PlanBudget {
+    pub(crate) fn new(max_records: usize, max_bytes: usize) -> Self {
+        Self {
+            records: 0,
+            bytes: 0,
+            max_records,
+            max_bytes,
+            exceeded: false,
+        }
+    }
+
+    fn add(&mut self, path: &Path) -> bool {
+        self.records = self.records.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(path.as_os_str().len())
+            .saturating_add(std::mem::size_of::<PlannedFile>());
+        self.exceeded |= self.records > self.max_records || self.bytes > self.max_bytes;
+        !self.exceeded
+    }
 }
 
 #[derive(Debug)]
@@ -33,8 +99,9 @@ pub enum ScanEvent {
     },
     CategoryFinished {
         id: CategoryId,
-        outcome: ScanOutcome,
+        plan: CategoryPlan,
     },
+    Failed(String),
     Finished {
         total_bytes: u64,
         total_files: u64,
@@ -47,11 +114,15 @@ pub enum ScanEvent {
 pub(crate) struct WalkStats {
     pub errors: u64,
     pub cancelled: bool,
+    pub warnings: Vec<String>,
+    limit_exceeded: bool,
+    examined: usize,
 }
 
 pub fn spawn(
     categories: Vec<CleanupCategory>,
     downloads_days: u32,
+    cutoff: SystemTime,
     cancel: Arc<AtomicBool>,
     tx: Sender<ScanEvent>,
 ) -> JoinHandle<()> {
@@ -66,6 +137,7 @@ pub fn spawn(
             let mut total_files = 0_u64;
             let mut total_errors = 0_u64;
             let mut cancelled = false;
+            let mut budget = PlanBudget::default();
 
             for category in &categories {
                 if cancel.load(Ordering::Relaxed) {
@@ -80,15 +152,27 @@ pub fn spawn(
                     return;
                 }
 
-                let outcome = scan_category(category, downloads_days, &cancel);
-                total_bytes += outcome.bytes;
-                total_files += outcome.files;
-                total_errors += outcome.errors;
-
+                let plan = match collect_plan(
+                    category,
+                    downloads_days,
+                    Some(cutoff),
+                    &cancel,
+                    &mut budget,
+                    true,
+                ) {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        let _ = tx.send(ScanEvent::Failed(err.to_string()));
+                        return;
+                    }
+                };
+                total_bytes = total_bytes.saturating_add(plan.outcome.bytes);
+                total_files = total_files.saturating_add(plan.outcome.files);
+                total_errors = total_errors.saturating_add(plan.outcome.errors);
                 if tx
                     .send(ScanEvent::CategoryFinished {
                         id: category.id,
-                        outcome,
+                        plan,
                     })
                     .is_err()
                 {
@@ -112,45 +196,70 @@ pub fn spawn(
         .expect("не удалось создать поток сканирования")
 }
 
-fn scan_category(
+pub(crate) fn collect_plan(
     category: &CleanupCategory,
     downloads_days: u32,
+    cutoff: Option<SystemTime>,
     cancel: &AtomicBool,
-) -> ScanOutcome {
-    let mut outcome = ScanOutcome::default();
-
+    budget: &mut PlanBudget,
+    allow_bulk: bool,
+) -> Result<CategoryPlan> {
+    let mut plan = CategoryPlan::empty(category.id);
     for target in &category.targets {
-        if let ScanTarget::RecycleBin = target {
-            match crate::win::recycle_bin::query() {
-                Ok(info) => {
-                    outcome.bytes += info.bytes;
-                    outcome.files += info.items;
+        if matches!(target, ScanTarget::RecycleBin) {
+            if allow_bulk {
+                match crate::win::recycle_bin::query() {
+                    Ok(info) => {
+                        plan.outcome.bytes = plan.outcome.bytes.saturating_add(info.bytes);
+                        plan.outcome.files = plan.outcome.files.saturating_add(info.items);
+                        plan.recycle_bin = Some(info);
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "recycle bin query failed");
+                        plan.outcome.errors += 1;
+                    }
                 }
-                Err(err) => {
-                    tracing::debug!(%err, "recycle bin query failed");
-                    outcome.errors += 1;
-                }
+            } else {
+                plan.outcome.errors += 1;
             }
         }
-
-        if let ScanTarget::ChipCleanQuarantine = target {
+        if matches!(target, ScanTarget::ChipCleanQuarantine) {
             let stats = crate::core::quarantine::stats();
-            // Quarantine purge is temporarily unavailable until an indexed
-            // snapshot can be approved. Never mark its live contents as eligible.
-            outcome.errors = outcome
+            plan.outcome.errors = plan
+                .outcome
                 .errors
                 .saturating_add(stats.errors)
                 .saturating_add(u64::from(stats.files > 0 || stats.bytes > 0));
         }
     }
-
-    let stats = walk_category_files(category, downloads_days, cancel, None, |_, metadata, _| {
-        outcome.bytes = outcome.bytes.saturating_add(metadata.len());
-        outcome.files = outcome.files.saturating_add(1);
-    });
-    outcome.errors = outcome.errors.saturating_add(stats.errors);
-
-    outcome
+    let stats = walk_category_files(
+        category,
+        downloads_days,
+        cancel,
+        cutoff,
+        |path, metadata, stamp, root| {
+            if !budget.add(path) {
+                return false;
+            }
+            plan.outcome.bytes = plan.outcome.bytes.saturating_add(metadata.len());
+            plan.outcome.files = plan.outcome.files.saturating_add(1);
+            plan.files.push(PlannedFile {
+                path: path.to_path_buf(),
+                stamp,
+                root,
+            });
+            true
+        },
+    );
+    if budget.exceeded || stats.limit_exceeded {
+        bail!(crate::i18n::tr(
+            "Превышен лимит плана очистки. Уменьшите число выбранных разделов и повторите сканирование.",
+            "The cleanup plan exceeded its safety limit. Select fewer categories and scan again."
+        ));
+    }
+    plan.outcome.errors = plan.outcome.errors.saturating_add(stats.errors);
+    plan.warnings = stats.warnings;
+    Ok(plan)
 }
 
 pub(crate) fn walk_category_files(
@@ -158,11 +267,14 @@ pub(crate) fn walk_category_files(
     downloads_days: u32,
     cancel: &AtomicBool,
     not_modified_after: Option<SystemTime>,
-    mut visit: impl FnMut(&Path, &std::fs::Metadata, FileStamp),
+    mut visit: impl FnMut(&Path, &std::fs::Metadata, FileStamp, FileIdentity) -> bool,
 ) -> WalkStats {
     let mut stats = WalkStats {
         errors: 0,
         cancelled: false,
+        warnings: Vec::new(),
+        limit_exceeded: false,
+        examined: 0,
     };
 
     'targets: for target in &category.targets {
@@ -186,135 +298,148 @@ pub(crate) fn walk_category_files(
             *min_age_days
         };
 
-        for root in source.resolve() {
-            // Reject redirected roots before resolving or traversing them. Keep
-            // a directory root pinned while walking, and a single-file target's
-            // original identity for the callback below.
-            let Ok(observed) = GuardedPath::observe(&root) else {
+        let roots = match source.resolve(cancel) {
+            Ok(roots) => roots,
+            Err(err) => {
                 stats.errors += 1;
+                stats.warnings.push(err.to_string());
+                tracing::warn!(%err, "cleanup source rejected");
                 continue;
-            };
-            let (Ok(root_meta), Ok(root_stamp)) = (observed.metadata(), observed.stamp()) else {
+            }
+        };
+        for root in roots {
+            let (Ok(root_meta), Ok(root_id)) = (root.guard.metadata(), root.guard.identity())
+            else {
                 stats.errors += 1;
                 continue;
             };
             if root_meta.is_dir()
                 && !root
+                    .path
                     .components()
                     .any(|component| matches!(component, std::path::Component::Normal(_)))
             {
                 stats.errors += 1;
                 continue;
             }
-            let _root_guard = if root_meta.is_dir() {
-                drop(observed);
-                match GuardedPath::pin(&root) {
-                    Ok(guard) if guard.identity().ok() == Some(root_stamp.identity) => guard,
-                    _ => {
-                        stats.errors += 1;
-                        continue;
-                    }
-                }
-            } else {
-                observed
+            // Every directory is pinned during its own enumeration, and each
+            // child is opened without following reparse points. The held root
+            // guard comes from literal/guarded source resolution above: no
+            // unchecked wildcard or root replacement gap.
+            let mut context = GuardedWalk {
+                stats: &mut stats,
+                cancel,
+                root_id,
+                days,
+                cutoff: not_modified_after,
+                max_depth: *max_depth,
+                visit: &mut visit,
             };
-
-            let mut walker = WalkDir::new(&root)
-                .follow_links(false)
-                .follow_root_links(false);
-            if *max_depth > 0 {
-                walker = walker.max_depth(*max_depth);
-            }
-
-            for (index, entry) in walker.into_iter().filter_entry(should_visit).enumerate() {
-                if index % 256 == 0 && cancel.load(Ordering::Relaxed) {
-                    stats.cancelled = true;
-                    break 'targets;
-                }
-
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(err) => {
-                        tracing::trace!(path = %root.display(), %err, "walk error");
-                        stats.errors += 1;
-                        continue;
-                    }
-                };
-
-                if !entry.file_type().is_file() || entry.file_type().is_symlink() {
-                    continue;
-                }
-
-                // Take the metadata and file identity from one pinned handle.
-                // The cleanup callback must recheck this stamp on the handle
-                // it will actually delete through; a replacement is not eligible.
-                let Ok(guard) = GuardedPath::pin(entry.path()) else {
-                    stats.errors += 1;
-                    continue;
-                };
-                let (Ok(metadata), Ok(stamp)) = (guard.metadata(), guard.stamp()) else {
-                    stats.errors += 1;
-                    continue;
-                };
-                if !metadata.is_file() || (!root_meta.is_dir() && stamp != root_stamp) {
-                    stats.errors += 1;
-                    continue;
-                }
-
-                if days > 0 && !is_older_than(metadata.modified().ok(), days) {
-                    continue;
-                }
-
-                if let Some(cutoff) = not_modified_after
-                    && metadata
-                        .modified()
-                        .map(|modified| modified > cutoff)
-                        .unwrap_or(true)
-                {
-                    continue;
-                }
-
-                drop(guard);
-                visit(entry.path(), &metadata, stamp);
-            }
-
-            if cancel.load(Ordering::Relaxed) {
-                stats.cancelled = true;
+            if !context.walk(&root.path, &root.guard, 0) {
                 break 'targets;
             }
         }
     }
-
     stats
 }
 
-fn should_visit(entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return true;
-    }
+struct GuardedWalk<'a, F> {
+    stats: &'a mut WalkStats,
+    cancel: &'a AtomicBool,
+    root_id: FileIdentity,
+    days: u32,
+    cutoff: Option<SystemTime>,
+    max_depth: usize,
+    visit: &'a mut F,
+}
 
-    if entry.file_type().is_symlink() {
-        return false;
-    }
-
-    if !entry.file_type().is_dir() {
-        return true;
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-        if let Ok(metadata) = std::fs::symlink_metadata(entry.path())
-            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
+impl<F> GuardedWalk<'_, F>
+where
+    F: FnMut(&Path, &std::fs::Metadata, FileStamp, FileIdentity) -> bool,
+{
+    fn walk(&mut self, path: &Path, guard: &GuardedPath, depth: usize) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.stats.cancelled = true;
             return false;
         }
+        self.stats.examined = self.stats.examined.saturating_add(1);
+        if self.stats.examined > 500_000 || depth > 128 {
+            self.stats.limit_exceeded = true;
+            return false;
+        }
+        if !guard.within_root(self.root_id).unwrap_or(false) {
+            self.stats.errors += 1;
+            return true;
+        }
+        let Ok(metadata) = guard.metadata() else {
+            self.stats.errors += 1;
+            return true;
+        };
+        if metadata.is_file() {
+            if self.days > 0 && !is_older_than(metadata.modified().ok(), self.days) {
+                return true;
+            }
+            if let Some(cutoff) = self.cutoff
+                && metadata
+                    .modified()
+                    .map(|modified| modified > cutoff)
+                    .unwrap_or(true)
+            {
+                return true;
+            }
+            let Ok(stamp) = guard.stamp() else {
+                self.stats.errors += 1;
+                return true;
+            };
+            return (self.visit)(path, &metadata, stamp, self.root_id);
+        }
+        if !metadata.is_dir() || (self.max_depth > 0 && depth >= self.max_depth) {
+            return true;
+        }
+        let Ok(parent_id) = guard.identity() else {
+            self.stats.errors += 1;
+            return true;
+        };
+        let children = match std::fs::read_dir(path) {
+            Ok(children) => children,
+            Err(err) => {
+                tracing::trace!(%err,path=%path.display(),"directory scan unavailable");
+                self.stats.errors += 1;
+                return true;
+            }
+        };
+        for child in children {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.stats.cancelled = true;
+                return false;
+            }
+            let Ok(child) = child else {
+                self.stats.errors += 1;
+                continue;
+            };
+            let path = child.path();
+            let Ok(child_guard) = guard.pin_child(&child.file_name()) else {
+                self.stats.examined = self.stats.examined.saturating_add(1);
+                if self.stats.examined > 500_000 {
+                    self.stats.limit_exceeded = true;
+                    return false;
+                }
+                self.stats.errors += 1;
+                continue;
+            };
+            if !child_guard
+                .parent_in_scope(parent_id, true)
+                .unwrap_or(false)
+            {
+                self.stats.errors += 1;
+                continue;
+            }
+            if !self.walk(&path, &child_guard, depth + 1) {
+                return false;
+            }
+        }
+        true
     }
-
-    true
 }
 
 fn is_older_than(modified: Option<SystemTime>, days: u32) -> bool {
@@ -372,10 +497,55 @@ mod tests {
             max_only: false,
             targets: vec![ScanTarget::path(PathSource::Literal(link.clone()))],
         };
-        let outcome = scan_category(&category, 7, &AtomicBool::new(false));
+        let outcome = collect_plan(
+            &category,
+            7,
+            None,
+            &AtomicBool::new(false),
+            &mut PlanBudget::default(),
+            false,
+        )
+        .unwrap()
+        .outcome;
         assert_eq!(outcome.files, 0);
         assert!(outcome.errors > 0);
         assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
         std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn manifest_budget_fails_instead_of_truncating_the_approved_list() {
+        use crate::core::model::{Group, PathSource, Risk};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        std::fs::write(dir.path().join("b"), b"b").unwrap();
+        let category = CleanupCategory {
+            id: CategoryId::TempUser,
+            title: "test",
+            summary: "test",
+            icon: "",
+            group: Group::System,
+            risk: Risk::Safe,
+            requires_admin: false,
+            extra_confirmation: false,
+            default_enabled: true,
+            max_only: false,
+            targets: vec![ScanTarget::path(PathSource::Literal(
+                dir.path().to_path_buf(),
+            ))],
+        };
+        assert!(
+            collect_plan(
+                &category,
+                7,
+                None,
+                &AtomicBool::new(false),
+                &mut PlanBudget::new(1, usize::MAX),
+                false
+            )
+            .is_err()
+        );
+        assert!(dir.path().join("a").exists());
+        assert!(dir.path().join("b").exists());
     }
 }

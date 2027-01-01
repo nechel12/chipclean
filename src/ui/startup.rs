@@ -251,10 +251,10 @@ fn hint(tab: StartupTab) -> &'static str {
             "Каждое изменение подтверждается; отключение можно отменить этим же переключателем. Для реестра создаётся .reg-бэкап."
         }
         StartupTab::Tasks => {
-            "Отключение задачи не останавливает уже запущенный экземпляр. Задача не удаляется."
+            "Изменяется только подтверждённое состояние задачи с одним проверенным действием. Сложные или недоступные определения — только просмотр. Отключение не останавливает уже запущенную задачу."
         }
         StartupTab::Services => {
-            "Меняется только тип запуска; работающая служба продолжит работу до перезагрузки. Службы, отключённые вне ChipClean, отмечены предупреждением и переводятся только в ручной запуск."
+            "Меняется только подтверждённый тип запуска; работающая служба не останавливается. Неоднозначные или недоступные конфигурации и записи восстановления — только просмотр."
         }
     }
 }
@@ -371,11 +371,9 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut StartupState) {
                         .color(TEXT),
                 );
                 ui.add_space(3.0);
-                ui.label(
-                    RichText::new(&pending.command)
-                        .font(FontId::new(9.0, FontFamily::Monospace))
-                        .color(TEXT_DIM),
-                );
+                egui::ScrollArea::vertical().id_salt("startup-confirm-command").max_height(155.0).show(ui,|ui| {
+                    ui.label(RichText::new(&pending.command).font(FontId::new(9.0, FontFamily::Monospace)).color(TEXT_DIM));
+                });
                 if pending.system {
                     ui.add_space(5.0);
                     ui.label(
@@ -563,7 +561,7 @@ fn task_row(ui: &mut Ui, entry: &TaskEntry, index: usize) -> bool {
             "Задача"
         },
         false,
-        true,
+        entry.can_toggle(),
         if entry.enabled {
             ph::CALENDAR_CHECK
         } else {
@@ -593,7 +591,7 @@ fn service_row(ui: &mut Ui, entry: &ServiceEntry, index: usize) -> bool {
         entry.enabled,
         source,
         manual_restore,
-        true,
+        entry.can_toggle(),
         if entry.enabled {
             ph::GEAR_SIX
         } else {

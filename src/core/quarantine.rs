@@ -18,13 +18,6 @@ pub struct QuarantineStats {
     pub errors: u64,
 }
 
-#[derive(Debug, Default)]
-pub struct PurgeOutcome {
-    pub bytes: u64,
-    pub files: u64,
-    pub errors: u64,
-}
-
 // A purge must not clear an index while a move or restore is updating it.
 static MUTATION_LOCK: Mutex<()> = Mutex::new(());
 
@@ -41,7 +34,7 @@ pub fn stats() -> QuarantineStats {
 
 /// A live recursive deletion is not an approved quarantine snapshot. Keep all
 /// contents and indexes intact until the indexed, immutable purge plan exists.
-pub fn purge() -> Result<PurgeOutcome> {
+pub fn purge() -> Result<()> {
     bail!(
         "Очистка карантина временно недоступна: требуется подтверждённый список объектов. Записи сохранены."
     )

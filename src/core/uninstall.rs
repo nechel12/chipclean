@@ -6,7 +6,13 @@ use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::UI::Shell::CommandLineToArgvW;
 use windows::core::PCWSTR;
 
-use crate::core::{journal::Journal, registry::RegistryHive};
+use crate::core::{
+    hash,
+    journal::Journal,
+    registry::RegistryHive,
+    registry_export::{self, ExportView},
+};
+use windows_registry::{Key, Type, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgramSource {
@@ -48,137 +54,227 @@ pub struct ProgramEntry {
     pub command_display: String,
     pub quiet: bool,
     pub key_display: String,
+    pub(crate) registration: Option<ProgramRegistration>,
 }
 
-const PROGRAM_KEYS: &[(ProgramSource, RegistryHive, &str)] = &[
-    (
-        ProgramSource::CurrentUser,
-        RegistryHive::CurrentUser,
-        r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
-    ),
-    (
-        ProgramSource::LocalMachine,
-        RegistryHive::LocalMachine,
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-    ),
-    (
-        ProgramSource::LocalMachine32,
-        RegistryHive::LocalMachine,
-        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-    ),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProgramRegistration {
+    subkey_name: String,
+    fingerprint: hash::Sha256Digest,
+}
+
+const PROGRAM_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+const PROGRAM_SOURCES: &[ProgramSource] = &[
+    ProgramSource::CurrentUser,
+    ProgramSource::LocalMachine,
+    ProgramSource::LocalMachine32,
 ];
+
+fn program_root(source: ProgramSource) -> (RegistryHive, ExportView) {
+    match source {
+        ProgramSource::CurrentUser => (RegistryHive::CurrentUser, ExportView::Native),
+        ProgramSource::LocalMachine => (RegistryHive::LocalMachine, ExportView::Wow64),
+        ProgramSource::LocalMachine32 => (RegistryHive::LocalMachine, ExportView::Wow32),
+    }
+}
+
+fn program_key_path(subkey: &str) -> Result<String> {
+    if subkey.is_empty() || subkey.contains(['\\', '/', '\0']) {
+        bail!("Некорректное имя записи установленной программы");
+    }
+    Ok(format!(r"{PROGRAM_ROOT}\{subkey}"))
+}
+
+/// The exact raw registration is captured once, with bounded checked
+/// enumeration. Presentation and launch are derived from those same values.
+/// Do not let an omitted read, registry link or normalized command look like
+/// the same registration after the user confirms an action.
+fn registration_fingerprint(values: &[(String, Value)]) -> hash::Sha256Digest {
+    let mut bytes = Vec::new();
+    for (name, value) in values {
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&u32::from(value.ty()).to_le_bytes());
+        bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(value.as_ref());
+    }
+    hash::sha256_bytes(&bytes)
+}
+
+fn program_from_values(
+    source: ProgramSource,
+    subkey_name: &str,
+    values: &[(String, Value)],
+) -> Result<Option<ProgramEntry>> {
+    let value = |name: &str| {
+        values
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    };
+    let get_string = |name: &str| -> Option<String> {
+        let value = value(name)?;
+        let bytes = value.as_ref();
+        if !matches!(value.ty(), Type::String | Type::ExpandString)
+            || bytes.len() < 2
+            || bytes.len() > 64 * 1024
+            || bytes.len() % 2 != 0
+        {
+            return None;
+        }
+        let (words, _) = bytes.as_chunks::<2>();
+        let mut units: Vec<u16> = words.iter().map(|word| u16::from_le_bytes(*word)).collect();
+        if units.pop() != Some(0) || units.contains(&0) {
+            return None;
+        }
+        String::from_utf16(&units).ok()
+    };
+    let get_u32 = |name: &str| -> Option<u32> {
+        let value = value(name)?;
+        (value.ty() == Type::U32 && value.len() == 4)
+            .then(|| u32::from_le_bytes(value.as_ref().try_into().expect("checked length")))
+    };
+    let one =
+        |name: &str| get_u32(name) == Some(1) || get_string(name).is_some_and(|s| s.trim() == "1");
+    let Some(display_name) = get_string("DisplayName")
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+    else {
+        return Ok(None);
+    };
+    if one("SystemComponent") || one("NoRemove") || value("ParentKeyName").is_some() {
+        return Ok(None);
+    }
+    if let Some(release) = get_string("ReleaseType") {
+        let release = release.to_ascii_lowercase();
+        if ["update", "hotfix", "security"]
+            .iter()
+            .any(|key| release.contains(key))
+        {
+            return Ok(None);
+        }
+    }
+    let version = get_string("DisplayVersion").unwrap_or_default();
+    let publisher = get_string("Publisher")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Издатель не указан".into());
+    let size_kb = get_u32("EstimatedSize").unwrap_or(0);
+    let install_location = get_string("InstallLocation")
+        .map(|path| crate::core::safety::expand_env(path.trim()))
+        .map(|path| path.trim().trim_matches('"').trim().to_owned())
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from);
+    let product_code = get_string("ProductCode").filter(|s| !s.trim().is_empty());
+    let uninstall = get_string("UninstallString").filter(|s| !s.trim().is_empty());
+    let quiet_uninstall = get_string("QuietUninstallString").filter(|s| !s.trim().is_empty());
+    // Protected/eligibility markers that exist but are malformed are not an
+    // affirmative permission to invoke an uninstaller.
+    let valid_marker =
+        |name: &str| value(name).is_none() || get_u32(name).is_some() || get_string(name).is_some();
+    let built = if ["SystemComponent", "NoRemove", "WindowsInstaller"]
+        .iter()
+        .all(|name| valid_marker(name))
+    {
+        build_program_command(
+            get_u32("WindowsInstaller") == Some(1),
+            product_code.as_deref(),
+            uninstall.as_deref(),
+            quiet_uninstall.as_deref(),
+        )
+    } else {
+        None
+    };
+    let (command, command_display, quiet) = match built {
+        Some((command, display, quiet)) => (Some(command), display, quiet),
+        None => (
+            None,
+            "Штатный деинсталлятор не найден или не подтверждён".into(),
+            false,
+        ),
+    };
+    Ok(Some(ProgramEntry {
+        display_name,
+        version,
+        publisher,
+        size_kb,
+        source,
+        install_location,
+        command,
+        command_display,
+        quiet,
+        key_display: format!("{}\\{}", source.label(), program_key_path(subkey_name)?),
+        registration: Some(ProgramRegistration {
+            subkey_name: subkey_name.to_owned(),
+            fingerprint: registration_fingerprint(values),
+        }),
+    }))
+}
+
+fn read_program_key(
+    source: ProgramSource,
+    subkey_name: &str,
+    key: &Key,
+) -> Result<Option<ProgramEntry>> {
+    let (values, _) = registry_export::strict_contents(key, false)?;
+    program_from_values(source, subkey_name, &values)
+}
+
+fn read_registered_program(
+    source: ProgramSource,
+    subkey_name: &str,
+) -> Result<Option<ProgramEntry>> {
+    let (hive, view) = program_root(source);
+    let path = program_key_path(subkey_name)?;
+    let Some(key) = registry_export::open_checked(hive.root(), &path, view, false, false)? else {
+        return Ok(None);
+    };
+    read_program_key(source, subkey_name, &key)
+}
 
 pub fn scan_programs() -> Result<Vec<ProgramEntry>> {
     let mut entries = Vec::new();
-
-    for (source, hive, key_path) in PROGRAM_KEYS {
-        let Ok(parent) = hive.root().open(*key_path) else {
+    for &source in PROGRAM_SOURCES {
+        let (hive, view) = program_root(source);
+        let Some(parent) =
+            registry_export::open_checked(hive.root(), PROGRAM_ROOT, view, false, false)?
+        else {
             continue;
         };
-        let Ok(keys) = parent.keys() else {
-            continue;
-        };
-
-        for subkey_name in keys {
-            let Ok(subkey) = parent.open(&subkey_name) else {
-                continue;
-            };
-
-            let Ok(display_name) = subkey.get_string("DisplayName") else {
-                continue;
-            };
-            let display_name = display_name.trim().to_owned();
-            if display_name.is_empty() {
-                continue;
+        for subkey_name in registry_export::strict_contents(&parent, true)?.1 {
+            match read_registered_program(source, &subkey_name) {
+                Ok(Some(entry)) => entries.push(entry),
+                Ok(None) => {}
+                Err(err) => tracing::warn!(%err,"unverified program registration skipped"),
             }
-            if is_one(&subkey, "SystemComponent") || is_one(&subkey, "NoRemove") {
-                continue;
-            }
-            if subkey.get_string("ParentKeyName").is_ok() {
-                continue;
-            }
-            if let Ok(release_type) = subkey.get_string("ReleaseType") {
-                let release_type = release_type.to_ascii_lowercase();
-                if release_type.contains("update")
-                    || release_type.contains("hotfix")
-                    || release_type.contains("security")
-                {
-                    continue;
-                }
-            }
-
-            let version = subkey.get_string("DisplayVersion").unwrap_or_default();
-            let publisher = subkey
-                .get_string("Publisher")
-                .ok()
-                .filter(|publisher| !publisher.trim().is_empty())
-                .unwrap_or_else(|| "Издатель не указан".to_owned());
-            let size_kb = subkey.get_u32("EstimatedSize").unwrap_or(0);
-            let install_location = subkey
-                .get_string("InstallLocation")
-                .ok()
-                .map(|path| crate::core::safety::expand_env(path.trim()))
-                .map(|path| path.trim().trim_matches('"').trim().to_owned())
-                .filter(|path| !path.is_empty())
-                .map(PathBuf::from);
-
-            let windows_installer = subkey.get_u32("WindowsInstaller").unwrap_or(0) == 1;
-            let product_code = subkey
-                .get_string("ProductCode")
-                .ok()
-                .filter(|code| !code.trim().is_empty());
-            let uninstall = subkey
-                .get_string("UninstallString")
-                .ok()
-                .filter(|command| !command.trim().is_empty());
-            let quiet_uninstall = subkey
-                .get_string("QuietUninstallString")
-                .ok()
-                .filter(|command| !command.trim().is_empty());
-
-            let Some((command, command_display, quiet)) = build_program_command(
-                windows_installer,
-                product_code.as_deref(),
-                uninstall.as_deref(),
-                quiet_uninstall.as_deref(),
-            ) else {
-                entries.push(ProgramEntry {
-                    display_name,
-                    version,
-                    publisher,
-                    size_kb,
-                    source: *source,
-                    install_location,
-                    command: None,
-                    command_display: "Штатный деинсталлятор не найден".to_owned(),
-                    quiet: false,
-                    key_display: format!("{}\\{}\\{}", source.label(), key_path, subkey_name),
-                });
-                continue;
-            };
-
-            entries.push(ProgramEntry {
-                display_name,
-                version,
-                publisher,
-                size_kb,
-                source: *source,
-                install_location,
-                command: Some(command),
-                command_display,
-                quiet,
-                key_display: format!("{}\\{}\\{}", source.label(), key_path, subkey_name),
-            });
         }
     }
-
-    entries.sort_by(|left, right| {
-        left.display_name
-            .to_lowercase()
-            .cmp(&right.display_name.to_lowercase())
-    });
-
+    entries.sort_by_key(|entry| entry.display_name.to_lowercase());
     Ok(entries)
+}
+
+fn verify_registration_with(
+    entry: &ProgramEntry,
+    read: impl FnOnce(ProgramSource, &str) -> Result<Option<ProgramEntry>>,
+) -> Result<()> {
+    let registration = entry
+        .registration
+        .as_ref()
+        .context("Происхождение записи программы не подтверждено")?;
+    let latest = read(entry.source, &registration.subkey_name)?;
+    if latest.as_ref() != Some(entry) || entry.command.is_none() {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "Запись установленной программы изменилась или недоступна. Обновите список и подтвердите заново.",
+                "The installed program registration changed or is unavailable. Refresh and confirm again."
+            )
+        );
+    }
+    Ok(())
+}
+
+fn verify_registration(entry: &ProgramEntry) -> Result<()> {
+    verify_registration_with(entry, read_registered_program)
 }
 
 /// No registry-derived install path may cause an elevated probe of an arbitrary
@@ -349,12 +445,17 @@ pub struct PreparedUninstall {
     pub entry: ProgramEntry,
     pub command_line: String,
     application: PathBuf,
-    stamp: crate::core::path_guard::FileStamp,
+    stamp: Option<crate::core::path_guard::FileStamp>,
 }
 
 /// Capture exactly the command and local executable the user is about to see.
 /// No launch is performed until the separate confirmation action.
 pub fn prepare_uninstall(entry: &ProgramEntry) -> Result<PreparedUninstall> {
+    verify_registration(entry)?;
+    prepare_verified_uninstall(entry)
+}
+
+fn prepare_verified_uninstall(entry: &ProgramEntry) -> Result<PreparedUninstall> {
     let command = entry
         .command
         .as_ref()
@@ -369,15 +470,30 @@ pub fn prepare_uninstall(entry: &ProgramEntry) -> Result<PreparedUninstall> {
         entry: entry.clone(),
         command_line,
         application,
-        stamp,
+        stamp: Some(stamp),
     })
+}
+
+#[cfg(test)]
+impl PreparedUninstall {
+    /// A render-only fixture; deliberately cannot pass launch verification.
+    pub(crate) fn fixture(mut entry: ProgramEntry, full_command: String) -> Self {
+        entry.registration = None;
+        Self {
+            entry,
+            command_line: full_command,
+            application: PathBuf::new(),
+            stamp: None,
+        }
+    }
 }
 
 fn verify_prepared_executable(
     prepared: &PreparedUninstall,
 ) -> Result<crate::core::path_guard::GuardedPath> {
+    let stamp = prepared.stamp.context("Файл деинсталлятора не проверен")?;
     let guard = verify_local_executable(&prepared.application)?;
-    if guard.stamp()? != prepared.stamp {
+    if guard.stamp()? != stamp {
         bail!(
             "{}",
             crate::i18n::tr(
@@ -393,6 +509,9 @@ pub fn launch_program(prepared: &PreparedUninstall) -> Result<String> {
     // Re-open and pin the same verified file before passing the fixed command
     // to the matching user's ordinary token, never the elevated GUI token.
     let guard = verify_prepared_executable(prepared)?;
+    // The executable may be shared by multiple products. Re-read the exact
+    // originating physical key/view and its raw fingerprint just before launch.
+    verify_registration(&prepared.entry)?;
     crate::win::unelevated::launch(&prepared.application, &prepared.command_line).context(crate::i18n::tr(
         "Не удалось запустить деинсталлятор с правами пользователя; используйте штатные настройки Windows",
         "Could not launch the uninstaller as the current user; use Windows Settings",
@@ -413,14 +532,6 @@ pub fn launch_program(prepared: &PreparedUninstall) -> Result<String> {
         crate::i18n::tr("Деинсталлятор запущен", "Uninstaller started"),
         entry.display_name
     ))
-}
-
-fn is_one(key: &windows_registry::Key, name: &str) -> bool {
-    key.get_u32(name).ok() == Some(1)
-        || key
-            .get_string(name)
-            .ok()
-            .is_some_and(|value| value.trim() == "1")
 }
 
 fn valid_product_code(code: &str) -> bool {
@@ -821,8 +932,11 @@ mod tests {
             command_display: "fixture".into(),
             quiet: false,
             key_display: "fixture".into(),
+            registration: None,
         };
-        let prepared = prepare_uninstall(&entry).unwrap();
+        let render_only = PreparedUninstall::fixture(entry.clone(), "fixture only".into());
+        assert!(verify_prepared_executable(&render_only).is_err());
+        let prepared = prepare_verified_uninstall(&entry).unwrap();
         assert!(prepared.command_line.contains("\"argument with spaces\""));
         assert!(verify_prepared_executable(&prepared).is_ok());
         std::fs::write(
@@ -833,5 +947,45 @@ mod tests {
         assert!(verify_prepared_executable(&prepared).is_err());
         assert!(application.exists());
         assert!(resolve_executable(r"\\server\share\uninstall.exe").is_err());
+    }
+    #[test]
+    fn rechecks_originating_registration_and_raw_command_before_launch() {
+        let values = |argument: &str| {
+            vec![
+                ("DisplayName".into(), Value::from("Fixture")),
+                (
+                    "UninstallString".into(),
+                    Value::from(format!(r"C:\Fixture\uninstall.exe {argument}").as_str()),
+                ),
+            ]
+        };
+        let original =
+            program_from_values(ProgramSource::LocalMachine32, "Fixture", &values("/remove"))
+                .unwrap()
+                .unwrap();
+        let changed =
+            program_from_values(ProgramSource::LocalMachine32, "Fixture", &values("/other"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(program_root(original.source).1, ExportView::Wow32);
+        assert!(
+            verify_registration_with(&original, |source, key| {
+                assert_eq!(source, ProgramSource::LocalMachine32);
+                assert_eq!(key, "Fixture");
+                Ok(Some(original.clone()))
+            })
+            .is_ok()
+        );
+        assert!(verify_registration_with(&original, |_, _| Ok(Some(changed))).is_err());
+        assert!(verify_registration_with(&original, |_, _| Ok(None)).is_err());
+        assert!(
+            verify_registration_with(&original, |_, _| Err(anyhow::anyhow!("access denied")))
+                .is_err()
+        );
+        let other_view =
+            program_from_values(ProgramSource::LocalMachine, "Fixture", &values("/remove"))
+                .unwrap()
+                .unwrap();
+        assert!(verify_registration_with(&original, |_, _| Ok(Some(other_view))).is_err());
     }
 }

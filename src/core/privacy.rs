@@ -1,3 +1,6 @@
+#[cfg(test)]
+mod firefox;
+
 use std::{
     collections::{HashSet, VecDeque},
     fs,
@@ -55,6 +58,14 @@ pub struct DataTarget {
     pub registry: Vec<RegSpec>,
     pub(crate) exclude_files: Vec<FileExclusion>,
     pub exclude_registry: Vec<String>,
+}
+
+pub(crate) const FIREFOX_MANUAL: &str = "История Firefox не изменяется. В Firefox нажмите Ctrl+Shift+Delete и выберите историю посещений; проверьте остальные флажки перед подтверждением.";
+
+impl DataTarget {
+    pub(crate) fn supports_cleanup(&self) -> bool {
+        self.history.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -305,12 +316,10 @@ pub fn personal_targets() -> Vec<DataTarget> {
         history_target(
             "firefox_history",
             "Firefox: история",
-            "История посещений; закладки сохраняются",
+            "Только проверка · удаление доступно в Firefox",
             "Браузеры",
             false,
-            Some(
-                "Закройте Firefox перед очисткой; история посещений будет удалена, закладки сохранятся.",
-            ),
+            Some(FIREFOX_MANUAL),
             vec![r"%APPDATA%\Mozilla\Firefox\Profiles\*\places.sqlite"],
         ),
         target(
@@ -409,6 +418,12 @@ pub fn clean_target(target: &DataTarget) -> CleanReport {
             ..Default::default()
         };
     }
+    if !target.supports_cleanup() {
+        return CleanReport {
+            errors: vec![FIREFOX_MANUAL.into()],
+            ..Default::default()
+        };
+    }
     let mut report = CleanReport::default();
     let mut seen = HashSet::new();
     for spec in &target.files {
@@ -450,12 +465,6 @@ pub fn clean_target(target: &DataTarget) -> CleanReport {
             }
             Err(err) => report.errors.push(err.to_string()),
         }
-    }
-
-    for spec in &target.history {
-        let (visits, errors) = clean_history(spec);
-        report.history += visits;
-        report.errors.extend(errors);
     }
 
     for spec in &target.registry {
@@ -688,15 +697,18 @@ fn split_dir_mask(pattern: &str) -> Option<(String, String)> {
 fn scan_history(spec: &HistorySpec) -> (u64, u64) {
     let mut visits = 0;
     let mut errors = 0;
-    let mut seen = HashSet::new();
-    for path in expand_pattern(&spec.pattern) {
-        if !path.is_file() || !seen.insert(path.clone()) {
-            continue;
+    let paths = match history_candidates(&spec.pattern) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::warn!(%err,"cannot enumerate Firefox profiles");
+            return (0, 1);
         }
+    };
+    for path in paths {
         match count_visits(&path) {
             Ok(count) => visits += count,
             Err(err) => {
-                tracing::warn!(path = %path.display(), %err, "failed to scan Firefox history");
+                tracing::warn!(path=%path.display(),%err,"failed to scan Firefox history");
                 errors += 1;
             }
         }
@@ -704,72 +716,125 @@ fn scan_history(spec: &HistorySpec) -> (u64, u64) {
     (visits, errors)
 }
 
-fn clean_history(spec: &HistorySpec) -> (u64, Vec<String>) {
-    let mut visits = 0;
-    let mut errors = Vec::new();
-    let mut seen = HashSet::new();
-    for path in expand_pattern(&spec.pattern) {
-        if !path.is_file() || !seen.insert(path.clone()) {
-            continue;
-        }
-        match clean_history_file(&path) {
-            Ok(count) => visits += count,
-            Err(err) => errors.push(format!("{}: {err:#}", path.display())),
+fn history_candidates(pattern: &str) -> Result<Vec<PathBuf>> {
+    use std::os::windows::fs::MetadataExt;
+    fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.file_attributes() & 0x400 != 0 => {
+                bail!("Ссылки или точки повторного анализа в пути профиля не поддерживаются")
+            }
+            Ok(m) => Ok(Some(m)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("Не удалось проверить {}", path.display())),
         }
     }
-    (visits, errors)
+    fn db(path: PathBuf) -> Result<Option<PathBuf>> {
+        match metadata(&path)? {
+            None => Ok(None),
+            Some(m) if m.is_file() => Ok(Some(path)),
+            Some(_) => bail!("Ожидался файл базы: {}", path.display()),
+        }
+    }
+    let resolved = expand_env(pattern);
+    if pattern.starts_with('%') && resolved == pattern {
+        bail!("Не удалось определить каталог профилей Firefox");
+    }
+    let path = Path::new(&resolved);
+    if !path.is_absolute() {
+        bail!("Ожидался полный путь");
+    }
+    let (parent, search) = if let Some(root) = resolved.strip_suffix(r"\*\places.sqlite") {
+        (Path::new(root), true)
+    } else if resolved.contains(['*', '?']) {
+        bail!("Неподдерживаемая маска профилей");
+    } else {
+        (path.parent().context("Нет каталога для базы")?, false)
+    };
+    let components: Vec<_> = parent.ancestors().collect();
+    for p in components.into_iter().rev() {
+        match metadata(p)? {
+            Some(m) if m.is_dir() => {}
+            None => return Ok(vec![]),
+            Some(_) => bail!("Путь профиля не является каталогом: {}", p.display()),
+        }
+    }
+    if !search {
+        return Ok(db(path.to_owned())?.into_iter().collect());
+    }
+    let mut found = vec![];
+    for (i, entry) in fs::read_dir(parent)?.enumerate() {
+        if i >= 4096 {
+            bail!("Слишком много каталогов профилей Firefox");
+        }
+        let entry = entry?;
+        if metadata(&entry.path())?.is_some_and(|m| m.is_dir())
+            && let Some(file) = db(entry.path().join("places.sqlite"))?
+        {
+            found.push(file);
+        }
+    }
+    Ok(found)
 }
 
+// A plain READ_ONLY SQLite connection can still open or create shared-memory
+// files in WAL mode. Only read an immutable, apparently closed standalone DB;
+// the result is an estimate, never an authorization to write the profile.
 fn count_visits(path: &Path) -> Result<u64> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("не удалось открыть {}", path.display()))?;
-    conn.busy_timeout(Duration::from_secs(2))?;
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM moz_historyvisits", [], |row| {
-        row.get(0)
-    })?;
-    Ok(count.max(0) as u64)
-}
-
-fn clean_history_file(path: &Path) -> Result<u64> {
-    let mut conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .with_context(|| format!("не удалось открыть {}", path.display()))?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    if !table_exists(&conn, "moz_bookmarks")? {
-        bail!("файл не похож на базу Firefox");
+    use std::{fmt::Write as _, os::windows::fs::MetadataExt};
+    let standalone = || -> Result<()> {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let mut p = path.as_os_str().to_os_string();
+            p.push(suffix);
+            if Path::new(&p).try_exists()? {
+                bail!("Закройте Firefox: найдены рабочие файлы SQLite");
+            }
+        }
+        Ok(())
+    };
+    if !path.is_absolute() {
+        bail!("Ожидался полный локальный путь");
     }
-    if !table_exists(&conn, "moz_historyvisits")? {
-        return Ok(0);
+    for component in path.ancestors() {
+        if fs::symlink_metadata(component)?.file_attributes() & 0x400 != 0 {
+            bail!("Переходы по ссылкам не поддерживаются");
+        }
     }
-
-    let has_inputhistory = table_exists(&conn, "moz_inputhistory")?;
-    let has_places = table_exists(&conn, "moz_places")?;
-    let tx = conn.transaction()?;
-    let deleted = tx.execute("DELETE FROM moz_historyvisits", [])?;
-    if has_inputhistory {
-        tx.execute("DELETE FROM moz_inputhistory", [])?;
+    let raw = path.to_str().context("Путь к базе не является Unicode")?;
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/");
+    if !raw.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        || raw.as_bytes().get(1..3) != Some(b":/")
+    {
+        bail!("Сетевой или специальный путь не поддерживается");
     }
-    if has_places {
-        // Orphaned places are pure history; foreign_count > 0 means the URL is
-        // bookmarked or otherwise referenced, so those rows are kept.
-        tx.execute("DELETE FROM moz_places WHERE foreign_count = 0", [])?;
+    let mut uri = String::from("file:///");
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) {
+            uri.push(b as char);
+        } else {
+            write!(uri, "%{b:02X}")?;
+        }
     }
-    tx.commit()?;
-    if let Err(err) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
-        tracing::warn!(%err, "firefox wal checkpoint failed");
-    }
-    Ok(deleted as u64)
-}
-
-fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-        [name],
-        |row| row.get(0),
+    uri.push_str("?mode=ro&immutable=1");
+    standalone()?;
+    let before = fs::metadata(path)?;
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    Ok(count > 0)
+    conn.busy_timeout(Duration::from_secs(2))?;
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM moz_historyvisits", [], |r| r.get(0))?;
+    drop(conn);
+    standalone()?;
+    let after = fs::metadata(path)?;
+    if before.len() != after.len()
+        || before.last_write_time() != after.last_write_time()
+        || before.creation_time() != after.creation_time()
+    {
+        bail!("База изменилась во время проверки");
+    }
+    Ok(count.max(0) as u64)
 }
 
 const MAX_REGISTRY_KEYS: usize = 20_000;
@@ -1123,10 +1188,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expands_environment() {
-        let expanded = expand_env(r"%TEMP%\ChipCleanTest");
-        assert!(expanded.to_lowercase().contains("temp"));
-        assert!(!expanded.contains('%'));
+    fn expands_only_verified_user_temp() {
+        let pattern = r"%TEMP%\ChipCleanTest";
+        let expanded = expand_env(pattern);
+        if let Some(temp) = crate::win::paths::user_temp() {
+            assert_eq!(expanded, format!(r"{}\ChipCleanTest", temp.display()));
+        } else {
+            // CI can put TEMP outside the ordinary user Temp. An unresolved
+            // placeholder is the intended fail-closed result in that case.
+            assert_eq!(expanded, pattern);
+            assert_ne!(safety::classify_file_pattern(pattern), Risk::Safe);
+        }
     }
 
     #[test]
@@ -1150,69 +1222,55 @@ mod tests {
     }
 
     #[test]
-    fn cleans_firefox_visits_and_keeps_bookmarks() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("places.sqlite");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, foreign_count INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, fk INTEGER, title TEXT);
-             CREATE TABLE moz_historyvisits (id INTEGER PRIMARY KEY, place_id INTEGER, visit_date INTEGER);
-             CREATE TABLE moz_inputhistory (place_id INTEGER, input TEXT, use_count INTEGER);
-             INSERT INTO moz_places (id, url, foreign_count) VALUES (1, 'https://bookmarked.example', 1);
-             INSERT INTO moz_places (id, url, foreign_count) VALUES (2, 'https://orphan.example', 0);
-             INSERT INTO moz_bookmarks (id, fk, title) VALUES (1, 1, 'Example');
-             INSERT INTO moz_historyvisits (place_id, visit_date) VALUES (1, 123);
-             INSERT INTO moz_historyvisits (place_id, visit_date) VALUES (2, 456);
-             INSERT INTO moz_inputhistory (place_id, input, use_count) VALUES (2, 'orphan', 1);",
+    fn missing_history_is_distinct_from_unusable_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pattern = format!(r"{}\*\places.sqlite", tmp.path().display());
+        assert_eq!(scan_history(&history_spec(&pattern)), (0, 0));
+        fs::create_dir_all(tmp.path().join("profile").join("places.sqlite")).unwrap();
+        assert_eq!(scan_history(&history_spec(&pattern)), (0, 1));
+    }
+
+    #[test]
+    fn closed_fixture_reads_without_sidecars_and_live_sidecar_blocks_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Profile #1 %");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("places.sqlite");
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE moz_historyvisits(id INTEGER);INSERT INTO moz_historyvisits VALUES(1)",
         )
         .unwrap();
-        drop(conn);
+        drop(c);
+        assert_eq!(count_visits(&path).unwrap(), 1);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let side = dir.join("places.sqlite-wal");
+        fs::write(&side, b"fixture marker").unwrap();
+        assert!(count_visits(&path).is_err());
+        assert_eq!(fs::read(&side).unwrap(), b"fixture marker");
+    }
 
+    #[test]
+    fn firefox_history_is_never_opened_for_writing_by_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("places.sqlite");
+        let input = b"fixture placeholder, not a live browser profile";
+        fs::write(&path, input).unwrap();
         let pattern = path.display().to_string();
         let target = history_target(
-            "test",
-            "Test",
-            "Test",
-            "Test",
-            true,
+            "firefox_history",
+            "Fixture",
+            "Fixture",
+            "Fixture",
+            false,
             None,
             vec![pattern.as_str()],
         );
-        let scan = scan_target(&target);
-        assert_eq!(scan.history, 2);
-        assert_eq!(scan.errors, 0);
-
+        assert!(!target.supports_cleanup());
         let report = clean_target(&target);
-        assert_eq!(report.history, 2);
-        assert!(report.errors.is_empty());
-        assert!(path.exists());
-
-        let conn = Connection::open(&path).unwrap();
-        let visits: i64 = conn
-            .query_row("SELECT COUNT(*) FROM moz_historyvisits", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        let bookmarks: i64 = conn
-            .query_row("SELECT COUNT(*) FROM moz_bookmarks", [], |row| row.get(0))
-            .unwrap();
-        let places: i64 = conn
-            .query_row("SELECT COUNT(*) FROM moz_places", [], |row| row.get(0))
-            .unwrap();
-        let kept_url: String = conn
-            .query_row("SELECT url FROM moz_places", [], |row| row.get(0))
-            .unwrap();
-        let inputhistory: i64 = conn
-            .query_row("SELECT COUNT(*) FROM moz_inputhistory", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(visits, 0);
-        assert_eq!(bookmarks, 1);
-        assert_eq!(places, 1);
-        assert_eq!(kept_url, "https://bookmarked.example");
-        assert_eq!(inputhistory, 0);
+        assert_eq!(report.history, 0);
+        assert_eq!(report.errors, [FIREFOX_MANUAL]);
+        assert_eq!(fs::read(path).unwrap(), input);
     }
 
     #[test]
