@@ -90,25 +90,28 @@ impl GuardedPath {
     }
 
     pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
-        let mut info = FILE_ID_INFO::default();
-        unsafe {
-            GetFileInformationByHandleEx(
-                self.handle(),
-                FileIdInfo,
-                (&mut info as *mut FILE_ID_INFO).cast(),
-                std::mem::size_of::<FILE_ID_INFO>() as u32,
-            )
+        file_identity(&self.file)
+    }
+
+    pub(crate) fn parent_in_scope(&self, root: FileIdentity, direct: bool) -> io::Result<bool> {
+        if direct {
+            return self
+                ._parents
+                .last()
+                .map(file_identity)
+                .transpose()
+                .map(|id| id == Some(root));
         }
-        .map_err(io::Error::other)?;
-        if info.FileId.Identifier == [0; 16] {
-            return Err(io::Error::other(
-                "Файловая система не сообщает идентификатор объекта",
-            ));
+        for parent in &self._parents {
+            if file_identity(parent)? == root {
+                return Ok(true);
+            }
         }
-        Ok(FileIdentity {
-            volume: info.VolumeSerialNumber,
-            id: info.FileId.Identifier,
-        })
+        Ok(false)
+    }
+
+    pub(crate) fn within_root(&self, root: FileIdentity) -> io::Result<bool> {
+        Ok(self.identity()? == root || self.parent_in_scope(root, false)?)
     }
 
     pub(crate) fn stamp(&self) -> io::Result<FileStamp> {
@@ -151,6 +154,28 @@ impl GuardedPath {
         }
         .map_err(io::Error::other)
     }
+}
+
+fn file_identity(file: &File) -> io::Result<FileIdentity> {
+    let mut info = FILE_ID_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            (&mut info as *mut FILE_ID_INFO).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .map_err(io::Error::other)?;
+    if info.FileId.Identifier == [0; 16] {
+        return Err(io::Error::other(
+            "Файловая система не сообщает идентификатор объекта",
+        ));
+    }
+    Ok(FileIdentity {
+        volume: info.VolumeSerialNumber,
+        id: info.FileId.Identifier,
+    })
 }
 
 fn invalid_path() -> io::Error {
@@ -209,40 +234,24 @@ fn open_plain(path: &Path, delete: bool, share_leaf: bool) -> io::Result<File> {
 }
 
 pub(crate) fn delete_regular_file(path: &Path, expected: FileStamp) -> io::Result<()> {
+    delete_file_scoped(path, expected, None)
+}
+
+pub(crate) fn delete_file_scoped(
+    path: &Path,
+    expected: FileStamp,
+    scope: Option<FileIdentity>,
+) -> io::Result<()> {
     let file = GuardedPath::mutate(path)?;
+    if let Some(root) = scope
+        && !file.within_root(root)?
+    {
+        return Err(io::Error::other("Корень объекта изменился после проверки"));
+    }
     if file.stamp()? != expected || !file.metadata()?.is_file() {
         return Err(io::Error::other("Файл изменился после проверки"));
     }
     file.remove(false, expected.identity)
-}
-
-/// Recursively remove a tree without following any reparse point. Each
-/// directory remains pinned while its children are removed. A directory is
-/// removed only through a handle for the same object seen before traversal.
-pub(crate) fn delete_tree(path: &Path) -> Result<()> {
-    delete_tree_checked(path, None)
-}
-
-pub(crate) fn delete_tree_checked(path: &Path, expected: Option<FileStamp>) -> Result<()> {
-    let observed = GuardedPath::pin(path)
-        .with_context(|| format!("не удалось проверить {}", path.display()))?;
-    let stamp = observed.stamp()?;
-    if expected.is_some_and(|expected| stamp != expected) {
-        bail!("Объект изменился после проверки: {}", path.display());
-    }
-    let is_dir = observed.metadata()?.is_dir();
-    if is_dir {
-        for entry in fs::read_dir(path)? {
-            delete_tree(&entry?.path())?;
-        }
-    }
-    drop(observed);
-    if is_dir {
-        GuardedPath::mutate(path)?.remove(true, stamp.identity)?;
-    } else {
-        delete_regular_file(path, stamp)?;
-    }
-    Ok(())
 }
 
 pub fn canonical_existing(path: &Path) -> Result<PathBuf> {
@@ -375,7 +384,7 @@ pub(crate) mod tests {
         let link = dir.path().join("link");
         create_test_junction(&link, &target);
         assert!(GuardedPath::observe(&link.join("keep.txt")).is_err());
-        assert!(delete_tree(&link).is_err());
+        assert!(GuardedPath::mutate(&link).is_err());
         assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
         fs::remove_dir(&link).unwrap();
     }
@@ -390,6 +399,19 @@ pub(crate) mod tests {
         fs::write(&path, b"new").unwrap();
         assert!(delete_regular_file(&path, stamp).is_err());
         assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn mismatched_approved_scope_refuses_the_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let approved = dir.path().join("approved");
+        fs::create_dir(&approved).unwrap();
+        let file = dir.path().join("keep.txt");
+        fs::write(&file, b"keep").unwrap();
+        let stamp = GuardedPath::observe(&file).unwrap().stamp().unwrap();
+        let scope = GuardedPath::pin(&approved).unwrap().identity().unwrap();
+        assert!(delete_file_scoped(&file, stamp, Some(scope)).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"keep");
     }
 
     pub(crate) fn create_test_junction(link: &Path, target: &Path) {

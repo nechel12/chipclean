@@ -201,6 +201,8 @@ fn clean_category(
                 Err(err) => {
                     tracing::warn!(%err, "failed to purge ChipClean quarantine");
                     outcome.errors = outcome.errors.saturating_add(1);
+                    *fatal = Some(err.to_string());
+                    return outcome;
                 }
             }
             continue;
@@ -227,7 +229,10 @@ fn clean_category(
                     cancel.store(true, Ordering::Relaxed);
                     return outcome;
                 }
-                crate::win::recycle_bin::RecycleBinInfo::default()
+                *fatal = Some(format!(
+                    "Не удалось проверить корзину; очистка отменена: {err}"
+                ));
+                return outcome;
             }
         };
         match crate::win::recycle_bin::empty() {

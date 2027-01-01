@@ -106,7 +106,7 @@ pub enum TraceKind {
 
 #[derive(Debug, Clone)]
 pub struct TraceEntry {
-    stamp: FileStamp,
+    pub(crate) stamp: FileStamp,
     pub category: TraceCategoryId,
     pub title: String,
     pub detail: String,
@@ -243,7 +243,10 @@ fn scan_shortcuts(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
             let Ok(Some(target)) = resolve_shortcut(&link, &persist, &path) else {
                 continue;
             };
-            if target.exists() || !root_exists(&target) || is_windows_apps(&target) {
+            if !matches!(target.try_exists(), Ok(false))
+                || !root_exists(&target)
+                || is_windows_apps(&target)
+            {
                 continue;
             }
 
@@ -333,18 +336,6 @@ fn desktop_roots() -> Vec<PathBuf> {
     .into_iter()
     .flatten()
     .collect()
-}
-
-fn trace_original_roots(category: TraceCategoryId) -> Vec<PathBuf> {
-    match category {
-        TraceCategoryId::BrokenShortcuts => {
-            let mut roots = start_menu_roots();
-            roots.extend(desktop_roots());
-            roots
-        }
-        TraceCategoryId::OrphanedFolders => program_files_roots(),
-        TraceCategoryId::DeepLeftovers => appdata_roots(),
-    }
 }
 
 fn collect_lnk_recursive(root: &Path, files: &mut BTreeSet<PathBuf>) {
@@ -778,37 +769,107 @@ pub struct DeleteOutcome {
     pub errors: Vec<String>,
 }
 
-fn validate_trace(entry: &TraceEntry) -> Result<()> {
-    let roots = trace_original_roots(entry.category);
-    if entry.category == TraceCategoryId::BrokenShortcuts {
-        if !is_lnk(&entry.path) {
-            bail!("Файл не является ярлыком");
+fn profile_identity() -> Result<FileIdentity> {
+    let profile = crate::win::paths::profile().context("Профиль пользователя недоступен")?;
+    Ok(GuardedPath::pin(&profile)?.identity()?)
+}
+
+fn user_trace_roots(category: TraceCategoryId) -> Vec<PathBuf> {
+    match category {
+        TraceCategoryId::BrokenShortcuts => {
+            [crate::win::paths::programs(), crate::win::paths::desktop()]
+                .into_iter()
+                .flatten()
+                .collect()
         }
-        path_guard::ensure_existing_within(&entry.path, &roots)?;
-    } else {
-        path_guard::ensure_direct_child(&entry.path, &roots)?;
+        TraceCategoryId::DeepLeftovers => [
+            crate::win::paths::local_app_data(),
+            crate::win::paths::roaming_app_data(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        TraceCategoryId::OrphanedFolders => Vec::new(),
     }
-    let guard = GuardedPath::observe(&entry.path)?;
+}
+
+fn approved_root(
+    guard: &GuardedPath,
+    roots: &[PathBuf],
+    profile: FileIdentity,
+    direct: bool,
+    is_destination_parent: bool,
+) -> Result<FileIdentity> {
+    for root in roots {
+        let Ok(root) = GuardedPath::pin(root) else {
+            continue;
+        };
+        if !root.metadata()?.is_dir() || !root.within_root(profile)? {
+            continue;
+        }
+        let identity = root.identity()?;
+        let inside = if is_destination_parent {
+            if direct {
+                guard.identity()? == identity
+            } else {
+                guard.within_root(identity)?
+            }
+        } else {
+            guard.parent_in_scope(identity, direct)?
+        };
+        if inside {
+            return Ok(identity);
+        }
+    }
+    bail!("Автоматическое изменение общих, системных или перенаправленных каталогов отключено")
+}
+
+fn validate_trace(entry: &TraceEntry) -> Result<FileIdentity> {
+    if crate::win::elevation::is_elevated() {
+        bail!("Для изменения пользовательских следов запустите ChipClean без прав администратора");
+    }
+    let roots = user_trace_roots(entry.category);
+    let guard = GuardedPath::pin(&entry.path)?;
     if guard.stamp()? != entry.stamp {
         bail!("Объект изменился после проверки: {}", entry.path.display());
     }
-    Ok(())
+    let direct = entry.category != TraceCategoryId::BrokenShortcuts;
+    if let TraceKind::Shortcut { target } = &entry.kind
+        && (!is_lnk(&entry.path)
+            || !guard.metadata()?.is_file()
+            || !matches!(target.try_exists(), Ok(false))
+            || !root_exists(target)
+            || is_windows_apps(target))
+    {
+        bail!(
+            "Не подтверждено, что ярлык по-прежнему не работает: {}",
+            entry.path.display()
+        );
+    }
+    approved_root(&guard, &roots, profile_identity()?, direct, false)
 }
 
 pub fn delete_entries(entries: &[TraceEntry]) -> DeleteOutcome {
-    delete_entries_checked(entries, validate_trace)
+    delete_entries_checked(entries, |entry| validate_trace(entry).map(Some))
 }
 
 fn delete_entries_checked(
     entries: &[TraceEntry],
-    validate: impl Fn(&TraceEntry) -> Result<()>,
+    validate: impl Fn(&TraceEntry) -> Result<Option<FileIdentity>>,
 ) -> DeleteOutcome {
     let mut outcome = DeleteOutcome::default();
 
     for entry in entries {
-        match validate(entry)
-            .and_then(|()| path_guard::delete_tree_checked(&entry.path, Some(entry.stamp)))
-        {
+        let result = if entry.category != TraceCategoryId::BrokenShortcuts {
+            Err(anyhow::anyhow!(
+                "Безвозвратное удаление папок временно отключено: состав каталога не зафиксирован"
+            ))
+        } else {
+            validate(entry).and_then(|scope| {
+                path_guard::delete_file_scoped(&entry.path, entry.stamp, scope).map_err(Into::into)
+            })
+        };
+        match result {
             Ok(()) => {
                 outcome.deleted += 1;
                 journal(json!({
@@ -838,27 +899,42 @@ fn delete_entries_checked(
 
 pub fn quarantine_entries(entries: &[TraceEntry]) -> Result<usize> {
     let _lock = quarantine::lock_mutations();
-    for entry in entries {
-        validate_trace(entry)?;
+    let scopes = entries
+        .iter()
+        .map(validate_trace)
+        .collect::<Result<Vec<_>>>()?;
+    let dir = config::traces_quarantine_dir();
+    let parent = dir.parent().context("Каталог карантина недоступен")?;
+    let guard = GuardedPath::pin(parent)?;
+    if !guard.within_root(profile_identity()?)? {
+        bail!("Карантин вне профиля пользователя");
     }
-    quarantine_entries_with_paths(
-        entries,
-        &config::traces_store_path(),
-        &config::traces_quarantine_dir(),
-    )
+    quarantine_entries_with_scopes(entries, &config::traces_store_path(), &dir, Some(&scopes))
 }
 
+#[cfg(test)]
 fn quarantine_entries_with_paths(
     entries: &[TraceEntry],
     store_path: &Path,
     quarantine_dir: &Path,
 ) -> Result<usize> {
+    quarantine_entries_with_scopes(entries, store_path, quarantine_dir, None)
+}
+
+fn quarantine_entries_with_scopes(
+    entries: &[TraceEntry],
+    store_path: &Path,
+    quarantine_dir: &Path,
+    scopes: Option<&[FileIdentity]>,
+) -> Result<usize> {
     fs::create_dir_all(quarantine_dir)
         .with_context(|| format!("не удалось создать {}", quarantine_dir.display()))?;
 
+    let root_guard = GuardedPath::pin(quarantine_dir)?;
+    let quarantine_id = root_guard.identity()?;
     let mut store = load_store(store_path)?;
     let mut moved = 0;
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
         let stored = unique_quarantine_path(quarantine_dir, &entry.path);
         // Save the recovery mapping before moving the last copy. If the process
         // stops immediately after rename, the object is already discoverable
@@ -873,7 +949,14 @@ fn quarantine_entries_with_paths(
             quarantined_at: now(),
         });
         save_store(store_path, &store)?;
-        if let Err(err) = fs_move::move_path_checked(&entry.path, &stored, Some(entry.stamp)) {
+        let scope = scopes.and_then(|scopes| scopes.get(index)).copied();
+        if let Err(err) = fs_move::move_path_scoped(
+            &entry.path,
+            &stored,
+            Some(entry.stamp),
+            scope,
+            Some(quarantine_id),
+        ) {
             store.entries.pop();
             if let Err(index_err) = save_store(store_path, &store) {
                 return Err(err).context(format!(
@@ -900,21 +983,30 @@ fn quarantine_entries_with_paths(
 }
 
 pub fn restore_quarantined(entry: &QuarantinedTrace) -> Result<()> {
+    if crate::win::elevation::is_elevated() {
+        bail!(
+            "Для восстановления пользовательских следов запустите ChipClean без прав администратора"
+        );
+    }
     let _lock = quarantine::lock_mutations();
-    let roots = trace_original_roots(entry.category);
-    let direct_child = matches!(
-        entry.category,
-        TraceCategoryId::OrphanedFolders | TraceCategoryId::DeepLeftovers
-    );
-    restore_quarantined_with_paths(
+    let roots = user_trace_roots(entry.category);
+    let profile = profile_identity()?;
+    let quarantine_dir = config::traces_quarantine_dir();
+    let root_guard = GuardedPath::pin(&quarantine_dir)?;
+    if !root_guard.within_root(profile)? {
+        bail!("Карантин вне профиля пользователя");
+    }
+    restore_quarantined_scoped(
         entry,
         &config::traces_store_path(),
-        &config::traces_quarantine_dir(),
+        &quarantine_dir,
         &roots,
-        direct_child,
+        entry.category != TraceCategoryId::BrokenShortcuts,
+        Some(profile),
     )
 }
 
+#[cfg(test)]
 fn restore_quarantined_with_paths(
     entry: &QuarantinedTrace,
     store_path: &Path,
@@ -922,17 +1014,36 @@ fn restore_quarantined_with_paths(
     allowed_roots: &[PathBuf],
     direct_child: bool,
 ) -> Result<()> {
+    restore_quarantined_scoped(
+        entry,
+        store_path,
+        quarantine_dir,
+        allowed_roots,
+        direct_child,
+        None,
+    )
+}
+
+fn restore_quarantined_scoped(
+    entry: &QuarantinedTrace,
+    store_path: &Path,
+    quarantine_dir: &Path,
+    allowed_roots: &[PathBuf],
+    direct_child: bool,
+    profile: Option<FileIdentity>,
+) -> Result<()> {
+    let identity = entry.identity.context("Старая запись не содержит проверенного идентификатора. Восстановите файл вручную; запись сохранена.")?;
     let mut store = load_store(store_path)?;
     if !store.entries.contains(entry) {
         bail!("Объект не найден в индексе карантина");
     }
-    if entry.original_path.exists() {
+    if entry.original_path.try_exists()? {
         bail!(
             "Исходный путь уже существует: {}",
             entry.original_path.display()
         );
     }
-    if !entry.stored_path.exists() {
+    if !entry.stored_path.try_exists()? {
         bail!(
             "Объект карантина не найден: {}",
             entry.stored_path.display()
@@ -949,32 +1060,51 @@ fn restore_quarantined_with_paths(
         path_guard::ensure_within(&destination, allowed_roots)?;
     }
 
-    let stamp = GuardedPath::observe(&entry.stored_path)?.stamp()?;
-    if entry
-        .identity
-        .is_some_and(|identity| identity != stamp.identity)
-    {
+    let source_guard = GuardedPath::pin(&entry.stored_path)?;
+    let stamp = source_guard.stamp()?;
+    if identity != stamp.identity {
         bail!("Объект в карантине заменён; восстановление отменено");
     }
-    fs_move::move_path_checked(&entry.stored_path, &destination, Some(stamp)).with_context(
-        || {
-            format!(
-                "не удалось вернуть {} на место {}",
-                entry.stored_path.display(),
-                destination.display()
-            )
-        },
+    let quarantine_guard = GuardedPath::pin(quarantine_dir)?;
+    let quarantine_id = quarantine_guard.identity()?;
+    if !source_guard.parent_in_scope(quarantine_id, true)? {
+        bail!("Объект вне карантина");
+    }
+    let parent_guard = GuardedPath::pin(
+        destination
+            .parent()
+            .context("Каталог назначения отсутствует")?,
     )?;
+    let destination_scope = if let Some(profile) = profile {
+        Some(approved_root(
+            &parent_guard,
+            allowed_roots,
+            profile,
+            direct_child,
+            true,
+        )?)
+    } else {
+        None
+    };
+    drop(source_guard);
+    fs_move::move_path_scoped(
+        &entry.stored_path,
+        &destination,
+        Some(stamp),
+        Some(quarantine_id),
+        destination_scope,
+    )
+    .with_context(|| {
+        format!(
+            "не удалось вернуть {} на место {}",
+            entry.stored_path.display(),
+            destination.display()
+        )
+    })?;
 
     store.entries.retain(|item| item != entry);
     if let Err(err) = save_store(store_path, &store) {
-        return match fs_move::move_path(&destination, &entry.stored_path) {
-            Ok(()) => Err(err).context("не удалось записать индекс; объект возвращён в карантин"),
-            Err(rollback) => Err(err).context(format!(
-                "объект остался в {} (возврат в карантин не удался: {rollback})",
-                destination.display()
-            )),
-        };
+        return Err(err).context(format!("Объект уже восстановлен в {}, но индекс не обновлён. Повторно перемещать его не нужно.", destination.display()));
     }
 
     journal(json!({
@@ -990,34 +1120,6 @@ pub fn load_quarantine() -> Result<TraceStore> {
     load_store(&config::traces_store_path())
 }
 
-pub fn clear_quarantine_metadata() -> Result<()> {
-    let path = config::traces_store_path();
-    let root = config::traces_quarantine_dir();
-    let mut store = load_store(&path)?;
-    let before = store.entries.len();
-    let mut unresolved = false;
-    store.entries.retain(|entry| {
-        if path_guard::ensure_direct_child(&entry.stored_path, std::slice::from_ref(&root)).is_err()
-        {
-            unresolved = true;
-            return true;
-        }
-        match fs::symlink_metadata(&entry.stored_path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => false,
-            _ => {
-                unresolved = true;
-                true
-            }
-        }
-    });
-    if store.entries.len() != before {
-        save_store(&path, &store)?;
-    }
-    if unresolved {
-        bail!("Не все записи карантина удалось подтвердить; они сохранены");
-    }
-    Ok(())
-}
 fn load_store(path: &Path) -> Result<TraceStore> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -1136,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn permanently_deletes_file_and_folder() {
+    fn permanently_deletes_only_shortcut_files() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("broken.lnk");
         fs::write(&file, b"shortcut").unwrap();
@@ -1167,11 +1269,11 @@ mod tests {
             },
         ];
 
-        let outcome = delete_entries_checked(&entries, |_| Ok(()));
-        assert_eq!(outcome.deleted, 2);
-        assert!(outcome.errors.is_empty());
+        let outcome = delete_entries_checked(&entries, |_| Ok(None));
+        assert_eq!(outcome.deleted, 1);
+        assert_eq!(outcome.errors.len(), 1);
         assert!(!file.exists());
-        assert!(!folder.exists());
+        assert!(folder.join("unins000.exe").exists());
     }
 
     #[test]
@@ -1248,6 +1350,60 @@ mod tests {
     }
 
     #[test]
+    fn legacy_entry_without_identity_is_retained_for_manual_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let quarantine = dir.path().join("quarantine");
+        fs::create_dir(&quarantine).unwrap();
+        let stored = quarantine.join("item.lnk");
+        fs::write(&stored, b"legacy").unwrap();
+        let original = dir.path().join("item.lnk");
+        let store_path = dir.path().join("index.json");
+        let entry = QuarantinedTrace {
+            identity: None,
+            category: TraceCategoryId::BrokenShortcuts,
+            title: "legacy".to_owned(),
+            detail: "test".to_owned(),
+            original_path: original.clone(),
+            stored_path: stored.clone(),
+            quarantined_at: now(),
+        };
+        save_store(
+            &store_path,
+            &TraceStore {
+                entries: vec![entry.clone()],
+            },
+        )
+        .unwrap();
+        assert!(
+            restore_quarantined_with_paths(
+                &entry,
+                &store_path,
+                &quarantine,
+                &[dir.path().to_path_buf()],
+                false
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&stored).unwrap(), b"legacy");
+        assert!(!original.exists());
+        assert_eq!(load_store(&store_path).unwrap().entries, vec![entry]);
+    }
+
+    #[test]
+    fn approved_root_must_be_inside_the_pinned_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let outside = dir.path().join("machine");
+        fs::create_dir(&profile).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let profile_id = GuardedPath::pin(&profile).unwrap().identity().unwrap();
+        let target = outside.join("item.lnk");
+        fs::write(&target, b"test").unwrap();
+        let guard = GuardedPath::pin(&target).unwrap();
+        assert!(approved_root(&guard, &[outside], profile_id, false, false).is_err());
+    }
+
+    #[test]
     fn refuses_to_restore_from_outside_quarantine() {
         let dir = tempfile::tempdir().unwrap();
         let quarantine = dir.path().join("quarantine");
@@ -1260,7 +1416,7 @@ mod tests {
         let original = allowed.join("restored.lnk");
         let store_path = dir.path().join("store.json");
         let entry = QuarantinedTrace {
-            identity: None,
+            identity: Some(GuardedPath::observe(&stored).unwrap().identity().unwrap()),
             category: TraceCategoryId::BrokenShortcuts,
             title: "restored.lnk".to_owned(),
             detail: "test".to_owned(),
@@ -1303,7 +1459,7 @@ mod tests {
         let original = outside.join("restored.lnk");
         let store_path = dir.path().join("store.json");
         let entry = QuarantinedTrace {
-            identity: None,
+            identity: Some(GuardedPath::observe(&stored).unwrap().identity().unwrap()),
             category: TraceCategoryId::BrokenShortcuts,
             title: "restored.lnk".to_owned(),
             detail: "test".to_owned(),

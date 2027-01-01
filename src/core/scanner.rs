@@ -135,9 +135,12 @@ fn scan_category(
 
         if let ScanTarget::ChipCleanQuarantine = target {
             let stats = crate::core::quarantine::stats();
-            outcome.bytes = outcome.bytes.saturating_add(stats.bytes);
-            outcome.files = outcome.files.saturating_add(stats.files);
-            outcome.errors = outcome.errors.saturating_add(stats.errors);
+            // Quarantine purge is temporarily unavailable until an indexed
+            // snapshot can be approved. Never mark its live contents as eligible.
+            outcome.errors = outcome
+                .errors
+                .saturating_add(stats.errors)
+                .saturating_add(u64::from(stats.files > 0 || stats.bytes > 0));
         }
     }
 

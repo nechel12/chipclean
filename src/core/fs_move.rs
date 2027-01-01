@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
 };
 
-use super::path_guard::{self, FileStamp, GuardedPath};
+use super::path_guard::{self, FileIdentity, FileStamp, GuardedPath};
 
 pub fn move_path(source: &Path, destination: &Path) -> Result<()> {
     move_path_checked(source, destination, None)
@@ -24,12 +24,27 @@ pub(crate) fn move_path_checked(
     destination: &Path,
     expected: Option<FileStamp>,
 ) -> Result<()> {
+    move_path_scoped(source, destination, expected, None, None)
+}
+
+pub(crate) fn move_path_scoped(
+    source: &Path,
+    destination: &Path,
+    expected: Option<FileStamp>,
+    source_scope: Option<FileIdentity>,
+    destination_scope: Option<FileIdentity>,
+) -> Result<()> {
     path_guard::checked_prefixes(destination)?;
     let name = destination
         .file_name()
         .context("Некорректное имя назначения")?;
     let source_guard = GuardedPath::mutate(source)
         .with_context(|| format!("не удалось открыть {}", source.display()))?;
+    if let Some(root) = source_scope
+        && !source_guard.within_root(root)?
+    {
+        bail!("Исходный каталог изменился после проверки");
+    }
     if expected.is_some_and(|stamp| source_guard.stamp().ok() != Some(stamp)) {
         bail!("Объект изменился после проверки: {}", source.display());
     }
@@ -37,6 +52,11 @@ pub(crate) fn move_path_checked(
         .parent()
         .context("Некорректный каталог назначения")?;
     let destination_guard = GuardedPath::pin(parent)?;
+    if let Some(root) = destination_scope
+        && !destination_guard.within_root(root)?
+    {
+        bail!("Каталог назначения изменился после проверки");
+    }
     if !destination_guard.metadata()?.is_dir() {
         bail!("Назначение не является каталогом: {}", parent.display());
     }
