@@ -34,7 +34,17 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
                 group_header(ui, group, &targets, state);
                 for target in targets.iter().filter(|target| target.group == group) {
                     let scan = state.scans.get(&target.id);
-                    if target_row(ui, target, scan, state.is_selected(target)) {
+                    if !target.supports_cleanup() {
+                        ui.label(egui::RichText::new(&target.title).font(font_semibold(11.5)));
+                        widgets::badge(ui,crate::i18n::tr("Только проверка", "Scan only"),WARNING);
+                        ui.add(egui::Label::new(crate::i18n::tr(crate::core::privacy::FIREFOX_MANUAL,
+                            "Firefox history is not modified. In Firefox press Ctrl+Shift+Delete, select browsing history and review the other checkboxes before confirming."
+                        )).wrap());
+                        if let Some(scan)=scan {
+                            if scan.errors==0 {ui.label(crate::trf!("Посещений по данным завершённой проверки: {}", "Visits in the completed scan: {}",scan.history));}
+                            else {ui.add(egui::Label::new(crate::i18n::tr("Закройте Firefox и повторите проверку, чтобы получить число посещений.","Close Firefox and scan again to retrieve the visit count.")).wrap());ui.label(format::target_scan_summary(Some(scan)));}
+                        }else{ui.label(crate::i18n::tr("Не проверено","Not scanned"));}
+                    } else if target_row(ui, target, scan, state.is_selected(target)) {
                         state.toggle(&target.id);
                     }
                     ui.add_space(3.0);
@@ -54,8 +64,8 @@ fn info_card(ui: &mut Ui) {
         ph::FINGERPRINT,
         crate::i18n::tr("Чистка личных данных", "Privacy cleanup"),
         crate::i18n::tr(
-            "Проверяйте профиль и выбранные данные: удаление истории и cookie может быть необратимым. Закройте браузеры перед очисткой.",
-            "Review the profile and selected data. Deletion of browsing history and cookies may be irreversible; close browsers before cleaning.",
+            "Проверяйте профиль и выбранные данные: история Firefox доступна только для проверки. Удаление других личных данных может быть необратимым; закройте браузеры перед очисткой.",
+            "Review the profile and selected data. Firefox history is scan-only. Other personal data may be permanently deleted; close browsers before cleaning.",
         ),
         ACCENT,
         |ui| {
@@ -197,11 +207,13 @@ fn summary(ui: &mut Ui, state: &mut PrivacyState) {
 fn group_header(ui: &mut Ui, group: &str, targets: &[DataTarget], state: &PrivacyState) {
     let selected = targets
         .iter()
-        .filter(|target| target.group == group && state.is_selected(target))
+        .filter(|target| {
+            target.group == group && target.supports_cleanup() && state.is_selected(target)
+        })
         .count();
     let total = targets
         .iter()
-        .filter(|target| target.group == group)
+        .filter(|target| target.group == group && target.supports_cleanup())
         .count();
     ui.horizontal(|ui| {
         ui.label(RichText::new(group).font(font_semibold(13.0)).color(TEXT));
@@ -374,7 +386,19 @@ enum ModalAction {
 }
 
 fn selected_label(state: &PrivacyState) -> String {
-    format!("{} из {}", state.selected.len(), state.targets.len())
+    format!(
+        "{} из {}",
+        state
+            .targets
+            .iter()
+            .filter(|t| t.supports_cleanup() && state.is_selected(t))
+            .count(),
+        state
+            .targets
+            .iter()
+            .filter(|t| t.supports_cleanup())
+            .count()
+    )
 }
 
 fn unique_groups(targets: &[DataTarget]) -> Vec<&str> {

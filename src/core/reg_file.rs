@@ -1,5 +1,42 @@
 use crate::core::registry_editor::EditorHive;
 
+/// Decode complete files strictly. A lossy preview may never become an
+/// executable import plan.
+pub(crate) fn decode_text_checked(bytes: &[u8]) -> anyhow::Result<String> {
+    use anyhow::bail;
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let body = &bytes[2..];
+        if !body.len().is_multiple_of(2) {
+            bail!("незавершённый UTF-16 файл .reg");
+        }
+        let little = bytes[0] == 0xFF;
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                if little {
+                    u16::from_le_bytes(*pair)
+                } else {
+                    u16::from_be_bytes(*pair)
+                }
+            })
+            .collect();
+        return Ok(String::from_utf16(&units)?);
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Ok(std::str::from_utf8(&bytes[3..])?.to_owned());
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(text.to_owned());
+    }
+    let text = decode_ansi(bytes);
+    if text.contains('\u{FFFD}') {
+        bail!("не удалось однозначно определить кодировку .reg");
+    }
+    Ok(text)
+}
+
 pub(crate) fn decode_text(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         let mut body = &bytes[2..];

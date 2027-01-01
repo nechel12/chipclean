@@ -214,15 +214,31 @@ fn list_card(ui: &mut Ui, state: &mut SnapshotState) {
                     }
                     ui.add_space(8.0);
                     let selected = state.selected_meta().cloned();
-                    let can_restore = selected
-                        .as_ref()
-                        .is_some_and(|meta| !meta.backups.is_empty())
-                        && !state.is_busy();
-                    if widgets::secondary_button(ui, "Восстановить").clicked()
+                    let can_restore = selected.as_ref().is_some_and(|meta| {
+                        !meta.backups.is_empty()
+                            && meta.backup_hashes.len() == meta.backups.len()
+                            && meta.view.is_some()
+                            && meta.data_hash.is_some()
+                    }) && !state.is_busy();
+                    if ui
+                        .add_enabled(
+                            can_restore,
+                            egui::Button::new(crate::i18n::tr("Восстановить", "Restore")),
+                        )
+                        .clicked()
                         && can_restore
-                        && let Some(meta) = selected
+                        && let Some(meta) = selected.as_ref()
                     {
-                        state.request_restore(&meta);
+                        state.request_restore(meta);
+                    }
+                    if selected.is_some() && !can_restore && !state.is_busy() {
+                        ui.label(
+                            RichText::new(crate::i18n::tr(
+                                "Нет проверенной совместимой копии",
+                                "No verified compatible backup",
+                            ))
+                            .color(WARNING),
+                        );
                     }
                 });
             });

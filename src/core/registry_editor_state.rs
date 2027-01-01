@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
 use crossbeam_channel::TryRecvError;
 
@@ -75,6 +78,7 @@ pub enum EditorDialog {
     Value {
         mode: ValueMode,
         original_name: String,
+        expected: Option<registry_editor::ValueSnapshot>,
         name: String,
         ty: u32,
         text: String,
@@ -82,6 +86,7 @@ pub enum EditorDialog {
     },
     DeleteValue {
         name: String,
+        expected: registry_editor::ValueSnapshot,
     },
     DeleteKey {
         path: String,
@@ -89,7 +94,7 @@ pub enum EditorDialog {
         error: Option<String>,
     },
     Import {
-        preview: Option<ImportPreview>,
+        preview: Option<Arc<ImportPreview>>,
         error: Option<String>,
     },
     Acl {
@@ -128,11 +133,25 @@ pub struct EditorState {
     search_job: Option<Job<SearchEvent>>,
     replace_job: Option<Job<ReplaceEvent>>,
     import_job: Option<Job<ImportEvent>>,
+    import_applying: bool,
+    queued_imports: VecDeque<std::path::PathBuf>,
     export_job: Option<Job<ExportEvent>>,
     mutation_job: Option<Job<MutationEvent>>,
     stats_job: Option<Job<StatsEvent>>,
     pending_mutation: Option<PendingMutation>,
     monitor: Option<RegistryMonitor>,
+}
+
+fn spawn_view_job<T: Send + 'static>(
+    view: registry_editor::RegistryView,
+    name: &str,
+    run: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>, crossbeam_channel::Sender<T>)
+    + Send
+    + 'static,
+) -> Job<T> {
+    Job::spawn(name, move |cancel, tx| {
+        registry_editor::with_view(view, || run(cancel, tx))
+    })
 }
 
 impl EditorState {
@@ -167,6 +186,8 @@ impl EditorState {
             search_job: None,
             replace_job: None,
             import_job: None,
+            import_applying: false,
+            queued_imports: VecDeque::new(),
             export_job: None,
             mutation_job: None,
             stats_job: None,
@@ -186,7 +207,8 @@ impl EditorState {
     }
 
     pub fn set_view(&mut self, view: registry_editor::RegistryView) {
-        if self.view == view || self.replace_applying || self.is_mutating() {
+        if self.view == view || self.dialog.is_some() || self.replace_applying || self.is_mutating()
+        {
             return;
         }
         self.stop_monitor();
@@ -197,7 +219,8 @@ impl EditorState {
     }
 
     pub fn set_hive(&mut self, hive: EditorHive) {
-        if self.hive == hive || self.replace_applying || self.is_mutating() {
+        if self.hive == hive || self.dialog.is_some() || self.replace_applying || self.is_mutating()
+        {
             return;
         }
         self.abort_search();
@@ -254,6 +277,9 @@ impl EditorState {
     }
 
     pub fn select(&mut self, path: String) {
+        if self.dialog.is_some() || self.is_mutating() {
+            return;
+        }
         if self.selected != path {
             self.stop_monitor();
             self.clear_replace_results();
@@ -329,7 +355,8 @@ impl EditorState {
             text: "Поиск…".to_owned(),
             is_error: false,
         });
-        self.search_job = Some(Job::spawn(
+        self.search_job = Some(spawn_view_job(
+            self.view,
             "chipclean-registry-search",
             move |cancel, tx| {
                 let result = registry_editor::search_cancellable(hive, "", &query, 200, &cancel)
@@ -360,7 +387,7 @@ impl EditorState {
     }
 
     pub fn is_mutating(&self) -> bool {
-        self.mutation_job.is_some()
+        self.mutation_job.is_some() || self.import_applying
     }
 
     pub fn is_monitoring(&self) -> bool {
@@ -422,6 +449,16 @@ impl EditorState {
             return;
         }
         if changed > 0 {
+            if self.dialog.is_some() || self.is_mutating() {
+                // A monitor reload may select a parent when the original key
+                // vanished. Do not silently retarget an open mutation dialog.
+                self.message = Some(Message {
+                    text: "Раздел изменился; перед сохранением выполняется повторная проверка."
+                        .to_owned(),
+                    is_error: false,
+                });
+                return;
+            }
             self.reload();
             self.message = Some(Message {
                 text: format!("Обнаружены изменения в реестре ({changed}). Дерево обновлено."),
@@ -565,7 +602,8 @@ impl EditorState {
         let hive = self.hive;
         let root = self.selected.clone();
         let replacement = self.replace_with.clone();
-        self.replace_job = Some(Job::spawn(
+        self.replace_job = Some(spawn_view_job(
+            self.view,
             "chipclean-registry-replace-scan",
             move |cancel, tx| {
                 let result = registry_editor::find_replacements_cancellable(
@@ -617,7 +655,8 @@ impl EditorState {
             is_error: false,
         });
         self.replace_applying = true;
-        self.replace_job = Some(Job::spawn(
+        self.replace_job = Some(spawn_view_job(
+            self.view,
             "chipclean-registry-replace",
             move |_cancel, tx| {
                 let result = registry_editor::replace_values(&hits, &config::backups_dir())
@@ -735,7 +774,8 @@ impl EditorState {
             text: "Экспорт ветки…".to_owned(),
             is_error: false,
         });
-        self.export_job = Some(Job::spawn(
+        self.export_job = Some(spawn_view_job(
+            self.view,
             "chipclean-registry-export",
             move |_cancel, tx| {
                 let result = registry_editor::export_key_to_file(hive, &path, &destination, true)
@@ -783,14 +823,40 @@ impl EditorState {
 
     /// Открывает предпросмотр импорта конкретного `.reg` файла
     /// (используется контекстным меню Проводника).
+    /// Returns true only when the bounded UI queue accepts the request.
+    pub fn enqueue_import_path(&mut self, path: std::path::PathBuf) -> bool {
+        const MAX_QUEUED_IMPORTS: usize = 32;
+        if self.queued_imports.len() >= MAX_QUEUED_IMPORTS {
+            return false;
+        }
+        self.queued_imports.push_back(path);
+        true
+    }
+
     pub fn open_import_path(&mut self, path: std::path::PathBuf) {
-        self.abort_import();
+        // An IPC request can arrive while a different import is writing.
+        // Never detach that worker or discard its completion.
+        if self.import_job.is_some()
+            || self.dialog.is_some()
+            || self.is_mutating()
+            || self.replace_applying
+        {
+            if !self.enqueue_import_path(path) {
+                self.set_error("Очередь предпросмотра .reg заполнена; повторите позже.".to_owned());
+            }
+            return;
+        }
+        self.begin_import_preview(path);
+    }
+
+    fn begin_import_preview(&mut self, path: std::path::PathBuf) {
         self.import_ack = false;
         self.dialog = Some(EditorDialog::Import {
             preview: None,
             error: None,
         });
-        self.import_job = Some(Job::spawn(
+        self.import_job = Some(spawn_view_job(
+            self.view,
             "chipclean-registry-import-preview",
             move |_cancel, tx| {
                 let result = registry_import::preview(&path).map_err(|err| err.to_string());
@@ -810,8 +876,17 @@ impl EditorState {
         else {
             return;
         };
-        let preview = preview.clone();
-        if (preview.delete_count() > 0 || preview.deleted_value_count() > 0) && !self.import_ack {
+        let preview = Arc::clone(preview);
+        if preview.delete_count() > 0 {
+            if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
+                *error = Some(
+                    "Импорт с удалением целых разделов отключён: .reg не сохраняет права доступа."
+                        .to_owned(),
+                );
+            }
+            return;
+        }
+        if preview.deleted_value_count() > 0 && !self.import_ack {
             if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
                 *error = Some(
                     "Отметьте подтверждение удаления разделов и значений перед импортом."
@@ -823,7 +898,9 @@ impl EditorState {
         if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
             *error = None;
         }
-        self.import_job = Some(Job::spawn(
+        self.import_applying = true;
+        self.import_job = Some(spawn_view_job(
+            self.view,
             "chipclean-registry-import",
             move |_cancel, tx| {
                 let result = registry_import::import(&preview).map_err(|err| err.to_string());
@@ -833,6 +910,14 @@ impl EditorState {
     }
 
     pub fn poll_import(&mut self) {
+        if self.import_job.is_none()
+            && self.dialog.is_none()
+            && !self.is_mutating()
+            && !self.replace_applying
+            && let Some(path) = self.queued_imports.pop_front()
+        {
+            self.begin_import_preview(path);
+        }
         let (events, disconnected) = job::drain(&self.import_job);
         let mut finished = false;
         for event in events {
@@ -842,7 +927,7 @@ impl EditorState {
                     Ok(preview) => {
                         self.import_ack = false;
                         self.dialog = Some(EditorDialog::Import {
-                            preview: Some(preview),
+                            preview: Some(Arc::new(preview)),
                             error: None,
                         });
                     }
@@ -853,36 +938,39 @@ impl EditorState {
                         });
                     }
                 },
-                ImportEvent::Imported(result) => match result {
-                    Ok(report) => {
-                        let (keys, values) = match &self.dialog {
-                            Some(EditorDialog::Import {
-                                preview: Some(preview),
-                                ..
-                            }) => (preview.key_count(), preview.value_count),
-                            _ => (0, 0),
-                        };
-                        self.dialog = None;
-                        self.reload();
-                        self.set_ok(format!(
+                ImportEvent::Imported(result) => {
+                    self.import_applying = false;
+                    match result {
+                        Ok(report) => {
+                            let (keys, values) = match &self.dialog {
+                                Some(EditorDialog::Import {
+                                    preview: Some(preview),
+                                    ..
+                                }) => (preview.key_count(), preview.value_count),
+                                _ => (0, 0),
+                            };
+                            self.dialog = None;
+                            self.reload();
+                            self.set_ok(format!(
                             "Импорт завершён: разделов {keys}, значений {values}; применено {}, удалено значений {}, удалено разделов {}. Бэкапов: {}.",
                             report.applied_values,
                             report.deleted_values,
                             report.deleted_keys,
                             report.backups
                         ));
-                    }
-                    Err(err) => {
-                        if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
-                            *error = Some(err);
-                        } else {
-                            self.dialog = Some(EditorDialog::Import {
-                                preview: None,
-                                error: Some(err),
-                            });
+                        }
+                        Err(err) => {
+                            if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
+                                *error = Some(err);
+                            } else {
+                                self.dialog = Some(EditorDialog::Import {
+                                    preview: None,
+                                    error: Some(err),
+                                });
+                            }
                         }
                     }
-                },
+                }
             }
         }
 
@@ -892,6 +980,7 @@ impl EditorState {
         if let Some(mut job) = self.import_job.take() {
             job.finish();
         }
+        self.import_applying = false;
         if !finished {
             let text = "Импорт прерван: поток завершился неожиданно.".to_owned();
             if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
@@ -903,12 +992,18 @@ impl EditorState {
     }
 
     fn abort_import(&mut self) {
+        if self.import_applying {
+            return;
+        }
         if let Some(job) = self.import_job.take() {
             job.cancel();
         }
     }
 
     pub fn open_search_hit(&mut self, hit: SearchHit) {
+        if self.dialog.is_some() || self.is_mutating() {
+            return;
+        }
         self.expand_ancestors(&hit.path);
         self.selected = hit.path;
         self.selected_value = hit.value_name;
@@ -955,6 +1050,7 @@ impl EditorState {
         self.dialog = Some(EditorDialog::Value {
             mode: ValueMode::New,
             original_name: String::new(),
+            expected: None,
             name: String::new(),
             ty: REG_SZ,
             text: String::new(),
@@ -963,11 +1059,13 @@ impl EditorState {
     }
 
     pub fn open_edit_value(&mut self, name: String) {
-        match registry_editor::read_value_text(self.hive, &self.selected, &name) {
-            Ok((ty, text)) => {
+        match registry_editor::read_value_for_edit(self.hive, &self.selected, &name) {
+            Ok((raw, text)) => {
+                let ty = u32::from(raw.ty());
                 self.dialog = Some(EditorDialog::Value {
                     mode: ValueMode::Edit,
                     original_name: name.clone(),
+                    expected: Some(registry_editor::ValueSnapshot::from_value(&raw)),
                     name,
                     ty,
                     text,
@@ -979,7 +1077,36 @@ impl EditorState {
     }
 
     pub fn open_delete_value(&mut self, name: String) {
-        self.dialog = Some(EditorDialog::DeleteValue { name });
+        let expected = registry_editor::open_key(self.hive, &self.selected)
+            .and_then(|key| registry_editor::checked_value(&key, &name));
+        match expected {
+            Ok(Some(raw)) => {
+                if !self
+                    .values
+                    .iter()
+                    .any(|row| row.name == name && row.matches_raw(&raw))
+                {
+                    self.load_values();
+                    self.set_error(
+                        crate::i18n::tr(
+                            "Значение изменилось после отображения; повторите удаление.",
+                            "The displayed value changed; retry deletion.",
+                        )
+                        .to_owned(),
+                    );
+                    return;
+                }
+                self.dialog = Some(EditorDialog::DeleteValue {
+                    name,
+                    expected: registry_editor::ValueSnapshot::from_value(&raw),
+                })
+            }
+            Ok(None) => self.set_error(
+                crate::i18n::tr("Значение уже отсутствует.", "The value no longer exists.")
+                    .to_owned(),
+            ),
+            Err(err) => self.set_error(err.to_string()),
+        }
     }
 
     pub fn open_delete_key(&mut self) {
@@ -997,7 +1124,8 @@ impl EditorState {
             error: None,
         });
         let hive = self.hive;
-        self.stats_job = Some(Job::spawn(
+        self.stats_job = Some(spawn_view_job(
+            self.view,
             "chipclean-registry-key-stats",
             move |_cancel, tx| {
                 let result =
@@ -1074,7 +1202,8 @@ impl EditorState {
                     parent: selected.clone(),
                     name: trimmed.clone(),
                 });
-                self.mutation_job = Some(Job::spawn(
+                self.mutation_job = Some(spawn_view_job(
+                    self.view,
                     "chipclean-registry-mutation",
                     move |_cancel, tx| {
                         let result =
@@ -1088,6 +1217,7 @@ impl EditorState {
             EditorDialog::Value {
                 mode,
                 original_name,
+                expected,
                 name,
                 ty,
                 text,
@@ -1100,7 +1230,8 @@ impl EditorState {
                 self.pending_mutation = Some(PendingMutation::Value {
                     name: value_name.clone(),
                 });
-                self.mutation_job = Some(Job::spawn(
+                self.mutation_job = Some(spawn_view_job(
+                    self.view,
                     "chipclean-registry-mutation",
                     move |_cancel, tx| {
                         let result = registry_editor::write_value(
@@ -1109,6 +1240,7 @@ impl EditorState {
                             &value_name,
                             ty,
                             &text,
+                            expected.as_ref(),
                             &backup_dir,
                         )
                         .map(Some)
@@ -1117,15 +1249,21 @@ impl EditorState {
                     },
                 ));
             }
-            EditorDialog::DeleteValue { name } => {
+            EditorDialog::DeleteValue { name, expected } => {
                 self.pending_mutation = Some(PendingMutation::DeleteValue);
-                self.mutation_job = Some(Job::spawn(
+                self.mutation_job = Some(spawn_view_job(
+                    self.view,
                     "chipclean-registry-mutation",
                     move |_cancel, tx| {
-                        let result =
-                            registry_editor::delete_value(hive, &selected, &name, &backup_dir)
-                                .map(Some)
-                                .map_err(|err| err.to_string());
+                        let result = registry_editor::delete_value(
+                            hive,
+                            &selected,
+                            &name,
+                            &expected,
+                            &backup_dir,
+                        )
+                        .map(Some)
+                        .map_err(|err| err.to_string());
                         let _ = tx.send(MutationEvent::Done(result));
                     },
                 ));
@@ -1138,7 +1276,8 @@ impl EditorState {
                     return;
                 }
                 self.pending_mutation = Some(PendingMutation::DeleteKey { path: path.clone() });
-                self.mutation_job = Some(Job::spawn(
+                self.mutation_job = Some(spawn_view_job(
+                    self.view,
                     "chipclean-registry-mutation",
                     move |_cancel, tx| {
                         let result = registry_editor::delete_key(hive, &path, &backup_dir)
@@ -1365,6 +1504,8 @@ mod tests {
             size: 0,
             encoding: "UTF-8",
             hash: [0_u8; 32],
+            view: registry_editor::RegistryView::Wow64,
+            provenance: None,
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),
@@ -1382,7 +1523,7 @@ mod tests {
             preview_truncated: false,
         };
         state.dialog = Some(EditorDialog::Import {
-            preview: Some(preview),
+            preview: Some(Arc::new(preview)),
             error: None,
         });
         state.import_ack = false;
@@ -1395,7 +1536,39 @@ mod tests {
     }
 
     #[test]
-    fn import_requires_ack_for_deletions() {
+    fn ipc_import_queue_is_bounded_and_preserves_accepted_paths() {
+        let mut state = EditorState::new();
+        for i in 0..32 {
+            assert!(state.enqueue_import_path(format!("{i}.reg").into()));
+        }
+        assert!(!state.enqueue_import_path("overflow.reg".into()));
+        assert_eq!(state.queued_imports.len(), 32);
+        assert_eq!(
+            state.queued_imports.front().unwrap(),
+            &std::path::PathBuf::from("0.reg")
+        );
+    }
+
+    #[test]
+    fn ipc_import_waits_for_active_mutation() {
+        let mut state = EditorState::new();
+        state.import_applying = true;
+        state.dialog = Some(EditorDialog::Import {
+            preview: None,
+            error: Some("current".to_owned()),
+        });
+        let path = std::path::PathBuf::from("next.reg");
+        state.open_import_path(path.clone());
+        assert_eq!(state.queued_imports.front(), Some(&path));
+        state.close_dialog();
+        assert!(
+            matches!(&state.dialog, Some(EditorDialog::Import { error: Some(text), .. }) if text == "current")
+        );
+        assert!(state.import_applying);
+    }
+
+    #[test]
+    fn import_blocks_whole_key_deletions_even_if_acknowledged() {
         use crate::core::registry_import::ImportKey;
 
         let mut state = EditorState::new();
@@ -1405,6 +1578,8 @@ mod tests {
             size: 0,
             encoding: "UTF-8",
             hash: [0_u8; 32],
+            view: registry_editor::RegistryView::Wow64,
+            provenance: None,
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),
@@ -1417,10 +1592,10 @@ mod tests {
             preview_truncated: false,
         };
         state.dialog = Some(EditorDialog::Import {
-            preview: Some(preview),
+            preview: Some(Arc::new(preview)),
             error: None,
         });
-        state.import_ack = false;
+        state.import_ack = true;
         state.submit_import();
         assert!(state.import_job.is_none());
         assert!(matches!(

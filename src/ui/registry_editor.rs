@@ -816,6 +816,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     ty,
                     text,
                     error,
+                    ..
                 } => {
                     let editing = *mode == ValueMode::Edit;
                     dialog_header(
@@ -883,7 +884,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     dialog_error(ui, error);
                     dialog_footer(ui, "Сохранить", true, &mut action);
                 }
-                EditorDialog::DeleteValue { name } => {
+                EditorDialog::DeleteValue { name, .. } => {
                     dialog_header(ui,ph::TRASH,crate::i18n::tr("Удалить значение?","Delete value?"),crate::i18n::tr("Перед удалением проверьте точный раздел и имя значения.","Review the exact key and value name before deleting."));
                     ui.add_space(8.0);
                     egui::ScrollArea::vertical().id_salt("registry-delete-value-target").max_height((ctx.content_rect().height()-230.0).clamp(100.0,180.0)).show(ui,|ui|{
@@ -900,8 +901,8 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     dialog_header(
                         ui,
                         ph::TRASH,
-                        "Удалить раздел?",
-                        "Будет удалён раздел со всеми вложенными ключами. Создаётся .reg-бэкап.",
+                        crate::i18n::tr("Сведения о разделе", "Registry key details"),
+                        crate::i18n::tr("Удаление целого раздела отключено.", "Whole-key deletion is disabled."),
                     );
                     ui.add_space(12.0);
                     egui::ScrollArea::vertical().id_salt("registry-delete-key-target").max_height((ctx.content_rect().height()-250.0).clamp(100.0,180.0)).show(ui,|ui|{
@@ -939,10 +940,10 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
-                        "Действие нельзя отменить из интерфейса; используйте .reg-бэкап.",
+                        crate::i18n::tr("Удаление раздела отключено: .reg не сохраняет его исходные права доступа.", "Whole-key deletion is disabled: .reg cannot preserve the original access rights."),
                         WARNING,
                     );
-                    dialog_footer(ui, "Удалить раздел", stats.is_some(), &mut action);
+                    dialog_footer(ui, crate::i18n::tr("Удалить раздел", "Delete key"), false, &mut action);
                 }
                 EditorDialog::Acl { path, sddl } => {
                     dialog_header(
@@ -1006,9 +1007,10 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                             );
                             ui.label(
                                 RichText::new(format!(
-                                    "{} · {} · разделов: {} · значений: {}",
+                                    "{} · {} · {} · разделов: {} · значений: {}",
                                     format::bytes(preview.size),
                                     preview.encoding,
+                                    preview.view.label(),
                                     preview.key_count(),
                                     preview.value_count
                                 ))
@@ -1135,7 +1137,8 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                         } else {
                             let needs_ack = preview.delete_count() > 0
                                 || preview.deleted_value_count() > 0;
-                            let ready = preview.skipped_keys == 0
+                            let ready = preview.delete_count() == 0
+                                && preview.skipped_keys == 0
                                 && preview.skipped_values == 0
                                 && (!needs_ack || state.import_ack);
                             dialog_footer(ui, "Импортировать", ready, &mut action);

@@ -492,6 +492,7 @@ fn findings(ui: &mut Ui, state: &mut RegistryState) {
     for (index, selected) in selection_changes {
         if let Some(finding) = state.findings.get_mut(index)
             && !finding.ignored
+            && finding.actionable()
         {
             finding.selected = selected;
         }
@@ -513,10 +514,10 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
         .inner_margin(Margin::same(11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!finding.ignored, |ui| {
-                    if ui.checkbox(selected, "").changed() {
-                        // The caller commits the change after the immutable loop.
-                    }
+                ui.add_enabled_ui(!finding.ignored && finding.actionable(), |ui| {
+                    let checkbox=ui.checkbox(selected, "");
+                    checkbox.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::Checkbox,!finding.ignored && finding.actionable(),*selected,&finding.key_display));
+                    // The caller commits the changed selection after the immutable loop.
                 });
                 ui.label(
                     RichText::new(category_icon(finding.category))
@@ -539,7 +540,19 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
                         if finding.ignored {
                             widgets::badge(ui, "игнорируется", TEXT_DIM);
                         }
+                        if !finding.actionable() {
+                            widgets::badge(ui, crate::i18n::tr("только проверка", "Scan only"), WARNING);
+                        }
                     });
+                    if !finding.actionable() {
+                        ui.label(
+                            RichText::new(
+                                crate::i18n::tr("Удаление раздела отключено: .reg не сохраняет все права и данные.", "Whole-key deletion is disabled: .reg cannot preserve all permissions and data."),
+                            )
+                            .font(font(9.5))
+                            .color(WARNING),
+                        );
+                    }
                     ui.label(
                         RichText::new(&finding.detail)
                             .font(font(9.5))
@@ -576,7 +589,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
     let findings: Vec<_> = state
         .findings
         .iter()
-        .filter(|finding| finding.selected && !finding.ignored)
+        .filter(|finding| finding.cleanup_selected())
         .cloned()
         .collect();
     let finding_categories = findings
