@@ -1,30 +1,24 @@
 //! Современная справка в формате HTML5 (вместо устаревшего CHM).
 //!
-//! Генерирует автономный HTML-файл на текущем языке и открывает его
-//! в браузере по умолчанию.
+//! Generates a standalone HTML file in verified application storage.
+//! The user opens it from the ordinary desktop rather than the elevated app.
 
 use anyhow::{Context, Result};
 
 use crate::config;
 use crate::i18n::{Lang, current};
 
-/// Генерирует HTML-руководство и открывает его в браузере.
-pub fn open_guide() -> Result<std::path::PathBuf> {
+/// Generate the guide. Never invoke an elevated shell or file association.
+pub fn generate_guide() -> Result<std::path::PathBuf> {
     let lang = current();
     let html = guide_html(lang);
 
     let dir = config::log_dir().join("guide");
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("не удалось создать {}", dir.display()))?;
-
+    let _guard =
+        config::verified_app_directory(&dir, true)?.context("guide directory unavailable")?;
     let path = dir.join(format!("chipclean-guide-{}.html", lang.code()));
-    std::fs::write(&path, html)
+    crate::core::fs_atomic::write_bytes_atomic(&path, html.as_bytes())
         .with_context(|| format!("не удалось записать {}", path.display()))?;
-
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", &path.display().to_string()])
-        .spawn()
-        .context("не удалось открыть браузер")?;
 
     Ok(path)
 }

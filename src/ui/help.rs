@@ -2,7 +2,7 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
 use crate::{
     app::Page,
-    i18n::{Lang, current, t},
+    i18n::{Lang, current, t, tr},
     theme::*,
     ui::common,
 };
@@ -93,13 +93,61 @@ pub fn show(ui: &mut Ui) {
     card(ui, license_title, &license_lines);
 
     ui.add_space(6.0);
-    if ui.button(t("open_guide")).clicked()
-        && let Err(err) = crate::core::guide::open_guide()
-    {
-        tracing::warn!(%err, "failed to open guide");
-    }
+    guide_action(ui);
 
         });
+}
+
+fn guide_action(ui: &mut Ui) {
+    type Feedback = (Option<std::path::PathBuf>, String, bool);
+    let id = egui::Id::new("help-guide-feedback");
+    if ui.button(t("open_guide")).clicked() {
+        let feedback: Feedback = match crate::core::guide::generate_guide() {
+            Ok(path) => {
+                let opened = path.parent().map(crate::config::open_dir).transpose();
+                match opened {
+                    Ok(_) => (
+                        Some(path),
+                        tr(
+                            "Руководство создано. Откройте HTML-файл в папке.",
+                            "Guide created. Open the HTML file from its folder.",
+                        )
+                        .to_owned(),
+                        false,
+                    ),
+                    Err(err) => (
+                        Some(path),
+                        crate::trf!(
+                            "Руководство создано, но папку не удалось открыть: {}. Откройте файл вручную.",
+                            "Guide created, but the folder could not be opened: {}. Open the file manually.",
+                            err
+                        ),
+                        true,
+                    ),
+                }
+            }
+            Err(err) => (
+                None,
+                crate::trf!(
+                    "Не удалось создать руководство: {}",
+                    "Could not create the guide: {}",
+                    err
+                ),
+                true,
+            ),
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(id, feedback));
+    }
+    if let Some((path, message, error)) = ui.ctx().data(|data| data.get_temp::<Feedback>(id)) {
+        ui.colored_label(if error { ERROR_TEXT } else { TEXT_MUTED }, message);
+        if let Some(path) = path {
+            let display = path.display().to_string();
+            ui.label(&display);
+            if ui.button(tr("Скопировать путь", "Copy path")).clicked() {
+                ui.ctx().copy_text(display);
+            }
+        }
+    }
 }
 
 fn card(ui: &mut Ui, title: &str, lines: &[&str]) {

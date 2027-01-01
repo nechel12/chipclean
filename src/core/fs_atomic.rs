@@ -44,6 +44,9 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 /// parent alive when creating each child. Never create through a junction or
 /// a relative path. A missing directory with create=false is not an error.
 pub(crate) fn pin_directory(path: &Path, create: bool) -> Result<Option<GuardedPath>> {
+    if crate::config::app_directory_is_known(path) {
+        return crate::config::verified_app_directory(path, create);
+    }
     let prefixes = path_guard::checked_prefixes(path)?;
     let root = prefixes.first().context("missing volume root")?;
     let parent = GuardedPath::pin(root)?;
@@ -112,7 +115,10 @@ fn write_atomic_with(
         .ok_or_else(|| anyhow!("некорректный путь: {}", path.display()))?;
 
     path_guard::validate_child_name(name)?;
-    let parent_guard = pin_directory(parent, true)?.context("destination parent unavailable")?;
+    let parent_guard = match crate::config::pinned_app_parent(parent)? {
+        Some(guard) => guard,
+        None => pin_directory(parent, true)?.context("destination parent unavailable")?,
+    };
     // Capture the exact ordinary destination if one exists. Replacing an
     // existing name is authorized only if that object has not demonstrably
     // changed; a previously absent destination must never be replaced.

@@ -1,5 +1,3 @@
-use std::process::Command;
-
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect, RichText,
     Sense, Stroke, Ui, Vec2,
@@ -13,6 +11,7 @@ use crate::{
         community_state::{CAN_APPLY_RULES, CommunityState},
         privacy::{DataTarget, TargetScan},
     },
+    i18n::tr,
     theme::*,
     ui::{common, format, widgets},
 };
@@ -94,8 +93,9 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
                         } else if widgets::secondary_button(ui, "Скачать базу из интернета").clicked() {
                             state.start_update();
                         }
-                        if widgets::secondary_button(ui, "Страница базы").clicked() {
-                            open_database_page();
+                        if widgets::secondary_button(ui, tr("Скопировать ссылку на базу", "Copy database URL")).clicked() {
+                            ui.ctx().copy_text("https://github.com/MoscaDotTo/Winapp2".to_owned());
+                            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("database-url-copied"), true));
                         }
                         if widgets::secondary_button(ui, "Открыть папку").clicked()
                             && let Err(err) = config::open_dir(&config::log_dir())
@@ -105,6 +105,9 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
                     },
                 );
             });
+            if ui.ctx().data(|data| data.get_temp::<bool>(egui::Id::new("database-url-copied"))).unwrap_or(false) {
+                ui.label(tr("Ссылка скопирована. Вставьте её в браузер.", "URL copied. Paste it into your browser."));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let editable=!state.busy();
@@ -614,12 +617,6 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut CommunityState) {
         ModalAction::Cancel => state.cancel_clean(),
         ModalAction::Confirm => state.confirm_clean(),
     }
-}
-
-fn open_database_page() {
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", "https://github.com/MoscaDotTo/Winapp2"])
-        .spawn();
 }
 
 fn shorten(text: &str, max: usize) -> String {

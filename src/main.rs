@@ -77,40 +77,23 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // UAC may have used credentials of another account. Do not initialize
-    // profile paths, logs or scheduled cleanup for a different interactive SID.
-    if let Err(err) = win::unelevated::verify_current_interactive_actor() {
-        if background.is_some() {
-            return Err(err).context(
-                "Не удалось подтвердить интерактивного пользователя; очистка не запущена",
-            );
-        }
-        win::dialog::error(
-            "ChipClean",
-            &format!(
-                "Не удалось подтвердить текущего пользователя Windows. Данные профиля не изменены.\n{err:#}"
-            ),
-        );
-        return Err(err);
-    }
-
     if let Some(logon) = background {
-        // A scheduled task never elevates and must share the GUI's instance lock.
-        let settings = config::load();
-        if win::elevation::is_elevated() || !background_enabled(&settings, logon) {
+        // A scheduled task never elevates. Verify the interactive actor and
+        // pin both application roots before reading settings or opening logs.
+        if win::elevation::is_elevated() {
+            return Ok(());
+        }
+        config::initialize_paths().context(
+            "Фоновая очистка не запущена: каталоги данных недоступны или перенаправлены",
+        )?;
+        let settings = config::load_checked()?;
+        if !background_enabled(&settings, logon) {
             return Ok(());
         }
         return run_background_cleanup(settings);
     }
 
-    let _log_guard = init_logging()?;
     let elevated = win::elevation::is_elevated();
-    tracing::info!(
-        version = env!("CARGO_PKG_VERSION"),
-        elevated,
-        "ChipClean starting"
-    );
-
     if !elevated && !dev_elevation_bypass() {
         drop(machine_instance);
         drop(instance);
@@ -124,6 +107,27 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // A normal UAC relaunch must happen before any profile/log operation.
+    // The chosen process verifies the same interactive actor (including SID
+    // and session) before resolving or creating the trusted app directories.
+    let (settings, _log_guard) = match checked_gui_startup() {
+        Ok(startup) => startup,
+        Err(err) => {
+            win::dialog::error(
+                "ChipClean",
+                &format!(
+                    "Не удалось подтвердить пользователя или открыть настройки ChipClean. Существующие данные не изменены. Проверьте обычные папки AppData текущего пользователя. Если settings.json повреждён, сначала сохраните его копию и исправьте или переместите файл вручную.\nCould not verify the current user or read ChipClean settings. Existing data was preserved. Check the current user's standard AppData folders. If settings.json is corrupt, back it up before repairing or moving it manually.\n{err:#}"
+                ),
+            );
+            return Err(err);
+        }
+    };
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        elevated,
+        "ChipClean starting"
+    );
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ChipClean")
@@ -136,7 +140,7 @@ fn main() -> Result<()> {
     let result = eframe::run_native(
         "ChipClean",
         options,
-        Box::new(|cc| Ok(Box::new(app::ChipCleanApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::ChipCleanApp::new(cc, settings)))),
     );
 
     if let Err(err) = result {
@@ -162,12 +166,20 @@ fn preview_reg_argument(args: &[String]) -> Option<String> {
         .filter(|path| !path.is_empty())
 }
 
+fn checked_gui_startup() -> Result<(
+    config::Settings,
+    tracing_appender::non_blocking::WorkerGuard,
+)> {
+    config::initialize_paths()?;
+    let settings = config::load_checked()?;
+    let log = init_logging()?;
+    Ok((settings, log))
+}
+
 fn init_logging() -> Result<tracing_appender::non_blocking::WorkerGuard> {
-    let dir = config::log_dir();
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("не удалось создать каталог логов {}", dir.display()))?;
-    let appender = tracing_appender::rolling::daily(&dir, "chipclean.log");
-    let (writer, guard) = tracing_appender::non_blocking(appender);
+    let file =
+        config::new_session_log().context("Не удалось создать журнал диагностики ChipClean")?;
+    let (writer, guard) = tracing_appender::non_blocking(file);
     let filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("chipclean=info,warn"));
     tracing_subscriber::fmt()
