@@ -12,6 +12,11 @@ use crate::{
     },
 };
 
+/// No file or registry mutation is allowed from downloaded/community rules
+/// until execution uses a reviewed, identity-bound per-object scan plan.
+/// The backend and UI share the same gate; no preference can override it.
+pub(crate) const CAN_APPLY_RULES: bool = false;
+
 pub struct Message {
     pub text: String,
     pub is_error: bool,
@@ -476,6 +481,14 @@ impl CommunityState {
     }
 
     pub fn confirm_clean(&mut self) {
+        if !CAN_APPLY_RULES {
+            self.cancel_clean();
+            self.set_message(
+                "Для базы сообщества сейчас доступна только проверка. Ничего не удалено.",
+                true,
+            );
+            return;
+        }
         if !self.confirm_ack {
             self.set_message("Подтвердите необратимость удаления.", true);
             return;
@@ -756,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_uses_the_frozen_selection() {
+    fn frozen_selection_cannot_start_a_cleanup_while_rules_are_scan_only() {
         // Runner TEMP may be outside the production allowlist. Put only our
         // disposable fixture under the actual Windows shell known folder.
         let local = crate::win::paths::local_app_data().expect("LocalAppData is required");
@@ -784,9 +797,17 @@ mod tests {
         state.confirm_clean();
         wait_clean(&mut state);
 
-        assert_eq!(state.last_report.as_ref().unwrap().files, 1);
-        assert!(!first.exists());
+        assert!(state.last_report.is_none());
+        assert!(state.clean_job.is_none());
+        assert_eq!(fs::read(&first).unwrap(), b"a");
         assert_eq!(fs::read(&second).unwrap(), b"b");
-        assert!(!state.message.as_ref().unwrap().is_error);
+        assert!(
+            state
+                .message
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("только проверка")
+        );
     }
 }

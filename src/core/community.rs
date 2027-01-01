@@ -3,7 +3,7 @@ use std::{fs, io::Read, path::Path};
 use anyhow::{Context, Result, bail};
 
 use crate::core::{
-    privacy::{DataTarget, FileSpec, RegSpec, expand_pattern},
+    privacy::{DataTarget, FileSpec, RegSpec, rule_roots},
     registry_editor::EditorHive,
 };
 pub(crate) mod rules;
@@ -196,7 +196,7 @@ enum Detect {
 fn detected(detects: &[Detect]) -> bool {
     detects.is_empty()
         || detects.iter().any(|d| match d {
-            Detect::File(p) => !expand_pattern(p).is_empty(),
+            Detect::File(p) => rule_roots(p, true).is_ok_and(|matches| !matches.is_empty()),
             Detect::Key(h, p) => crate::core::registry_editor::open_key(*h, p).is_ok(),
         })
 }

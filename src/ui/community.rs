@@ -10,7 +10,7 @@ use crate::{
     app::Page,
     config,
     core::{
-        community_state::CommunityState,
+        community_state::{CAN_APPLY_RULES, CommunityState},
         privacy::{DataTarget, TargetScan},
     },
     theme::*,
@@ -36,7 +36,7 @@ pub fn show(ui: &mut Ui, state: &mut CommunityState) {
             }
         });
 
-    if state.pending_clean {
+    if CAN_APPLY_RULES && state.pending_clean {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -63,7 +63,7 @@ fn warning_card(ui: &mut Ui) {
                     );
                     ui.label(
                         RichText::new(
-                            "Это открытая база правил сообщества. Разработчики ChipClean не проверяют её содержимое и не несут ответственности за удалённые данные. Используйте на свой риск и проверяйте выбранные секции.",
+                            "Для правил сообщества доступна только проверка: вы увидите найденные файлы и значения реестра, но ChipClean не удалит их.",
                         )
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -201,8 +201,8 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
                         } else {
                             if widgets::danger_button(
                                 ui,
-                                "Очистить выбранное",
-                                files > 0 || registry > 0,
+                                if CAN_APPLY_RULES {"Очистить выбранное"} else {"Только проверка"},
+                                CAN_APPLY_RULES && (files > 0 || registry > 0),
                             )
                             .clicked()
                             {

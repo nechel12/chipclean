@@ -1,5 +1,7 @@
 # Supported Winapp2 rules
 
+Community rules are currently **scan-only**. The app does not run cleanup for these sections until a per-object execution plan has been reviewed.
+
 ChipClean reads Winapp2 as data. It evaluates a subset of the upstream [file rule format](https://github.com/MoscaDotTo/Winapp2/blob/f967330a5cf0e701954fb51726e85722d0d36487/winapp2ool/handlers/winapp2/fileKeyParams2/fileKeyParams2.vb) and [exclusion format](https://github.com/MoscaDotTo/Winapp2/blob/f967330a5cf0e701954fb51726e85722d0d36487/winapp2ool/handlers/winapp2/excludeKeyParams2/excludeKeyParams2.vb). No Winapp2 database is bundled.
 
 - `FileKeyN=directory|mask1;mask2` matches files immediately inside each matching directory. `|RECURSE` adds subdirectories. A directory matching a filename mask is not itself a file. `*.*` also matches names without extensions.

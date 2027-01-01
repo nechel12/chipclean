@@ -1,5 +1,5 @@
 //! The subset of Winapp2 file rules ChipClean can evaluate without widening scope.
-use glob::{MatchOptions, Pattern};
+use glob::Pattern;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Masks(Vec<Pattern>);
@@ -106,10 +106,31 @@ impl FileExclusion {
         let path = directory(parts.next()?, resolve)?;
         let directory = path
             .split('\\')
-            .map(|c| Pattern::new(&c.to_lowercase()).ok())
+            .map(|c| Pattern::new(&c.to_lowercase().replace('?', "*")).ok())
             .collect::<Option<_>>()?;
         let masks = match parts.next() {
-            Some(m) => Some(Masks::parse(m)?),
+            Some(m) => {
+                // DOS '?' and trailing '.*' may match less than a literal glob
+                // would require. Exclusions deliberately overprotect in doubt.
+                let mut entries = vec![];
+                for part in m.split(';') {
+                    let _validated = Masks::parse(part)?;
+                    let part = part.replace('?', "*");
+                    if let Some(stem) = part.strip_suffix(".*")
+                        && !stem.is_empty()
+                    {
+                        entries.push(stem.to_owned());
+                    }
+                    entries.push(part);
+                }
+                // Adjacent stars have the same meaning after widening '?' for an exclusion.
+                for item in &mut entries {
+                    while item.contains("**") {
+                        *item = item.replace("**", "*");
+                    }
+                }
+                Some(Masks::parse(&entries.join(";"))?)
+            }
             None => None,
         };
         if parts.next().is_some() {
@@ -118,28 +139,33 @@ impl FileExclusion {
         Some(Self { directory, masks })
     }
 
-    pub(crate) fn protects(&self, path: &str) -> bool {
-        let path = path.replace('/', "\\").to_lowercase();
-        let path = path.strip_prefix(r"\\?\").unwrap_or(&path);
-        let mut parts = path.split('\\');
+    pub(crate) fn protects(&self, long: &str, short: &str) -> bool {
+        let components = |s: &str| {
+            let s = s.replace('/', "\\").to_lowercase();
+            s.strip_prefix(r"\\?\")
+                .unwrap_or(&s)
+                .split('\\')
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let long = components(long);
+        let short = components(short);
+        if long.len() != short.len() {
+            return true;
+        }
+        let mut parts = long.iter().zip(&short);
         for p in &self.directory {
-            if !parts.next().is_some_and(|c| p.matches(c)) {
+            if !parts
+                .next()
+                .is_some_and(|(l, s)| p.matches(l) || p.matches(s))
+            {
                 return false;
             }
         }
-        // Check descendant components as well: exclusion of a directory also
-        // protects its contents. When unsure, retaining more files is preferable.
+        // A single rule may mix long and 8.3 spellings in different components.
         self.masks
             .as_ref()
-            .is_none_or(|m| parts.any(|c| m.matches(c)))
-    }
-}
-
-pub(crate) fn glob_options() -> MatchOptions {
-    MatchOptions {
-        case_sensitive: false,
-        require_literal_separator: true,
-        require_literal_leading_dot: false,
+            .is_none_or(|m| parts.any(|(l, s)| m.matches(l) || m.matches(s)))
     }
 }
 
@@ -153,13 +179,43 @@ mod tests {
     #[test]
     fn protects_folders_and_literal_filenames_with_trailing_separator() {
         let x = FileExclusion::parse(r"PaTh|%LocalAppData%\App*\Keep\|*", &resolve).unwrap();
-        assert!(x.protects(r"c:\fixture\APP1\Keep\inner\no-extension"));
-        assert!(!x.protects(r"c:\fixture\APP1\keeper\inner\no-extension"));
+        assert!(x.protects(
+            r"c:\fixture\APP1\Keep\inner\no-extension",
+            r"c:\fixture\APP1\Keep\inner\no-extension"
+        ));
+        assert!(!x.protects(
+            r"c:\fixture\APP1\keeper\inner\no-extension",
+            r"c:\fixture\APP1\keeper\inner\no-extension"
+        ));
         let f =
             FileExclusion::parse(r"FILE|C:\Fixture\cache\|pinned.db;state.ini", &resolve).unwrap();
-        assert!(f.protects(r"\\?\C:\Fixture\cache\PINNED.DB"));
-        assert!(f.protects(r"C:\Fixture\cache\state.ini"));
-        assert!(!f.protects(r"C:\Fixture\cache-other\state.ini"));
+        assert!(f.protects(
+            r"\\?\C:\Fixture\cache\PINNED.DB",
+            r"\\?\C:\Fixture\cache\PINNED.DB"
+        ));
+        assert!(f.protects(r"C:\Fixture\cache\state.ini", r"C:\Fixture\cache\state.ini"));
+        assert!(!f.protects(
+            r"C:\Fixture\cache-other\state.ini",
+            r"C:\Fixture\cache-other\state.ini"
+        ));
+    }
+    #[test]
+    fn mixed_short_and_long_spellings_and_optional_extensions_stay_protected() {
+        let r = FileExclusion::parse(
+            r"PATH|C:\DATAFO~1\Really Long Folder|prefs.*;slot?.dat",
+            &resolve,
+        )
+        .unwrap();
+        for leaf in ["prefs", "prefs.ini", "slot.dat", "slot1.dat"] {
+            assert!(r.protects(
+                &format!(r"C:\Data Folder Name\Really Long Folder\{leaf}"),
+                &format!(r"C:\DATAFO~1\REALLY~1\{leaf}")
+            ));
+        }
+        assert!(!r.protects(
+            r"C:\Other\Really Long Folder\prefs",
+            r"C:\OTHER\REALLY~1\prefs"
+        ));
     }
     #[test]
     fn separates_directory_components_and_filename_masks() {
