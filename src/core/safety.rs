@@ -424,6 +424,18 @@ mod tests {
                 std::env::var_os("TMP").as_deref(),
                 Some(outside.as_os_str())
             );
+            let canonical = std::fs::canonicalize(&outside).expect("existing untrusted directory");
+            assert!(canonical.is_dir());
+            for trusted in [
+                local_data().join("Temp"),
+                paths::windows_dir()
+                    .expect("Windows known folder")
+                    .join("Temp"),
+            ] {
+                if let Ok(trusted) = std::fs::canonicalize(trusted) {
+                    assert!(!crate::core::path_guard::is_within(&canonical, &trusted));
+                }
+            }
             assert!(paths::user_temp().is_none());
             assert_eq!(classify_file(&outside.join("cache.tmp")), Risk::Outside);
             assert_ne!(classify_file_pattern(r"%TEMP%\*.tmp"), Risk::Safe);
@@ -431,12 +443,13 @@ mod tests {
             return;
         }
 
-        let outside = paths::system_drive()
-            .expect("Windows system drive is required")
-            .join(format!(
-                "ChipClean-untrusted-temp-test-{}",
-                std::process::id()
-            ));
+        // A missing directory would be rejected by canonicalize before the
+        // allowlist. Prefer the actual runner scratch, falling back locally to
+        // an existing drive root. Neither location is modified.
+        let outside = std::env::var_os("RUNNER_TEMP")
+            .map(PathBuf::from)
+            .filter(|root| root.is_dir() && classify_file(root) == Risk::Outside)
+            .unwrap_or_else(|| paths::system_drive().expect("Windows system drive is required"));
         let (_, test_name) = concat!(module_path!(), "::redirected_temp_is_not_a_trusted_root")
             .split_once("::")
             .expect("test module must have a crate prefix");
@@ -519,23 +532,37 @@ mod tests {
 
     #[test]
     fn classify_file_canonicalizes_safe_paths() {
-        let temp = tempfile::tempdir_in(local_data()).unwrap();
-        let link = temp.path().join("junction");
+        // No recursive cleanup is used around a system junction, even if a
+        // test assertion or mklink fails. Unlink the junction itself first.
+        let holder = tempfile::tempdir_in(local_data()).unwrap().keep();
+        let link = holder.join("junction");
         let target = paths::windows_dir()
             .expect("Windows known folder is required")
             .join("System32");
+        let child = link.join("kernel32.dll");
+        let lexical = classify_file_str(&child.to_string_lossy());
         let output = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
+            .args(["/D", "/C", "mklink", "/J"])
             .arg(&link)
             .arg(&target)
-            .output()
-            .unwrap();
-        if !output.status.success() {
-            // Junction creation can be blocked by policy; nothing to assert then.
-            return;
-        }
-        // The raw path is under LocalAppData, but it resolves into System32.
-        assert_eq!(classify_file(&link.join("kernel32.dll")), Risk::Blocked);
-        let _ = std::fs::remove_dir(&link);
+            .output();
+        let risk = output
+            .as_ref()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| classify_file(&child));
+        let unlink = std::fs::remove_dir(&link);
+        let cleanup = std::fs::remove_dir(&holder);
+        let output = output.expect("failed to start mklink");
+        assert!(
+            output.status.success(),
+            "cannot exercise junction safety: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        unlink.expect("remove junction link, not its target");
+        cleanup.expect("remove empty fixture directory");
+        assert_eq!(lexical, Risk::Safe);
+        assert_eq!(risk, Some(Risk::Blocked));
     }
 }
