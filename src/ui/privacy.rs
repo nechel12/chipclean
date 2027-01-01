@@ -33,7 +33,11 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
                 group_header(ui, group, &targets, state);
                 for target in targets.iter().filter(|target| target.group == group) {
                     let scan = state.scans.get(&target.id);
-                    if target_row(ui, target, scan, state.is_selected(target)) {
+                    if !target.supports_cleanup() {
+                        ui.label(egui::RichText::new(&target.title).font(font_semibold(11.5)));
+                        ui.label(crate::core::privacy::FIREFOX_MANUAL);
+                        if let Some(scan)=scan {if scan.errors==0 {ui.label(format!("Посещений по данным завершённой проверки: {}",scan.history));} else {ui.label("Закройте Firefox и повторите проверку, чтобы получить число посещений.");}}
+                    } else if target_row(ui, target, scan, state.is_selected(target)) {
                         state.toggle(&target.id);
                     }
                     ui.add_space(3.0);
@@ -74,7 +78,7 @@ fn info_card(ui: &mut Ui) {
                     );
                     ui.label(
                         RichText::new(
-                            "История браузеров, списки файлов, недавние документы и кэш уведомлений. В Firefox удаляются только посещения — закладки сохраняются. Удаление личных данных необратимо; браузеры лучше закрыть.",
+                            "История браузеров, списки файлов, недавние документы и кэш уведомлений. История Firefox доступна здесь только для проверки. Удаление личных данных необратимо; браузеры лучше закрыть.",
                         )
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -219,11 +223,13 @@ fn summary(ui: &mut Ui, state: &mut PrivacyState) {
 fn group_header(ui: &mut Ui, group: &str, targets: &[DataTarget], state: &PrivacyState) {
     let selected = targets
         .iter()
-        .filter(|target| target.group == group && state.is_selected(target))
+        .filter(|target| {
+            target.group == group && target.supports_cleanup() && state.is_selected(target)
+        })
         .count();
     let total = targets
         .iter()
-        .filter(|target| target.group == group)
+        .filter(|target| target.group == group && target.supports_cleanup())
         .count();
     ui.horizontal(|ui| {
         ui.label(RichText::new(group).font(font_semibold(13.0)).color(TEXT));
@@ -478,7 +484,19 @@ enum ModalAction {
 }
 
 fn selected_label(state: &PrivacyState) -> String {
-    format!("{} из {}", state.selected.len(), state.targets.len())
+    format!(
+        "{} из {}",
+        state
+            .targets
+            .iter()
+            .filter(|t| t.supports_cleanup() && state.is_selected(t))
+            .count(),
+        state
+            .targets
+            .iter()
+            .filter(|t| t.supports_cleanup())
+            .count()
+    )
 }
 
 fn unique_groups(targets: &[DataTarget]) -> Vec<&str> {
