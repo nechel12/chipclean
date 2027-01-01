@@ -31,7 +31,8 @@ use crate::{
         fs_atomic, fs_move,
         journal::Journal,
         model::Risk,
-        path_guard,
+        path_guard::{self, FileIdentity, FileStamp, GuardedPath},
+        quarantine,
         uninstall::{self, ProgramCommand, ProgramEntry},
     },
 };
@@ -105,6 +106,7 @@ pub enum TraceKind {
 
 #[derive(Debug, Clone)]
 pub struct TraceEntry {
+    stamp: FileStamp,
     pub category: TraceCategoryId,
     pub title: String,
     pub detail: String,
@@ -114,6 +116,8 @@ pub struct TraceEntry {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuarantinedTrace {
+    #[serde(default)]
+    identity: Option<FileIdentity>,
     pub category: TraceCategoryId,
     pub title: String,
     pub detail: String,
@@ -230,6 +234,12 @@ fn scan_shortcuts(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
                 break;
             }
 
+            let Ok(guard) = GuardedPath::pin(&path) else {
+                continue;
+            };
+            let Ok(stamp) = guard.stamp() else {
+                continue;
+            };
             let Ok(Some(target)) = resolve_shortcut(&link, &persist, &path) else {
                 continue;
             };
@@ -238,6 +248,7 @@ fn scan_shortcuts(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
             }
 
             entries.push(TraceEntry {
+                stamp,
                 category: TraceCategoryId::BrokenShortcuts,
                 title: path
                     .file_name()
@@ -305,29 +316,23 @@ fn shortcut_files() -> Vec<PathBuf> {
 }
 
 fn start_menu_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        roots.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Some(programdata) = std::env::var_os("ProgramData") {
-        roots.push(PathBuf::from(programdata).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-
-    roots
+    [
+        crate::win::paths::programs(),
+        crate::win::paths::common_programs(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn desktop_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-
-    if let Some(userprofile) = std::env::var_os("USERPROFILE") {
-        roots.push(PathBuf::from(userprofile).join("Desktop"));
-    }
-    if let Some(public) = std::env::var_os("PUBLIC") {
-        roots.push(PathBuf::from(public).join("Desktop"));
-    }
-
-    roots
+    [
+        crate::win::paths::desktop(),
+        crate::win::paths::public_desktop(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn trace_original_roots(category: TraceCategoryId) -> Vec<PathBuf> {
@@ -343,12 +348,13 @@ fn trace_original_roots(category: TraceCategoryId) -> Vec<PathBuf> {
 }
 
 fn collect_lnk_recursive(root: &Path, files: &mut BTreeSet<PathBuf>) {
-    if !root.is_dir() {
+    let Ok(_root_guard) = GuardedPath::pin(root) else {
         return;
-    }
+    };
 
     for entry in WalkDir::new(root)
         .follow_links(false)
+        .follow_root_links(false)
         .into_iter()
         .filter_entry(should_visit)
         .flatten()
@@ -360,6 +366,9 @@ fn collect_lnk_recursive(root: &Path, files: &mut BTreeSet<PathBuf>) {
 }
 
 fn collect_lnk_top_level(root: &Path, files: &mut BTreeSet<PathBuf>) {
+    let Ok(_root_guard) = GuardedPath::pin(root) else {
+        return;
+    };
     let Ok(read_dir) = fs::read_dir(root) else {
         return;
     };
@@ -385,6 +394,9 @@ fn scan_orphaned_folders(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
     let mut entries = Vec::new();
 
     for root in program_files_roots() {
+        let Ok(_root_guard) = GuardedPath::pin(&root) else {
+            continue;
+        };
         let Ok(read_dir) = fs::read_dir(&root) else {
             continue;
         };
@@ -395,10 +407,13 @@ fn scan_orphaned_folders(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
             }
 
             let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
+            let Ok(guard) = GuardedPath::pin(&path) else {
                 continue;
             };
-            if !file_type.is_dir() || file_type.is_symlink() {
+            let (Ok(metadata), Ok(stamp)) = (guard.metadata(), guard.stamp()) else {
+                continue;
+            };
+            if !metadata.is_dir() {
                 continue;
             }
 
@@ -412,6 +427,7 @@ fn scan_orphaned_folders(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
             };
 
             entries.push(TraceEntry {
+                stamp,
                 category: TraceCategoryId::OrphanedFolders,
                 title: entry.file_name().to_string_lossy().to_string(),
                 detail: format!(
@@ -435,6 +451,9 @@ fn scan_deep_leftovers(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
     let mut entries = Vec::new();
 
     for root in appdata_roots() {
+        let Ok(_root_guard) = GuardedPath::pin(&root) else {
+            continue;
+        };
         let Ok(read_dir) = fs::read_dir(&root) else {
             continue;
         };
@@ -445,10 +464,13 @@ fn scan_deep_leftovers(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
             }
 
             let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
+            let Ok(guard) = GuardedPath::pin(&path) else {
                 continue;
             };
-            if !file_type.is_dir() || file_type.is_symlink() {
+            let (Ok(metadata), Ok(stamp)) = (guard.metadata(), guard.stamp()) else {
+                continue;
+            };
+            if !metadata.is_dir() {
                 continue;
             }
 
@@ -461,9 +483,6 @@ fn scan_deep_leftovers(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
                 continue;
             }
 
-            let Ok(metadata) = entry.metadata() else {
-                continue;
-            };
             let Ok(modified) = metadata.modified() else {
                 continue;
             };
@@ -475,6 +494,7 @@ fn scan_deep_leftovers(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
             }
 
             entries.push(TraceEntry {
+                stamp,
                 category: TraceCategoryId::DeepLeftovers,
                 title: name,
                 detail: "Папка данных без установленной программы · тестовая эвристика".to_owned(),
@@ -490,22 +510,14 @@ fn scan_deep_leftovers(cancel: &AtomicBool) -> Result<Vec<TraceEntry>> {
 }
 
 fn appdata_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-
-    for variable in ["APPDATA", "LOCALAPPDATA", "ProgramData"] {
-        if let Some(path) = std::env::var_os(variable) {
-            let path = PathBuf::from(path);
-            if path.is_dir()
-                && !roots
-                    .iter()
-                    .any(|root| normalize_path(root) == normalize_path(&path))
-            {
-                roots.push(path);
-            }
-        }
-    }
-
-    roots
+    [
+        crate::win::paths::roaming_app_data(),
+        crate::win::paths::local_app_data(),
+        crate::win::paths::program_data(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn installed_name_tokens(programs: &[ProgramEntry]) -> BTreeSet<String> {
@@ -622,27 +634,20 @@ fn normalize_path(path: &Path) -> PathBuf {
 }
 
 fn program_files_roots() -> Vec<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-
-    for variable in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-        if let Some(path) = std::env::var_os(variable) {
-            let path = PathBuf::from(path);
-            if path.is_dir()
-                && !roots
-                    .iter()
-                    .any(|root| normalize_path(root) == normalize_path(&path))
-            {
-                roots.push(path);
-            }
-        }
-    }
-
-    roots
+    [
+        crate::win::paths::program_files(),
+        crate::win::paths::program_files_x86(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn find_uninstaller(folder: &Path) -> Option<PathBuf> {
+    let _guard = GuardedPath::pin(folder).ok()?;
     for entry in WalkDir::new(folder)
         .follow_links(false)
+        .follow_root_links(false)
         .max_depth(2)
         .into_iter()
         .filter_entry(should_visit)
@@ -773,15 +778,37 @@ pub struct DeleteOutcome {
     pub errors: Vec<String>,
 }
 
+fn validate_trace(entry: &TraceEntry) -> Result<()> {
+    let roots = trace_original_roots(entry.category);
+    if entry.category == TraceCategoryId::BrokenShortcuts {
+        if !is_lnk(&entry.path) {
+            bail!("Файл не является ярлыком");
+        }
+        path_guard::ensure_existing_within(&entry.path, &roots)?;
+    } else {
+        path_guard::ensure_direct_child(&entry.path, &roots)?;
+    }
+    let guard = GuardedPath::observe(&entry.path)?;
+    if guard.stamp()? != entry.stamp {
+        bail!("Объект изменился после проверки: {}", entry.path.display());
+    }
+    Ok(())
+}
+
 pub fn delete_entries(entries: &[TraceEntry]) -> DeleteOutcome {
+    delete_entries_checked(entries, validate_trace)
+}
+
+fn delete_entries_checked(
+    entries: &[TraceEntry],
+    validate: impl Fn(&TraceEntry) -> Result<()>,
+) -> DeleteOutcome {
     let mut outcome = DeleteOutcome::default();
 
     for entry in entries {
-        if !entry.path.exists() {
-            continue;
-        }
-
-        match delete_path(&entry.path) {
+        match validate(entry)
+            .and_then(|()| path_guard::delete_tree_checked(&entry.path, Some(entry.stamp)))
+        {
             Ok(()) => {
                 outcome.deleted += 1;
                 journal(json!({
@@ -809,26 +836,11 @@ pub fn delete_entries(entries: &[TraceEntry]) -> DeleteOutcome {
     outcome
 }
 
-fn delete_path(path: &Path) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
-    let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-
-    if metadata.is_dir() && !reparse {
-        fs::remove_dir_all(path)
-            .with_context(|| format!("не удалось удалить папку {}", path.display()))?;
-    } else {
-        fs::remove_file(path).with_context(|| format!("не удалось удалить {}", path.display()))?;
-    }
-
-    Ok(())
-}
-
 pub fn quarantine_entries(entries: &[TraceEntry]) -> Result<usize> {
+    let _lock = quarantine::lock_mutations();
+    for entry in entries {
+        validate_trace(entry)?;
+    }
     quarantine_entries_with_paths(
         entries,
         &config::traces_store_path(),
@@ -845,50 +857,50 @@ fn quarantine_entries_with_paths(
         .with_context(|| format!("не удалось создать {}", quarantine_dir.display()))?;
 
     let mut store = load_store(store_path)?;
-    let mut moved: Vec<(PathBuf, PathBuf, TraceCategoryId)> = Vec::new();
-
+    let mut moved = 0;
     for entry in entries {
-        if !entry.path.exists() {
-            continue;
-        }
-
         let stored = unique_quarantine_path(quarantine_dir, &entry.path);
-        if let Err(err) = fs_move::move_path(&entry.path, &stored) {
-            rollback_moves(&moved);
-            return Err(err)
-                .with_context(|| format!("не удалось переместить {}", entry.path.display()));
-        }
-
-        moved.push((entry.path.clone(), stored.clone(), entry.category));
+        // Save the recovery mapping before moving the last copy. If the process
+        // stops immediately after rename, the object is already discoverable
+        // in the index. If rename fails, clean up the unfulfilled record.
         store.entries.push(QuarantinedTrace {
+            identity: Some(entry.stamp.identity),
             category: entry.category,
             title: entry.title.clone(),
             detail: entry.detail.clone(),
             original_path: entry.path.clone(),
-            stored_path: stored,
+            stored_path: stored.clone(),
             quarantined_at: now(),
         });
-    }
-
-    if let Err(err) = save_store(store_path, &store) {
-        rollback_moves(&moved);
-        return Err(err);
-    }
-
-    for (original, stored, category) in &moved {
+        save_store(store_path, &store)?;
+        if let Err(err) = fs_move::move_path_checked(&entry.path, &stored, Some(entry.stamp)) {
+            store.entries.pop();
+            if let Err(index_err) = save_store(store_path, &store) {
+                return Err(err).context(format!(
+                    "перенос не выполнен, не удалось обновить индекс: {index_err}"
+                ));
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "не удалось переместить {} (ранее перемещено: {moved})",
+                    entry.path.display()
+                )
+            });
+        }
+        moved += 1;
         journal(json!({
             "ts": now(),
             "event": "trace_quarantined",
-            "category": category.key(),
-            "original": original.display().to_string(),
+            "category": entry.category.key(),
+            "original": entry.path.display().to_string(),
             "quarantine": stored.display().to_string(),
         }));
     }
-
-    Ok(moved.len())
+    Ok(moved)
 }
 
 pub fn restore_quarantined(entry: &QuarantinedTrace) -> Result<()> {
+    let _lock = quarantine::lock_mutations();
     let roots = trace_original_roots(entry.category);
     let direct_child = matches!(
         entry.category,
@@ -910,6 +922,10 @@ fn restore_quarantined_with_paths(
     allowed_roots: &[PathBuf],
     direct_child: bool,
 ) -> Result<()> {
+    let mut store = load_store(store_path)?;
+    if !store.entries.contains(entry) {
+        bail!("Объект не найден в индексе карантина");
+    }
     if entry.original_path.exists() {
         bail!(
             "Исходный путь уже существует: {}",
@@ -933,19 +949,32 @@ fn restore_quarantined_with_paths(
         path_guard::ensure_within(&destination, allowed_roots)?;
     }
 
-    fs_move::move_path(&entry.stored_path, &destination).with_context(|| {
-        format!(
-            "не удалось вернуть {} на место {}",
-            entry.stored_path.display(),
-            destination.display()
-        )
-    })?;
+    let stamp = GuardedPath::observe(&entry.stored_path)?.stamp()?;
+    if entry
+        .identity
+        .is_some_and(|identity| identity != stamp.identity)
+    {
+        bail!("Объект в карантине заменён; восстановление отменено");
+    }
+    fs_move::move_path_checked(&entry.stored_path, &destination, Some(stamp)).with_context(
+        || {
+            format!(
+                "не удалось вернуть {} на место {}",
+                entry.stored_path.display(),
+                destination.display()
+            )
+        },
+    )?;
 
-    let mut store = load_store(store_path)?;
     store.entries.retain(|item| item != entry);
     if let Err(err) = save_store(store_path, &store) {
-        let _ = fs_move::move_path(&destination, &entry.stored_path);
-        return Err(err);
+        return match fs_move::move_path(&destination, &entry.stored_path) {
+            Ok(()) => Err(err).context("не удалось записать индекс; объект возвращён в карантин"),
+            Err(rollback) => Err(err).context(format!(
+                "объект остался в {} (возврат в карантин не удался: {rollback})",
+                destination.display()
+            )),
+        };
     }
 
     journal(json!({
@@ -963,8 +992,29 @@ pub fn load_quarantine() -> Result<TraceStore> {
 
 pub fn clear_quarantine_metadata() -> Result<()> {
     let path = config::traces_store_path();
-    if path.exists() {
-        save_store(&path, &TraceStore::default())?;
+    let root = config::traces_quarantine_dir();
+    let mut store = load_store(&path)?;
+    let before = store.entries.len();
+    let mut unresolved = false;
+    store.entries.retain(|entry| {
+        if path_guard::ensure_direct_child(&entry.stored_path, std::slice::from_ref(&root)).is_err()
+        {
+            unresolved = true;
+            return true;
+        }
+        match fs::symlink_metadata(&entry.stored_path) {
+            Err(err) if err.kind() == ErrorKind::NotFound => false,
+            _ => {
+                unresolved = true;
+                true
+            }
+        }
+    });
+    if store.entries.len() != before {
+        save_store(&path, &store)?;
+    }
+    if unresolved {
+        bail!("Не все записи карантина удалось подтвердить; они сохранены");
     }
     Ok(())
 }
@@ -1002,12 +1052,6 @@ fn unique_quarantine_path(dir: &Path, original: &Path) -> PathBuf {
     candidate
 }
 
-fn rollback_moves(moved: &[(PathBuf, PathBuf, TraceCategoryId)]) {
-    for (original, stored, _) in moved.iter().rev() {
-        let _ = fs_move::move_path(stored, original);
-    }
-}
-
 fn journal(event: serde_json::Value) {
     match Journal::open() {
         Ok(mut journal) => {
@@ -1035,6 +1079,7 @@ mod tests {
         let path = dir.path().join("traces.json");
         let store = TraceStore {
             entries: vec![QuarantinedTrace {
+                identity: None,
                 category: TraceCategoryId::BrokenShortcuts,
                 title: "test.lnk".to_owned(),
                 detail: "missing".to_owned(),
@@ -1059,6 +1104,7 @@ mod tests {
         let store_path = dir.path().join("store.json");
         let quarantine_dir = dir.path().join("quarantine");
         let entry = TraceEntry {
+            stamp: GuardedPath::observe(&original).unwrap().stamp().unwrap(),
             category: TraceCategoryId::BrokenShortcuts,
             title: "broken.lnk".to_owned(),
             detail: "missing".to_owned(),
@@ -1100,6 +1146,7 @@ mod tests {
 
         let entries = vec![
             TraceEntry {
+                stamp: GuardedPath::observe(&file).unwrap().stamp().unwrap(),
                 category: TraceCategoryId::BrokenShortcuts,
                 title: "broken.lnk".to_owned(),
                 detail: "missing".to_owned(),
@@ -1109,6 +1156,7 @@ mod tests {
                 },
             },
             TraceEntry {
+                stamp: GuardedPath::observe(&folder).unwrap().stamp().unwrap(),
                 category: TraceCategoryId::OrphanedFolders,
                 title: "OrphanApp".to_owned(),
                 detail: "orphan".to_owned(),
@@ -1119,7 +1167,7 @@ mod tests {
             },
         ];
 
-        let outcome = delete_entries(&entries);
+        let outcome = delete_entries_checked(&entries, |_| Ok(()));
         assert_eq!(outcome.deleted, 2);
         assert!(outcome.errors.is_empty());
         assert!(!file.exists());
@@ -1136,6 +1184,7 @@ mod tests {
         let store_path = dir.path().join("store.json");
         let quarantine_dir = dir.path().join("quarantine");
         let entry = TraceEntry {
+            stamp: GuardedPath::observe(&original).unwrap().stamp().unwrap(),
             category: TraceCategoryId::OrphanedFolders,
             title: "OrphanApp".to_owned(),
             detail: "orphan".to_owned(),
@@ -1162,6 +1211,43 @@ mod tests {
     }
 
     #[test]
+    fn restore_refuses_replaced_quarantine_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("broken.lnk");
+        fs::write(&original, b"original").unwrap();
+        let store_path = dir.path().join("store.json");
+        let quarantine_dir = dir.path().join("quarantine");
+        let entry = TraceEntry {
+            stamp: GuardedPath::observe(&original).unwrap().stamp().unwrap(),
+            category: TraceCategoryId::BrokenShortcuts,
+            title: "broken.lnk".to_owned(),
+            detail: "test".to_owned(),
+            path: original.clone(),
+            kind: TraceKind::Shortcut {
+                target: PathBuf::from(r"C:\Missing\app.exe"),
+            },
+        };
+        quarantine_entries_with_paths(&[entry], &store_path, &quarantine_dir).unwrap();
+        let store = load_store(&store_path).unwrap();
+        let stored = &store.entries[0].stored_path;
+        fs::rename(stored, dir.path().join("saved-original")).unwrap();
+        fs::write(stored, b"different").unwrap();
+        assert!(
+            restore_quarantined_with_paths(
+                &store.entries[0],
+                &store_path,
+                &quarantine_dir,
+                &[dir.path().to_path_buf()],
+                false
+            )
+            .is_err()
+        );
+        assert!(!original.exists());
+        assert_eq!(fs::read(stored).unwrap(), b"different");
+        assert_eq!(load_store(&store_path).unwrap().entries, store.entries);
+    }
+
+    #[test]
     fn refuses_to_restore_from_outside_quarantine() {
         let dir = tempfile::tempdir().unwrap();
         let quarantine = dir.path().join("quarantine");
@@ -1174,6 +1260,7 @@ mod tests {
         let original = allowed.join("restored.lnk");
         let store_path = dir.path().join("store.json");
         let entry = QuarantinedTrace {
+            identity: None,
             category: TraceCategoryId::BrokenShortcuts,
             title: "restored.lnk".to_owned(),
             detail: "test".to_owned(),
@@ -1216,6 +1303,7 @@ mod tests {
         let original = outside.join("restored.lnk");
         let store_path = dir.path().join("store.json");
         let entry = QuarantinedTrace {
+            identity: None,
             category: TraceCategoryId::BrokenShortcuts,
             title: "restored.lnk".to_owned(),
             detail: "test".to_owned(),

@@ -1,38 +1,261 @@
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    fs::{self, File, Metadata, OpenOptions},
+    io,
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 use anyhow::{Context, Result, bail};
+use windows::Win32::{
+    Foundation::HANDLE,
+    Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FileBasicInfo, FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx,
+        SetFileInformationByHandle,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileIdentity {
+    pub(crate) volume: u64,
+    id: [u8; 16],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) identity: FileIdentity,
+    pub(crate) size: u64,
+    created: i64,
+    modified: i64,
+    changed: i64,
+    attrs: u32,
+}
+
+/// The directory handles keep each ancestor in place until the operation ends.
+/// No path is canonicalized before it has been checked for reparse points.
+/// Access to an unsupported volume or a conflicting open handle fails closed.
+pub(crate) struct GuardedPath {
+    _parents: Vec<File>,
+    file: File,
+}
+
+impl GuardedPath {
+    /// A snapshot of a file. The leaf may change; compare its stamp on mutation.
+    pub(crate) fn observe(path: &Path) -> io::Result<Self> {
+        Self::open(path, false, true)
+    }
+
+    /// Keep a directory (or other object) pinned during a read-only traversal.
+    pub(crate) fn pin(path: &Path) -> io::Result<Self> {
+        Self::open(path, false, false)
+    }
+
+    pub(crate) fn mutate(path: &Path) -> io::Result<Self> {
+        Self::open(path, true, false)
+    }
+
+    fn open(path: &Path, delete: bool, share_leaf: bool) -> io::Result<Self> {
+        let mut prefixes = checked_prefixes(path)?;
+        if delete && prefixes.len() < 2 {
+            return Err(invalid_path());
+        }
+        let leaf = prefixes.pop().ok_or_else(invalid_path)?;
+        let mut parents = Vec::new();
+        for parent in prefixes {
+            let file = open_plain(&parent, false, false)?;
+            if !file.metadata()?.is_dir() {
+                return Err(invalid_path());
+            }
+            parents.push(file);
+        }
+        let file = open_plain(&leaf, delete, share_leaf)?;
+        Ok(Self {
+            _parents: parents,
+            file,
+        })
+    }
+
+    pub(crate) fn handle(&self) -> HANDLE {
+        HANDLE(self.file.as_raw_handle())
+    }
+
+    pub(crate) fn metadata(&self) -> io::Result<Metadata> {
+        self.file.metadata()
+    }
+
+    pub(crate) fn identity(&self) -> io::Result<FileIdentity> {
+        let mut info = FILE_ID_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                self.handle(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        }
+        .map_err(io::Error::other)?;
+        if info.FileId.Identifier == [0; 16] {
+            return Err(io::Error::other(
+                "Файловая система не сообщает идентификатор объекта",
+            ));
+        }
+        Ok(FileIdentity {
+            volume: info.VolumeSerialNumber,
+            id: info.FileId.Identifier,
+        })
+    }
+
+    pub(crate) fn stamp(&self) -> io::Result<FileStamp> {
+        let mut basic = FILE_BASIC_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                self.handle(),
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        }
+        .map_err(io::Error::other)?;
+        Ok(FileStamp {
+            identity: self.identity()?,
+            size: self.metadata()?.len(),
+            created: basic.CreationTime,
+            modified: basic.LastWriteTime,
+            changed: basic.ChangeTime,
+            attrs: basic.FileAttributes,
+        })
+    }
+
+    pub(crate) fn remove(&self, directory: bool, expected: FileIdentity) -> io::Result<()> {
+        let metadata = self.metadata()?;
+        if self.identity()? != expected
+            || is_reparse(&metadata)
+            || (metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0) != directory
+        {
+            return Err(io::Error::other("Объект изменился после проверки"));
+        }
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe {
+            SetFileInformationByHandle(
+                self.handle(),
+                FileDispositionInfo,
+                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+        .map_err(io::Error::other)
+    }
+}
+
+fn invalid_path() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "Поддерживаются только абсолютные локальные пути без перенаправлений",
+    )
+}
+
+pub(crate) fn checked_prefixes(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return Err(invalid_path());
+    };
+    if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        || !matches!(parts.next(), Some(Component::RootDir))
+    {
+        return Err(invalid_path());
+    }
+    let mut current = PathBuf::from(prefix.as_os_str());
+    current.push(r"\");
+    let mut paths = vec![current.clone()];
+    for component in parts {
+        let Component::Normal(name) = component else {
+            return Err(invalid_path());
+        };
+        let wide: Vec<_> = name.encode_wide().collect();
+        if wide.iter().any(|unit| matches!(*unit, 0 | 58)) || matches!(wide.last(), Some(32 | 46)) {
+            return Err(invalid_path());
+        }
+        current.push(name);
+        paths.push(current.clone());
+    }
+    Ok(paths)
+}
+
+fn open_plain(path: &Path, delete: bool, share_leaf: bool) -> io::Result<File> {
+    let mut access = FILE_READ_ATTRIBUTES.0;
+    if delete {
+        access |= DELETE.0;
+    }
+    let mut share = FILE_SHARE_READ.0;
+    if share_leaf {
+        share |= FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
+    }
+    let file = OpenOptions::new()
+        .access_mode(access)
+        .share_mode(share)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if is_reparse(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
+        return Err(invalid_path());
+    }
+    Ok(file)
+}
+
+pub(crate) fn delete_regular_file(path: &Path, expected: FileStamp) -> io::Result<()> {
+    let file = GuardedPath::mutate(path)?;
+    if file.stamp()? != expected || !file.metadata()?.is_file() {
+        return Err(io::Error::other("Файл изменился после проверки"));
+    }
+    file.remove(false, expected.identity)
+}
+
+/// Recursively remove a tree without following any reparse point. Each
+/// directory remains pinned while its children are removed. A directory is
+/// removed only through a handle for the same object seen before traversal.
+pub(crate) fn delete_tree(path: &Path) -> Result<()> {
+    delete_tree_checked(path, None)
+}
+
+pub(crate) fn delete_tree_checked(path: &Path, expected: Option<FileStamp>) -> Result<()> {
+    let observed = GuardedPath::pin(path)
+        .with_context(|| format!("не удалось проверить {}", path.display()))?;
+    let stamp = observed.stamp()?;
+    if expected.is_some_and(|expected| stamp != expected) {
+        bail!("Объект изменился после проверки: {}", path.display());
+    }
+    let is_dir = observed.metadata()?.is_dir();
+    if is_dir {
+        for entry in fs::read_dir(path)? {
+            delete_tree(&entry?.path())?;
+        }
+    }
+    drop(observed);
+    if is_dir {
+        GuardedPath::mutate(path)?.remove(true, stamp.identity)?;
+    } else {
+        delete_regular_file(path, stamp)?;
+    }
+    Ok(())
+}
 
 pub fn canonical_existing(path: &Path) -> Result<PathBuf> {
+    let _guard = GuardedPath::pin(path)
+        .with_context(|| format!("не удалось проверить {}", path.display()))?;
     fs::canonicalize(path).with_context(|| format!("не удалось проверить {}", path.display()))
 }
 
 pub fn canonical_destination(path: &Path) -> Result<PathBuf> {
-    if !path.is_absolute() {
-        bail!("Путь должен быть абсолютным: {}", path.display());
-    }
-
-    let name = path
-        .file_name()
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Некорректный путь: {}", path.display()))?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Некорректный путь: {}", path.display()))?;
-    if !parent.is_dir() {
-        bail!("Каталог не найден: {}", parent.display());
-    }
-
-    let parent = fs::canonicalize(parent)
-        .with_context(|| format!("не удалось проверить {}", parent.display()))?;
-    Ok(parent.join(name))
-}
-
-pub fn same_path(left: &Path, right: &Path) -> bool {
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
+    checked_prefixes(path)?;
+    let name = path.file_name().ok_or_else(invalid_path)?;
+    let parent = path.parent().ok_or_else(invalid_path)?;
+    Ok(canonical_existing(parent)?.join(name))
 }
 
 pub fn is_within(path: &Path, root: &Path) -> bool {
@@ -41,64 +264,56 @@ pub fn is_within(path: &Path, root: &Path) -> bool {
     path == root || path.starts_with(&format!("{root}\\"))
 }
 
+/// Check against actual directory identities, not case-folded string prefixes.
+/// The destination need not exist but its parent and all ancestors must exist.
 pub fn ensure_within(path: &Path, roots: &[PathBuf]) -> Result<()> {
-    let mut checked = false;
-
+    let mut parent_paths = checked_prefixes(path)?;
+    parent_paths.pop();
+    let ancestors = parent_paths
+        .iter()
+        .map(|p| {
+            let guard = GuardedPath::pin(p)?;
+            if !guard.metadata()?.is_dir() {
+                return Err(invalid_path());
+            }
+            guard.identity()
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        checked = true;
-        let root = canonical_existing(root)?;
-        if is_within(path, &root) {
+        if let Ok(guard) = GuardedPath::pin(root)
+            && guard.metadata()?.is_dir()
+            && ancestors.contains(&guard.identity()?)
+        {
             return Ok(());
         }
-    }
-
-    if !checked {
-        bail!("Разрешённые каталоги не найдены");
     }
     bail!("Путь вне разрешённых каталогов: {}", path.display())
 }
 
 pub fn ensure_direct_child(path: &Path, roots: &[PathBuf]) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("Некорректный путь: {}", path.display()))?;
-    let parent = canonical_existing(parent)?;
-    let mut checked = false;
-
-    for root in roots {
-        if !root.is_dir() {
-            continue;
+    checked_prefixes(path)?;
+    let parent = GuardedPath::pin(path.parent().ok_or_else(invalid_path)?)?;
+    let identity = parent.identity()?;
+    if parent.metadata()?.is_dir() {
+        for root in roots {
+            if let Ok(guard) = GuardedPath::pin(root)
+                && guard.metadata()?.is_dir()
+                && guard.identity()? == identity
+            {
+                return Ok(());
+            }
         }
-        checked = true;
-        let root = canonical_existing(root)?;
-        if same_path(&parent, &root) {
-            return Ok(());
-        }
-    }
-
-    if !checked {
-        bail!("Разрешённые каталоги не найдены");
     }
     bail!("Путь вне разрешённых каталогов: {}", path.display())
 }
 
 pub fn ensure_existing_within(path: &Path, roots: &[PathBuf]) -> Result<()> {
-    let canonical = canonical_existing(path)?;
-    ensure_within(&canonical, roots)
+    let _guard = GuardedPath::pin(path)?;
+    ensure_within(path, roots)
 }
 
 pub fn ensure_not_reparse(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
-    if is_reparse(&metadata) {
-        bail!(
-            "Символические ссылки и reparse points запрещены: {}",
-            path.display()
-        );
-    }
+    GuardedPath::pin(path)?;
     Ok(())
 }
 
@@ -109,15 +324,12 @@ fn normalize(path: &Path) -> String {
         .to_lowercase()
 }
 
-fn is_reparse(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+fn is_reparse(metadata: &Metadata) -> bool {
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -128,7 +340,7 @@ mod tests {
         ));
         assert!(!is_within(
             Path::new(r"C:\Users\Test\AppData\Local\Temp2\file"),
-            Path::new(r"C:\Users\Test\AppData\Local\Temp")
+            Path::new(r"c:\users\test\appdata\local\temp")
         ));
     }
 
@@ -137,12 +349,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let parent = dir.path().join("Startup");
         fs::create_dir_all(&parent).unwrap();
-
         let destination = canonical_destination(&parent.join("item.lnk")).unwrap();
         assert!(destination.ends_with("item.lnk"));
-
-        let missing = canonical_destination(&dir.path().join("missing").join("item.lnk"));
-        assert!(missing.is_err());
+        assert!(canonical_destination(&dir.path().join("missing").join("item.lnk")).is_err());
     }
 
     #[test]
@@ -153,8 +362,43 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         let file = root.join("item.lnk");
         fs::write(&file, b"test").unwrap();
-
         assert!(ensure_direct_child(&file, std::slice::from_ref(&root)).is_ok());
         assert!(ensure_direct_child(&nested.join("item.lnk"), &[root]).is_err());
+    }
+
+    #[test]
+    fn parent_junction_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let link = dir.path().join("link");
+        create_test_junction(&link, &target);
+        assert!(GuardedPath::observe(&link.join("keep.txt")).is_err());
+        assert!(delete_tree(&link).is_err());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+        fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn file_replaced_after_observation_is_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let stamp = GuardedPath::observe(&path).unwrap().stamp().unwrap();
+        fs::rename(&path, dir.path().join("old")).unwrap();
+        fs::write(&path, b"new").unwrap();
+        assert!(delete_regular_file(&path, stamp).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    pub(crate) fn create_test_junction(link: &Path, target: &Path) {
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "fixture junction: {:?}", output);
     }
 }

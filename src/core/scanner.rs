@@ -11,7 +11,10 @@ use std::{
 use crossbeam_channel::Sender;
 use walkdir::WalkDir;
 
-use super::model::{CategoryId, CleanupCategory, ScanTarget};
+use super::{
+    model::{CategoryId, CleanupCategory, ScanTarget},
+    path_guard::{FileStamp, GuardedPath},
+};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScanOutcome {
@@ -134,10 +137,11 @@ fn scan_category(
             let stats = crate::core::quarantine::stats();
             outcome.bytes = outcome.bytes.saturating_add(stats.bytes);
             outcome.files = outcome.files.saturating_add(stats.files);
+            outcome.errors = outcome.errors.saturating_add(stats.errors);
         }
     }
 
-    let stats = walk_category_files(category, downloads_days, cancel, None, |_, metadata| {
+    let stats = walk_category_files(category, downloads_days, cancel, None, |_, metadata, _| {
         outcome.bytes = outcome.bytes.saturating_add(metadata.len());
         outcome.files = outcome.files.saturating_add(1);
     });
@@ -151,7 +155,7 @@ pub(crate) fn walk_category_files(
     downloads_days: u32,
     cancel: &AtomicBool,
     not_modified_after: Option<SystemTime>,
-    mut visit: impl FnMut(&Path, &std::fs::Metadata),
+    mut visit: impl FnMut(&Path, &std::fs::Metadata, FileStamp),
 ) -> WalkStats {
     let mut stats = WalkStats {
         errors: 0,
@@ -180,24 +184,37 @@ pub(crate) fn walk_category_files(
         };
 
         for root in source.resolve() {
-            let root = match std::fs::canonicalize(&root) {
-                Ok(root) if root.is_dir() || root.is_file() => root,
-                _ => {
-                    stats.errors += 1;
-                    continue;
-                }
+            // Reject redirected roots before resolving or traversing them. Keep
+            // a directory root pinned while walking, and a single-file target's
+            // original identity for the callback below.
+            let Ok(observed) = GuardedPath::observe(&root) else {
+                stats.errors += 1;
+                continue;
             };
-            if root.is_dir()
-                && (root.parent().is_none()
-                    || root
-                        .components()
-                        .filter(|component| matches!(component, std::path::Component::Normal(_)))
-                        .count()
-                        == 0)
+            let (Ok(root_meta), Ok(root_stamp)) = (observed.metadata(), observed.stamp()) else {
+                stats.errors += 1;
+                continue;
+            };
+            if root_meta.is_dir()
+                && !root
+                    .components()
+                    .any(|component| matches!(component, std::path::Component::Normal(_)))
             {
                 stats.errors += 1;
                 continue;
             }
+            let _root_guard = if root_meta.is_dir() {
+                drop(observed);
+                match GuardedPath::pin(&root) {
+                    Ok(guard) if guard.identity().ok() == Some(root_stamp.identity) => guard,
+                    _ => {
+                        stats.errors += 1;
+                        continue;
+                    }
+                }
+            } else {
+                observed
+            };
 
             let mut walker = WalkDir::new(&root)
                 .follow_links(false)
@@ -225,24 +242,21 @@ pub(crate) fn walk_category_files(
                     continue;
                 }
 
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(_) => {
-                        stats.errors += 1;
-                        continue;
-                    }
+                // Take the metadata and file identity from one pinned handle.
+                // The cleanup callback must recheck this stamp on the handle
+                // it will actually delete through; a replacement is not eligible.
+                let Ok(guard) = GuardedPath::pin(entry.path()) else {
+                    stats.errors += 1;
+                    continue;
                 };
-
-                // Resolve the path before deleting or reporting it. This blocks
-                // a junction swapped into the middle of a previously trusted
-                // root between scan and delete.
-                let canonical = match std::fs::canonicalize(entry.path()) {
-                    Ok(path) if crate::core::path_guard::is_within(&path, &root) => path,
-                    _ => {
-                        stats.errors += 1;
-                        continue;
-                    }
+                let (Ok(metadata), Ok(stamp)) = (guard.metadata(), guard.stamp()) else {
+                    stats.errors += 1;
+                    continue;
                 };
+                if !metadata.is_file() || (!root_meta.is_dir() && stamp != root_stamp) {
+                    stats.errors += 1;
+                    continue;
+                }
 
                 if days > 0 && !is_older_than(metadata.modified().ok(), days) {
                     continue;
@@ -257,7 +271,8 @@ pub(crate) fn walk_category_files(
                     continue;
                 }
 
-                visit(&canonical, &metadata);
+                drop(guard);
+                visit(entry.path(), &metadata, stamp);
             }
 
             if cancel.load(Ordering::Relaxed) {
@@ -327,5 +342,37 @@ mod tests {
         let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
         assert!(is_older_than(Some(old), 7));
         assert!(!is_older_than(Some(old), 30));
+    }
+
+    #[test]
+    fn root_junction_is_not_scanned() {
+        use crate::core::{
+            model::{Group, PathSource, Risk},
+            path_guard::tests::create_test_junction,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let link = dir.path().join("cache");
+        create_test_junction(&link, &outside);
+        let category = CleanupCategory {
+            id: CategoryId::TempUser,
+            title: "test",
+            summary: "test",
+            icon: "",
+            group: Group::System,
+            risk: Risk::Safe,
+            requires_admin: false,
+            extra_confirmation: false,
+            default_enabled: true,
+            max_only: false,
+            targets: vec![ScanTarget::path(PathSource::Literal(link.clone()))],
+        };
+        let outcome = scan_category(&category, 7, &AtomicBool::new(false));
+        assert_eq!(outcome.files, 0);
+        assert!(outcome.errors > 0);
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+        std::fs::remove_dir(&link).unwrap();
     }
 }
