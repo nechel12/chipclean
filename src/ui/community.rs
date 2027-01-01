@@ -107,13 +107,15 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add(
+                let editable=!state.busy();
+                let changed=ui.add_enabled(editable,
                     egui::TextEdit::singleline(&mut state.db_path)
                         .desired_width(520.0)
                         .font(FontId::new(9.0, FontFamily::Monospace)),
-                );
+                ).changed();
+                if changed {state.source_edited();}
                 ui.add_space(8.0);
-                if widgets::primary_button(ui, "Загрузить базу", ph::UPLOAD_SIMPLE, true).clicked()
+                if widgets::primary_button(ui, "Загрузить базу", ph::UPLOAD_SIMPLE, editable).clicked()
                 {
                     state.load();
                 }
