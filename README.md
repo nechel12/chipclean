@@ -1,9 +1,10 @@
-**English** | [Русский](README.ru.md)
-
 # ChipClean
+
+**English** | [Русский](README.ru.md)
 
 [![Windows CI](https://github.com/nechel12/chipclean/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nechel12/chipclean/actions/workflows/ci.yml)
 [![GitHub release](https://img.shields.io/github/v/release/nechel12/chipclean)](https://github.com/nechel12/chipclean/releases/latest)
+[![Release asset downloads](https://img.shields.io/github/downloads/nechel12/chipclean/total)](https://github.com/nechel12/chipclean/releases)
 [![Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 ChipClean is a Windows desktop utility for finding files that take up space and inspecting the registry, startup entries and scheduled tasks. It is written in Rust with egui. Start with a scan: you can read the results and close the app without starting cleanup.
@@ -12,14 +13,14 @@ ChipClean is a Windows desktop utility for finding files that take up space and 
 
 ## Which build?
 
-- [v0.1.1](https://github.com/nechel12/chipclean/releases/tag/v0.1.1) is the published build at the time of this revision. The **Unreleased** section of the changelog describes source changes that are not in that download, including expanded registry checks and a read-only view of registry permissions.
+- [v0.1.1](https://github.com/nechel12/chipclean/releases/tag/v0.1.1) is the published build at the time of this revision. The **Unreleased** section of the changelog describes source changes that are not in that download, including expanded registry checks and a read-only view of registry permissions. The v0.1.1 tag still declares Cargo package version 0.1.0, so version information from that binary may say 0.1.0; include the release tag when reporting an issue.
 - This is pre-1.0 software. Prefer a disposable Windows VM for testing actions that change files, registry entries or services. Do not rely on the current release to apply community cleanup rules to important data, or on rollback to recover all deletions.
 
 ## Download and first scan
 
 1. On the [release page](https://github.com/nechel12/chipclean/releases/latest), download `chipclean-x64.exe` and `SHA256SUMS.txt` from **Assets**. No installer is needed.
 2. In the download folder, run `Get-FileHash .\chipclean-x64.exe -Algorithm SHA256` in PowerShell. Compare the entire hash with the line for `chipclean-x64.exe` in `SHA256SUMS.txt`. A match checks the download against the published file; it is not a Windows publisher signature.
-3. On Windows 10 or 11 x64, launch the executable. It requests administrator access at startup. In **System Cleanup** (Очистка системы), select a cache category and choose **Scan** (Сканировать). Review the category totals before deciding whether to clean anything. Leave Downloads, the Recycle Bin and background cleanup off for a first test.
+3. Use a fully updated Windows 10 x64 or Windows 11 x64 system for testing. Older Windows 10 builds are not verified; the development source uses newer Windows APIs. Launch the executable. It requests administrator access at startup. In **System Cleanup** (Очистка системы), select a cache category and choose **Scan** (Сканировать). Review the category totals before deciding whether to clean anything. Leave Downloads, the Recycle Bin and background cleanup off for a first test.
 
 ## What you can inspect
 
@@ -46,8 +47,10 @@ cargo build --release --locked
 
 The local build is `target\release\chipclean.exe`; **chipclean-x64.exe** is its name in release assets. Run tests that exercise Windows features in an isolated environment, not against your everyday profile.
 
-## Project and license
+## Project
 
 [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Release and tag verification](RELEASING.md)
+
+## License
 
 ChipClean's own code is licensed under [Apache-2.0](LICENSE). Dependencies, fonts and optional Winapp2 rules have their own licenses. The current tweak catalog identifies Reg Organizer configuration as its source; permission to redistribute that data under Apache-2.0 has not been established here.
