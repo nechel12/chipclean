@@ -354,120 +354,46 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
     let modal = egui::Modal::new(egui::Id::new("program-uninstall-confirm")).show(
         ctx,
         |ui| {
-            ui.set_min_width(560.0);
-            ui.set_max_width(640.0);
-
-            modal_header(
-                ui,
-                ph::PACKAGE,
-                "Запустить деинсталлятор?",
-                "Будет запущен официальный деинсталлятор программы.",
-                ACCENT,
-            );
-
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                modal_stat(ui, "Программа", &entry.display_name, TEXT);
-                ui.add_space(24.0);
-                modal_stat(
-                    ui,
-                    "Размер",
-                    &format::bytes(u64::from(entry.size_kb) * 1024),
-                    TEXT,
-                );
-            });
-
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} · {}",
-                    entry.publisher,
-                    entry.version,
-                    entry.source.label()
-                ))
-                .font(font(9.5))
-                .color(TEXT_MUTED),
-            );
-
-            ui.add_space(12.0);
-            Frame::new()
-                .fill(SURFACE_2)
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::same(10))
+            ui.set_width((ctx.content_rect().width() - 70.0).clamp(240.0, 640.0));
+            // Names, publisher strings and launch commands are supplied by
+            // installed software and can be arbitrarily long. Keep the
+            // confirmation footer outside a bounded, scrollable content area.
+            modal_header(ui, ph::PACKAGE,
+                crate::i18n::tr("Запустить деинсталлятор?", "Run the uninstaller?"),
+                crate::i18n::tr("Будет запущен зарегистрированный деинсталлятор программы.", "The program's registered uninstaller will be launched."), ACCENT);
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .id_salt("uninstall-confirm-body")
+                .max_height((ctx.content_rect().height() - 230.0).clamp(120.0, 400.0))
+                .auto_shrink([false,true])
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Команда")
-                            .font(font(9.0))
-                            .color(TEXT_DIM),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&entry.command_display)
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
-                        )
-                        .wrap().selectable(true),
-                    )
-                    .on_hover_text(&entry.command_display);
-                    if ui.button(crate::i18n::tr("Копировать команду", "Copy command")).clicked() { ui.ctx().copy_text(entry.command_display.clone()); }
+                    modal_stat(ui, crate::i18n::tr("Программа", "Program"), &entry.display_name, TEXT);
+                    modal_stat(ui, crate::i18n::tr("Размер", "Size"), &format::bytes(u64::from(entry.size_kb) * 1024), TEXT);
+                    ui.add(egui::Label::new(RichText::new(format!("{} · {} · {}",entry.publisher,entry.version,entry.source.label())).font(font(11.0)).color(TEXT_MUTED)).wrap().selectable(true));
+                    ui.add_space(8.0);
+                    Frame::new().fill(SURFACE_2).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(10)).show(ui, |ui| {
+                        ui.label(RichText::new(crate::i18n::tr("Команда", "Command")).font(font(11.0)).color(TEXT_DIM));
+                        egui::ScrollArea::vertical().id_salt("uninstall-confirm-command").max_height((ctx.content_rect().height()*0.22).clamp(70.0,150.0)).auto_shrink([false,true]).show(ui,|ui| {
+                            ui.add(egui::Label::new(RichText::new(&entry.command_display).font(FontId::new(11.0,FontFamily::Monospace)).color(TEXT_MUTED)).wrap().selectable(true));
+                        });
+
+                    });
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(crate::i18n::tr(
+                        "ChipClean не удаляет файлы и ключи программы напрямую. Дальнейшие действия выполняет деинсталлятор; после завершения обновите список и проверьте оставшиеся следы.",
+                        "ChipClean does not directly delete the program's files or keys. The uninstaller performs the remaining actions; refresh the list and review possible leftovers when it finishes.",
+                    )).wrap());
+                    if entry.source == ProgramSource::CurrentUser {
+                        widgets::inline_hint(ui,ph::SHIELD_CHECK,crate::i18n::tr("Пользовательский деинсталлятор будет запущен с обычными правами (без повышения прав).", "The current user's uninstaller will run without elevation."),TEXT_DIM);
+                    }
+                    if entry.quiet { warning_box(ui,WARNING,crate::i18n::tr("Будет использован тихий деинсталлятор. Он может работать без окон и дополнительных подтверждений.","The quiet uninstaller may run without windows or additional confirmation.")); }
+                    ui.checkbox(&mut state.snapshot_requested,crate::i18n::tr("Сделать снимок реестра до удаления (для поиска следов)","Take a registry snapshot before uninstalling (to check leftovers)"));
                 });
-
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(
-                    "ChipClean не удаляет файлы и ключи программы напрямую. Дальнейшие действия выполняет сам деинсталлятор; после завершения нажмите «Обновить» и проверьте оставшиеся следы.",
-                )
-                .font(font(10.0))
-                .color(TEXT_MUTED),
-            );
-
-            if entry.source == ProgramSource::CurrentUser {
-                ui.add_space(8.0);
-                widgets::inline_hint(
-                    ui,
-                    ph::SHIELD_CHECK,
-                    "Пользовательский деинсталлятор будет запущен с обычными правами (без elevation).",
-                    TEXT_DIM,
-                );
-            }
-            if entry.quiet {
-                ui.add_space(8.0);
-                warning_box(
-                    ui,
-                    WARNING,
-                    "Будет использован тихий деинсталлятор. Он может работать без окон и дополнительных подтверждений.",
-                );
-            }
-
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.checkbox(
-                    &mut state.snapshot_requested,
-                    "Сделать снимок реестра до удаления (для поиска следов)",
-                );
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if widgets::primary_button(
-                            ui,
-                            "Запустить",
-                            ph::ROCKET_LAUNCH,
-                            entry.command.is_some(),
-                        )
-                        .clicked()
-                            && entry.command.is_some()
-                        {
-                            action = Action::Start;
-                        }
-                        ui.add_space(8.0);
-                        if widgets::secondary_button(ui, "Отмена").clicked() {
-                            action = Action::Cancel;
-                        }
-                    },
-                );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::secondary_button(ui,crate::i18n::tr("Отмена", "Cancel")).clicked(){action=Action::Cancel;}
+                if widgets::secondary_button(ui,crate::i18n::tr("Копировать команду", "Copy command")).clicked(){ui.ctx().copy_text(entry.command_display.clone());}
+                if widgets::primary_button(ui,crate::i18n::tr("Запустить", "Launch"),ph::ROCKET_LAUNCH,entry.command.is_some()).clicked() && entry.command.is_some(){action=Action::Start;}
             });
         },
     );
@@ -519,7 +445,11 @@ fn modal_header(ui: &mut Ui, icon: &str, title: &str, subtitle: &str, color: Col
 fn modal_stat(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     ui.vertical(|ui| {
         ui.label(RichText::new(label).font(font(9.0)).color(TEXT_DIM));
-        ui.label(RichText::new(value).font(font_semibold(14.0)).color(color));
+        ui.add(
+            egui::Label::new(RichText::new(value).font(font_semibold(14.0)).color(color))
+                .wrap()
+                .selectable(true),
+        );
     });
 }
 
@@ -544,4 +474,127 @@ fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
                 ui.label(RichText::new(text).font(font(9.5)).color(color));
             });
         });
+}
+
+#[cfg(test)]
+mod dialog_layout_tests {
+    use super::*;
+
+    fn visible_label(
+        output: &egui::FullOutput,
+        labels: &[&str],
+        screen: egui::Rect,
+    ) -> Option<egui::Pos2> {
+        fn visit(
+            shape: &egui::epaint::Shape,
+            clip: egui::Rect,
+            labels: &[&str],
+            result: &mut Option<egui::Pos2>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Vec(children) => {
+                    for child in children {
+                        visit(child, clip, labels, result);
+                    }
+                }
+                egui::epaint::Shape::Text(text) => {
+                    let rect = text.visual_bounding_rect();
+                    if labels
+                        .iter()
+                        .any(|label| text.galley.job.text.trim().ends_with(label))
+                        && clip.contains_rect(rect)
+                    {
+                        *result = Some(rect.center());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut result = None;
+        for item in &output.shapes {
+            visit(
+                &item.shape,
+                item.clip_rect.intersect(screen),
+                labels,
+                &mut result,
+            );
+        }
+        result
+    }
+
+    #[test]
+    fn extreme_command_and_metadata_keep_footer_visible_and_copy_exact_command() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("semibold".into()), proportional);
+        ctx.set_fonts(fonts);
+        let mut state = UninstallState::new();
+        let command = format!(
+            "X:\\Fixture\\uninstall.exe {} --distinct-final-suffix",
+            "argument-with-long-path ".repeat(340)
+        );
+        state.entries.push(ProgramEntry {
+            display_name: "Long program name ".repeat(100),
+            version: "1.2.3".into(),
+            publisher: "Long publisher ".repeat(100),
+            size_kb: 32,
+            source: ProgramSource::CurrentUser,
+            install_location: None,
+            command: None,
+            command_display: command.clone(),
+            quiet: true,
+            key_display: "HKCU\\Fixture".into(),
+        });
+        state.pending_uninstall = Some(0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 660.0));
+        let mut time = 0.0;
+        let mut frame = |state: &mut UninstallState, events: Vec<egui::Event>| {
+            time += 0.1;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |_| confirmation_modal(&ctx, state),
+            )
+        };
+        for _ in 0..5 {
+            frame(&mut state, vec![]).drop_without_applying_deltas();
+        }
+        let output = frame(&mut state, vec![]);
+        assert!(visible_label(&output, &["Отмена", "Cancel"], screen).is_some());
+        assert!(visible_label(&output, &["Запустить", "Launch"], screen).is_some());
+        let copy = visible_label(&output, &["Копировать команду", "Copy command"], screen)
+            .expect("fixed copy footer");
+        output.drop_without_applying_deltas();
+        let mut copied = false;
+        for pressed in [true, false] {
+            let output = frame(
+                &mut state,
+                vec![
+                    egui::Event::PointerMoved(copy),
+                    egui::Event::PointerButton {
+                        pos: copy,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            copied |= output
+                .platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c,egui::OutputCommand::CopyText(text) if text==&command));
+            output.drop_without_applying_deltas();
+        }
+        assert!(copied, "copy returns the complete, untruncated command");
+        assert_eq!(state.pending_uninstall, Some(0));
+        assert!(state.last_launched.is_none());
+    }
 }
