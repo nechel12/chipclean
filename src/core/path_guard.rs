@@ -14,8 +14,9 @@ use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
+            NtCreateFile,
         },
     },
     Win32::{
@@ -26,10 +27,11 @@ use windows::{
         Storage::FileSystem::{
             DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO,
-            FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo, FileIdInfo,
-            GetDriveTypeW, GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE,
+            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
+            FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, SYNCHRONIZE,
+            SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -131,6 +133,51 @@ impl GuardedPath {
                 Err(err)
             }
         })?;
+        self.child_guard(child)
+    }
+
+    /// Create an ordinary direct child using this exact held directory handle.
+    /// FILE_CREATE never opens an existing entry, even if it collides.
+    pub(crate) fn create_directory_child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+        self.validate_chain()?;
+        let child = open_relative(
+            &self.file,
+            name,
+            true,
+            FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_TRAVERSE | SYNCHRONIZE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+        )?;
+        self.child_guard(child)
+    }
+
+    /// A newly created regular file owned by the caller. Deny external
+    /// write/delete sharing while its original write/DELETE handle is held.
+    pub(crate) fn create_file_child(&self, name: &std::ffi::OsStr) -> io::Result<File> {
+        self.validate_chain()?;
+        open_relative(
+            &self.file,
+            name,
+            false,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            FILE_CREATE,
+        )
+    }
+
+    pub(crate) fn try_clone_guard(&self) -> io::Result<Self> {
+        self.validate_chain()?;
+        Ok(Self {
+            _parents: self
+                ._parents
+                .iter()
+                .map(File::try_clone)
+                .collect::<io::Result<Vec<_>>>()?,
+            file: self.file.try_clone()?,
+        })
+    }
+
+    fn child_guard(&self, child: File) -> io::Result<Self> {
         let mut parents = self
             ._parents
             .iter()
@@ -332,32 +379,6 @@ fn open_child(
     delete: bool,
     observe: bool,
 ) -> io::Result<File> {
-    let parent_metadata = parent.metadata()?;
-    if is_reparse(&parent_metadata) || !parent_metadata.is_dir() {
-        return Err(invalid_path());
-    }
-    let mut name: Vec<u16> = name.encode_wide().collect();
-    if name.is_empty()
-        || name
-            .iter()
-            .any(|unit| matches!(*unit, 0 | 42 | 47 | 58 | 63 | 92))
-        || matches!(name.last(), Some(32 | 46))
-    {
-        return Err(invalid_path());
-    }
-    let length = u16::try_from(name.len().saturating_mul(2)).map_err(|_| invalid_path())?;
-    let object_name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
-        Buffer: PWSTR(name.as_mut_ptr()),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: HANDLE(parent.as_raw_handle()),
-        ObjectName: &object_name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        ..Default::default()
-    };
     // Directory identity pins allow child entry operations but never a
     // DELETE/share-delete open on the directory itself. A regular immutable
     // file pin uses real READ_DATA and refuses both writers and renames.
@@ -377,6 +398,53 @@ fn open_child(
     if observe {
         share |= FILE_SHARE_DELETE;
     }
+    open_relative(parent, name, directory, access, share, FILE_OPEN)
+}
+
+pub(crate) fn validate_child_name(name: &std::ffi::OsStr) -> io::Result<()> {
+    child_name_wide(name).map(|_| ())
+}
+
+fn child_name_wide(name: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
+    let name: Vec<u16> = name.encode_wide().collect();
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|unit| matches!(*unit, 0 | 42 | 47 | 58 | 63 | 92))
+        || matches!(name.last(), Some(32 | 46))
+    {
+        return Err(invalid_path());
+    }
+    u16::try_from(name.len().saturating_mul(2)).map_err(|_| invalid_path())?;
+    Ok(name)
+}
+
+fn open_relative(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    directory: bool,
+    access: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+) -> io::Result<File> {
+    let parent_metadata = parent.metadata()?;
+    if is_reparse(&parent_metadata) || !parent_metadata.is_dir() {
+        return Err(invalid_path());
+    }
+    let mut name = child_name_wide(name)?;
+    let length = u16::try_from(name.len().saturating_mul(2)).map_err(|_| invalid_path())?;
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(name.as_mut_ptr()),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: HANDLE(parent.as_raw_handle()),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
     let mut status_block = IO_STATUS_BLOCK::default();
     let mut handle = HANDLE::default();
     let options = FILE_OPEN_REPARSE_POINT
@@ -398,7 +466,7 @@ fn open_child(
             None,
             FILE_FLAGS_AND_ATTRIBUTES(0),
             share,
-            FILE_OPEN,
+            disposition,
             options,
             None,
             0,
