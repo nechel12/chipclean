@@ -15,7 +15,7 @@ use windows::Win32::{
     Storage::FileSystem::{FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle},
 };
 
-use super::path_guard::{self, GuardedPath};
+use super::path_guard::{self, FileStamp, GuardedPath};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_TEMP_ATTEMPTS: usize = 64;
@@ -61,11 +61,20 @@ pub(crate) fn pin_directory_from(
     if !root.metadata()?.is_dir() {
         anyhow::bail!("root is not a directory");
     }
+    // Validate the entire relative path before creating even its first
+    // missing component. An invalid suffix cannot leave a partial directory.
+    let names = relative
+        .components()
+        .map(|component| {
+            let Component::Normal(name) = component else {
+                anyhow::bail!("invalid relative directory");
+            };
+            path_guard::validate_child_name(name)?;
+            Ok(name)
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut parent = root.try_clone_guard()?;
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            anyhow::bail!("invalid relative directory");
-        };
+    for name in names {
         let guard = match parent.pin_child(name) {
             Ok(guard) => guard,
             Err(err) if err.kind() == io::ErrorKind::NotFound && create => {
@@ -102,17 +111,12 @@ fn write_atomic_with(
         .file_name()
         .ok_or_else(|| anyhow!("некорректный путь: {}", path.display()))?;
 
+    path_guard::validate_child_name(name)?;
     let parent_guard = pin_directory(parent, true)?.context("destination parent unavailable")?;
-    // Check an existing destination as an ordinary file without following its
-    // target. Final publication replaces the directory entry, not its contents.
-    match parent_guard.pin_child(name) {
-        Ok(existing) if !existing.metadata()?.is_file() => {
-            anyhow::bail!("Destination is not a regular file");
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
+    // Capture the exact ordinary destination if one exists. Replacing an
+    // existing name is authorized only if that object has not demonstrably
+    // changed; a previously absent destination must never be replaced.
+    let expected = destination_stamp(&parent_guard, name)?;
 
     let (temp, mut file) = reserve_temp(&parent_guard, name, counter)
         .with_context(|| format!("не удалось создать временный файл для {}", path.display()))?;
@@ -122,11 +126,45 @@ fn write_atomic_with(
         discard_reserved(&file, &parent.join(&temp));
         return Err(err).with_context(|| format!("не удалось записать {}", path.display()));
     }
-    if let Err(err) = super::fs_move::rename_handle_in_directory(&file, &parent_guard, name, true) {
+    let unchanged = destination_stamp(&parent_guard, name).and_then(|current| {
+        if current == expected {
+            Ok(())
+        } else {
+            anyhow::bail!("Destination changed while saving")
+        }
+    });
+    if let Err(err) = unchanged {
+        // No publication was attempted, so the reserved object is still ours.
         discard_reserved(&file, &parent.join(&temp));
-        return Err(err).with_context(|| format!("не удалось заменить {}", path.display()));
+        return Err(err).with_context(|| format!("нельзя заменить {}", path.display()));
+    }
+    // A native rename might report an indeterminate failure after submitting
+    // the operation. Never dispose the source handle after any such failure:
+    // it might already be the published destination. Keep the reservation (or
+    // completed destination) intact and surface the error instead.
+    if let Err(err) =
+        super::fs_move::rename_handle_in_directory(&file, &parent_guard, name, expected.is_some())
+    {
+        return Err(err).with_context(|| {
+            format!(
+                "Не удалось подтвердить замену {}. Возможный временный файл {} сохранён.",
+                path.display(),
+                parent.join(&temp).display()
+            )
+        });
     }
     Ok(())
+}
+
+fn destination_stamp(parent: &GuardedPath, name: &OsStr) -> Result<Option<FileStamp>> {
+    match parent.pin_child(name) {
+        Ok(existing) if !existing.metadata()?.is_file() => {
+            anyhow::bail!("Destination is not a regular file");
+        }
+        Ok(existing) => Ok(Some(existing.stamp()?)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn reserve_temp(
@@ -322,7 +360,9 @@ mod tests {
         let counter = AtomicU64::new(0);
         assert!(write_atomic_with(&dest, &counter, |f| f.write_all(b"new")).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"original");
-        assert!(!candidate(dir.path(), 0).exists());
+        // The native publication failed. Its reservation is deliberately
+        // preserved rather than guessing whether the handle moved.
+        assert_eq!(fs::read(candidate(dir.path(), 0)).unwrap(), b"new");
     }
 
     #[test]
@@ -337,6 +377,9 @@ mod tests {
                 .is_none()
         );
         assert!(pin_directory_from(&root, Path::new(r"..\outside"), true).is_err());
+        assert!(pin_directory_from(&root, Path::new(r"prefix\..\outside"), true).is_err());
+        assert!(pin_directory_from(&root, Path::new(r"prefix\bad*name"), true).is_err());
+        assert!(!root_path.join("prefix").exists());
         assert!(!dir.path().join("outside").exists());
         let nested = pin_directory_from(&root, Path::new(r"new\nested"), true)
             .unwrap()
@@ -359,5 +402,37 @@ mod tests {
         write_bytes_atomic(&dest, b"new").unwrap();
         assert_eq!(fs::read(&keep).unwrap(), b"old");
         assert_eq!(fs::read(&dest).unwrap(), b"new");
+    }
+
+    #[test]
+    fn does_not_overwrite_a_destination_created_during_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("state.json");
+        let counter = AtomicU64::new(0);
+        let result = write_atomic_with(&dest, &counter, |file| {
+            fs::write(&dest, b"concurrent creation")?;
+            file.write_all(b"new")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"concurrent creation");
+        assert!(!candidate(dir.path(), 0).exists());
+    }
+
+    #[test]
+    fn does_not_overwrite_a_destination_changed_during_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("state.json");
+        fs::write(&dest, b"old").unwrap();
+        let counter = AtomicU64::new(0);
+        let result = write_atomic_with(&dest, &counter, |file| {
+            fs::write(&dest, b"different contents with a different length")?;
+            file.write_all(b"new")
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(&dest).unwrap(),
+            b"different contents with a different length"
+        );
+        assert!(!candidate(dir.path(), 0).exists());
     }
 }

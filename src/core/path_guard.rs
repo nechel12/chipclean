@@ -401,6 +401,24 @@ fn open_child(
     open_relative(parent, name, directory, access, share, FILE_OPEN)
 }
 
+pub(crate) fn validate_child_name(name: &std::ffi::OsStr) -> io::Result<()> {
+    child_name_wide(name).map(|_| ())
+}
+
+fn child_name_wide(name: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
+    let name: Vec<u16> = name.encode_wide().collect();
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|unit| matches!(*unit, 0 | 42 | 47 | 58 | 63 | 92))
+        || matches!(name.last(), Some(32 | 46))
+    {
+        return Err(invalid_path());
+    }
+    u16::try_from(name.len().saturating_mul(2)).map_err(|_| invalid_path())?;
+    Ok(name)
+}
+
 fn open_relative(
     parent: &File,
     name: &std::ffi::OsStr,
@@ -413,15 +431,7 @@ fn open_relative(
     if is_reparse(&parent_metadata) || !parent_metadata.is_dir() {
         return Err(invalid_path());
     }
-    let mut name: Vec<u16> = name.encode_wide().collect();
-    if name.is_empty()
-        || name
-            .iter()
-            .any(|unit| matches!(*unit, 0 | 42 | 47 | 58 | 63 | 92))
-        || matches!(name.last(), Some(32 | 46))
-    {
-        return Err(invalid_path());
-    }
+    let mut name = child_name_wide(name)?;
     let length = u16::try_from(name.len().saturating_mul(2)).map_err(|_| invalid_path())?;
     let object_name = UNICODE_STRING {
         Length: length,
