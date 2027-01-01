@@ -226,10 +226,12 @@ fn list_card(ui: &mut Ui, state: &mut SnapshotState) {
                     }
                     ui.add_space(8.0);
                     let selected = state.selected_meta().cloned();
-                    let can_restore = selected
-                        .as_ref()
-                        .is_some_and(|meta| !meta.backups.is_empty())
-                        && !state.is_busy();
+                    let can_restore = selected.as_ref().is_some_and(|meta| {
+                        !meta.backups.is_empty()
+                            && meta.backup_hashes.len() == meta.backups.len()
+                            && meta.view.is_some()
+                            && meta.data_hash.is_some()
+                    }) && !state.is_busy();
                     if widgets::secondary_button(ui, "Восстановить").clicked()
                         && can_restore
                         && let Some(meta) = selected

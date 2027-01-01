@@ -200,6 +200,16 @@ fn acceptable_token(
     same_identity && same_session && !elevated && integrity < 0x3000
 }
 
+fn integrity_rid(token: HANDLE) -> Result<u32> {
+    let integrity = token_data(token, TokenIntegrityLevel)?;
+    let label = unsafe { &*integrity.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    let count = unsafe { GetSidSubAuthorityCount(label.Label.Sid).read() };
+    if count == 0 {
+        bail!("не удалось проверить уровень целостности токена");
+    }
+    Ok(unsafe { GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)).read() })
+}
+
 fn verify_shell_token(token: HANDLE) -> Result<()> {
     let current = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
     let shell_user = token_data(token, TokenUser)?;
@@ -210,19 +220,46 @@ fn verify_shell_token(token: HANDLE) -> Result<()> {
     let identical = unsafe { EqualSid(shell_user.User.Sid, current_user.User.Sid) }.is_ok();
     let same_session = token_u32(token, TokenSessionId)? == token_u32(current.0, TokenSessionId)?;
     let elevated = token_u32(token, TokenElevation)? != 0;
-    let integrity = token_data(token, TokenIntegrityLevel)?;
-    let label = unsafe { &*integrity.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
-    let count = unsafe { GetSidSubAuthorityCount(label.Label.Sid).read() };
-    if count == 0 {
-        bail!("не удалось проверить уровень целостности токена");
-    }
-    let rid = unsafe { GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)).read() };
+    let rid = integrity_rid(token)?;
     if !acceptable_token(identical, same_session, elevated, rid) {
         bail!(
             "оболочка не принадлежит текущему пользователю/сеансу или обладает повышенными правами"
         );
     }
     Ok(())
+}
+
+fn shell_token(access: windows::Win32::Security::TOKEN_ACCESS_MASK) -> Result<OwnedHandle> {
+    let pid = shell_process_id()?;
+    let process = OwnedHandle(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .with_context(|| format!("не удалось открыть процесс оболочки (PID {pid})"))?,
+    );
+    open_token(process.0, access)
+}
+
+fn standard_medium(elevated: bool, rid: u32) -> bool {
+    !elevated && rid == 0x2000 // SECURITY_MANDATORY_MEDIUM_RID
+}
+
+fn verify_medium_shell_token(token: HANDLE) -> Result<()> {
+    verify_shell_token(token)?;
+    if !standard_medium(
+        token_u32(token, TokenElevation)? != 0,
+        integrity_rid(token)?,
+    ) {
+        bail!("Нужна обычная оболочка Windows со средним уровнем целостности");
+    }
+    Ok(())
+}
+
+/// Reject elevated, low-integrity, UIAccess/medium-plus and cross-user/session
+/// processes before the narrow user-mode UI is initialized.
+pub(crate) fn verify_current_interactive_medium() -> Result<()> {
+    let shell = shell_token(TOKEN_QUERY)?;
+    verify_medium_shell_token(shell.0)?;
+    let current = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    verify_medium_shell_token(current.0)
 }
 
 pub fn launch(application: &std::path::Path, command_line: &str) -> Result<()> {

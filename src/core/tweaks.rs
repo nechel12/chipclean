@@ -142,14 +142,40 @@ fn missing(code: i32) -> bool {
     code == ERROR_FILE_NOT_FOUND.to_hresult().0 || code == ERROR_PATH_NOT_FOUND.to_hresult().0
 }
 
+/// The legacy catalogue is being replaced with individually verified, typed
+/// Windows preferences. No legacy write, backup creation, reset or key creation
+/// is allowed during the transition; existing recovery data is untouched.
+pub fn legacy_edit_enabled() -> bool {
+    false
+}
+
+pub fn legacy_disabled_reason() -> &'static str {
+    crate::i18n::tr(
+        "Старый каталог доступен только для просмотра до замены проверенными настройками Windows. Прежние изменения и резервные копии сохранены; массовый сброс не выполняется.",
+        "The old catalogue is read-only until it is replaced by verified Windows preferences. Existing settings and backups are preserved; no bulk reset is performed.",
+    )
+}
+
+fn require_legacy_edit() -> Result<()> {
+    if !legacy_edit_enabled() {
+        anyhow::bail!("{}", legacy_disabled_reason());
+    }
+    Ok(())
+}
+
 /// Read the actual registry value, including its exact type and bytes.
 fn read_value(info: &TweakInfo) -> Result<Option<Value>> {
-    let key = match info.root.root().open(info.key) {
-        Ok(key) => key,
-        Err(err) if missing(err.code().0) => return Ok(None),
-        Err(err) => return Err(err).context("не удалось открыть значение твика"),
+    let Some(key) = crate::core::registry_export::open_checked(
+        info.root.root(),
+        info.key,
+        crate::core::registry_export::ExportView::Native,
+        false,
+        false,
+    )?
+    else {
+        return Ok(None);
     };
-    read_from_key(&key, info.value.unwrap_or(""))
+    crate::core::registry_editor::checked_value(&key, info.value.unwrap_or(""))
 }
 
 fn read_from_key(key: &Key, name: &str) -> Result<Option<Value>> {
@@ -246,6 +272,7 @@ pub struct TweakApplyOutcome {
 
 /// Применяет твик: включая/выключая его.
 pub fn apply(info: &TweakInfo, enable: bool) -> Result<TweakApplyOutcome> {
+    require_legacy_edit()?;
     let TweakKind::Fixed {
         on_value,
         off_value,
@@ -278,6 +305,7 @@ pub fn apply(info: &TweakInfo, enable: bool) -> Result<TweakApplyOutcome> {
 
 /// Восстанавливает значение твика по умолчанию.
 pub fn reset(info: &TweakInfo) -> Result<TweakApplyOutcome> {
+    require_legacy_edit()?;
     let previous_raw = read_value(info)?;
     backup_reg(info, previous_raw.as_ref())?;
     let previous = previous_raw
@@ -311,6 +339,7 @@ pub fn reset(info: &TweakInfo) -> Result<TweakApplyOutcome> {
 
 /// Применяет произвольное значение к плавающему твику (с проверкой диапазона).
 pub fn apply_value(info: &TweakInfo, value: &str) -> Result<TweakApplyOutcome> {
+    require_legacy_edit()?;
     let value = value.trim();
     if value.is_empty() {
         anyhow::bail!("значение не может быть пустым");
@@ -357,6 +386,7 @@ pub fn apply_value(info: &TweakInfo, value: &str) -> Result<TweakApplyOutcome> {
 }
 
 fn write_target(info: &TweakInfo, target: &AppliedValue, expected: Option<&Value>) -> Result<()> {
+    require_legacy_edit()?;
     let remove = matches!(target, AppliedValue::Absent)
         || matches!(target, AppliedValue::Text(text) if text.is_empty());
     let root = info.root.root();
@@ -610,5 +640,14 @@ mod tests {
         assert!(!value_matches("2", &TweakValue::Dword(1)));
         assert!(value_matches("hello", &TweakValue::Text("hello")));
         assert!(value_matches("", &TweakValue::Absent));
+    }
+    #[test]
+    fn legacy_mutators_are_disabled_before_reading_or_writing_windows() {
+        let entry = &all()[0];
+        assert!(!legacy_edit_enabled());
+        assert!(apply(entry, true).is_err());
+        assert!(reset(entry).is_err());
+        assert!(apply_value(entry, "123").is_err());
+        assert!(write_target(entry, &AppliedValue::Absent, None).is_err());
     }
 }

@@ -41,14 +41,11 @@ fn main() -> Result<()> {
         if background.is_some() {
             return Ok(());
         }
-        // The context-menu entry starts a second process. Hand the file to the
-        // already running instance instead of silently exiting.
-        if let Some(path) = preview_reg_argument(&args)
-            && let Err(err) = config::queue_preview(std::path::Path::new(&path))
-        {
+        // No legacy disk spool: the user may open the file manually in the editor.
+        if preview_reg_argument(&args).is_some() {
             win::dialog::error(
                 "ChipClean",
-                &format!("Не удалось передать файл открытому экземпляру ChipClean:\n{err}"),
+                "Передача файла открытому окну временно отключена. Откройте .reg вручную в редакторе реестра.\nForwarding to an open window is temporarily disabled. Open the .reg manually in the registry editor.",
             );
         }
         return Ok(());

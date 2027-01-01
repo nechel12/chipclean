@@ -1,50 +1,82 @@
 name: Release
-
 on:
-  push:
-    tags: ['v*']
-
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing signed version tag on main, for example v1.2.3
+        type: string
+        required: true
 permissions:
-  contents: write
+  contents: read
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
 
 jobs:
-  build-windows:
-    name: Build Windows x64
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build release
-        run: cargo build --release --locked
-
-      - name: Stage artifacts
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force release-artifacts | Out-Null
-          Copy-Item target/release/chipclean.exe release-artifacts/chipclean-x64.exe
-          $hash = (Get-FileHash release-artifacts/chipclean-x64.exe -Algorithm SHA256).Hash.ToLower()
-          Set-Content release-artifacts/SHA256SUMS.txt "$hash  chipclean-x64.exe"
-
-      - uses: actions/upload-artifact@v5
-        with:
-          name: windows-release
-          path: release-artifacts
-
-  release:
-    name: Create GitHub Release
-    needs: build-windows
+  verify:
+    name: Verify the signed source tag
     runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
+      object: ${{ steps.source.outputs.object }}
     steps:
-      - uses: actions/download-artifact@v5
+      - name: Require the workflow from main
+        env:
+          REF: ${{ github.ref }}
+        run: test "$REF" = refs/heads/main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: windows-release
-          path: release-artifacts
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: source
+        name: Verify source, signer and versions
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          POLICY_SHA: ${{ github.sha }}
+        run: python3 -I .github/scripts/release_tag.py "$RELEASE_TAG" "$POLICY_SHA"
 
-      - uses: softprops/action-gh-release@v2
+  build:
+    name: Build and test signed commit
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_sha: ${{ needs.verify.outputs.commit }}
+
+  audit:
+    name: Audit signed commit
+    needs: verify
+    uses: ./.github/workflows/security.yml
+    with:
+      source_sha: ${{ needs.verify.outputs.commit }}
+
+  publish:
+    name: Publish verified Windows build
+    needs: [verify, build, audit]
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          files: release-artifacts/**
-          generate_release_notes: true
+          name: chipclean-windows-x64
+          path: artifacts
+      - name: Check artifact and tag, then publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          TAG_OBJECT: ${{ needs.verify.outputs.object }}
+        run: |
+          set -euo pipefail
+          cd artifacts
+          actual=$(sha256sum chipclean-x64.exe | cut -d' ' -f1)
+          [[ $(cat SHA256SUMS.txt) == "$actual  chipclean-x64.exe" ]] || { echo 'Artifact hash mismatch' >&2; exit 1; }
+          current=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)
+          [[ "$current" == "$TAG_OBJECT" ]] || { echo 'Tag moved after verification' >&2; exit 1; }
+          flags=()
+          [[ "$TAG" != *-* ]] || flags+=(--prerelease --latest=false)
+          gh release create "$TAG" chipclean-x64.exe SHA256SUMS.txt --repo "$GH_REPO" --verify-tag --title "$TAG" --generate-notes "${flags[@]}"

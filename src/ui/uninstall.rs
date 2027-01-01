@@ -6,9 +6,8 @@ use egui_phosphor::regular as ph;
 
 use crate::{
     app::Page,
-    config,
     core::{
-        uninstall::{ProgramEntry, ProgramSource},
+        uninstall::ProgramEntry,
         uninstall_state::{ProgramSort, UninstallState},
     },
     theme::*,
@@ -293,19 +292,32 @@ fn list(ui: &mut Ui, state: &mut UninstallState) {
         .show(ui, |ui| {
             for index in indices {
                 let entry = &state.entries[index];
-                if program_row(ui, entry, index) {
-                    clicked = Some(index);
+                let action = program_row(ui, entry, index);
+                if action != ProgramRowAction::None {
+                    clicked = Some((index, action));
                 }
                 ui.add_space(6.0);
             }
         });
 
-    if let Some(index) = clicked {
-        state.request_uninstall(index);
+    if let Some((index, action)) = clicked {
+        match action {
+            ProgramRowAction::Uninstall => state.request_uninstall(index),
+            ProgramRowAction::OpenFolder => state.open_install_folder(index),
+            ProgramRowAction::None => {}
+        }
     }
 }
 
-fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgramRowAction {
+    None,
+    Uninstall,
+    OpenFolder,
+}
+
+fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> ProgramRowAction {
+    let mut action = ProgramRowAction::None;
     let (rect, row_response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 68.0), Sense::hover());
 
@@ -353,7 +365,7 @@ fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> bool {
         TEXT_MUTED,
     );
 
-    if let Some(location) = entry.install_location.as_ref().filter(|path| path.is_dir()) {
+    if entry.install_location.is_some() {
         let folder_rect = Rect::from_center_size(
             egui::pos2(rect.right() - 140.0, rect.center().y),
             Vec2::splat(32.0),
@@ -380,7 +392,10 @@ fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> bool {
             TEXT_MUTED,
         );
         let folder_response = folder_response
-            .on_hover_text("Открыть папку установки")
+            .on_hover_text(crate::i18n::tr(
+                "Открыть существующую локальную папку установки",
+                "Open the existing local installation folder",
+            ))
             .on_hover_cursor(CursorIcon::PointingHand);
         folder_response.widget_info(|| {
             egui::WidgetInfo::labeled(
@@ -390,10 +405,8 @@ fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> bool {
             )
         });
         widgets::focus_ring(ui, &folder_response, folder_rect, 8);
-        if folder_response.clicked()
-            && let Err(err) = config::open_dir(location)
-        {
-            tracing::warn!(%err, path = %location.display(), "failed to open install location");
+        if folder_response.clicked() {
+            action = ProgramRowAction::OpenFolder;
         }
     }
 
@@ -455,7 +468,11 @@ fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> bool {
     let row_response = row_response.on_hover_text(&entry.key_display);
     let _ = row_response;
 
-    button_response.clicked() && enabled
+    if button_response.clicked() && enabled {
+        ProgramRowAction::Uninstall
+    } else {
+        action
+    }
 }
 
 fn empty_card(ui: &mut Ui, text: &str) {
@@ -477,13 +494,10 @@ fn empty_card(ui: &mut Ui, text: &str) {
 }
 
 fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
-    let Some(index) = state.pending_uninstall else {
+    let Some(prepared) = state.pending_uninstall.clone() else {
         return;
     };
-    let Some(entry) = state.entries.get(index).cloned() else {
-        state.cancel_uninstall();
-        return;
-    };
+    let entry = &prepared.entry;
 
     let mut action = Action::None;
 
@@ -497,7 +511,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
                 ui,
                 ph::PACKAGE,
                 "Запустить деинсталлятор?",
-                "Будет запущен официальный деинсталлятор программы.",
+                crate::i18n::tr("Будет запущена проверенная локальная команда из записи Windows. Подпись издателя не подтверждается.", "The verified local command from the Windows entry will run. The publisher signature is not verified."),
                 ACCENT,
             );
 
@@ -536,15 +550,9 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
                             .font(font(9.0))
                             .color(TEXT_DIM),
                     );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&entry.command_display)
-                                .font(FontId::new(9.0, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&entry.command_display);
+                    egui::ScrollArea::vertical().id_salt("uninstall-exact-command").max_height(90.0).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&prepared.command_line).font(FontId::new(9.0, FontFamily::Monospace)).color(TEXT_MUTED)).wrap());
+                    });
                 });
 
             ui.add_space(10.0);
@@ -556,15 +564,8 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
                 .color(TEXT_MUTED),
             );
 
-            if entry.source == ProgramSource::CurrentUser {
-                ui.add_space(8.0);
-                widgets::inline_hint(
-                    ui,
-                    ph::SHIELD_CHECK,
-                    "Пользовательский деинсталлятор будет запущен с обычными правами (без elevation).",
-                    TEXT_DIM,
-                );
-            }
+            ui.add_space(8.0);
+            widgets::inline_hint(ui, ph::SHIELD_CHECK, crate::i18n::tr("Деинсталлятор запустится с обычными правами текущего пользователя. Если потребуется UAC, воспользуйтесь штатными настройками Windows.", "The uninstaller runs with the current user's ordinary privileges. If elevation is required, use Windows Settings."), TEXT_DIM);
             if entry.quiet {
                 ui.add_space(8.0);
                 warning_box(

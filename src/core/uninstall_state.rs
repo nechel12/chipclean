@@ -1,7 +1,7 @@
 use super::{
     job::{self, Job},
     tracked_uninstall::{self, RegistrySnapshotEntry},
-    uninstall::{self, ProgramEntry},
+    uninstall::{self, PreparedUninstall, ProgramEntry},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub struct UninstallState {
     pub query: String,
     pub sort: ProgramSort,
     pub message: Option<Message>,
-    pub pending_uninstall: Option<usize>,
+    pub pending_uninstall: Option<PreparedUninstall>,
     pub last_launched: Option<String>,
     pub snapshot_requested: bool,
     pub tracked_before: Option<Vec<RegistrySnapshotEntry>>,
@@ -116,6 +116,28 @@ impl UninstallState {
         self.reload();
     }
 
+    pub fn open_install_folder(&mut self, index: usize) {
+        let Some(location) = self
+            .entries
+            .get(index)
+            .and_then(|entry| entry.install_location.as_ref())
+        else {
+            return;
+        };
+        if let Err(err) = uninstall::open_install_directory(location) {
+            self.message = Some(Message {
+                text: format!(
+                    "{}: {err:#}",
+                    crate::i18n::tr(
+                        "Не удалось открыть папку установки",
+                        "Could not open the installation folder"
+                    )
+                ),
+                is_error: true,
+            });
+        }
+    }
+
     pub fn filtered_indices(&self) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
         let mut indices: Vec<usize> = self
@@ -163,6 +185,8 @@ impl UninstallState {
         if self.is_loading() {
             return;
         }
+        self.pending_uninstall = None;
+        self.snapshot_requested = false;
         let Some(entry) = self.entries.get(index) else {
             return;
         };
@@ -175,22 +199,46 @@ impl UninstallState {
             return;
         }
 
-        self.pending_uninstall = Some(index);
+        self.snapshot_requested = false;
+        match uninstall::prepare_uninstall(entry) {
+            Ok(prepared) => self.pending_uninstall = Some(prepared),
+            Err(err) => {
+                self.message = Some(Message {
+                    text: format!(
+                        "{}: {err:#}",
+                        crate::i18n::tr(
+                            "Деинсталлятор не проверен",
+                            "The uninstaller could not be verified"
+                        )
+                    ),
+                    is_error: true,
+                })
+            }
+        }
     }
 
     pub fn cancel_uninstall(&mut self) {
         self.pending_uninstall = None;
+        self.snapshot_requested = false;
     }
 
     pub fn confirm_uninstall(&mut self) {
-        let Some(index) = self.pending_uninstall else {
+        let Some(prepared) = self.pending_uninstall.take() else {
             return;
         };
-        self.pending_uninstall = None;
-
-        let Some(entry) = self.entries.get(index) else {
+        if self.is_loading() || !self.entries.contains(&prepared.entry) {
+            self.snapshot_requested = false;
+            self.message = Some(Message {
+                text: crate::i18n::tr(
+                    "Список программ изменился. Подтвердите выбранную программу заново.",
+                    "The program list changed. Confirm the selected program again.",
+                )
+                .into(),
+                is_error: true,
+            });
             return;
-        };
+        }
+        let entry = &prepared.entry;
 
         let before = self
             .snapshot_requested
@@ -201,7 +249,7 @@ impl UninstallState {
         self.last_launched = None;
         self.traces_request = None;
 
-        match uninstall::launch_program(entry) {
+        match uninstall::launch_program(&prepared) {
             Ok(message) => {
                 self.tracked_before = before;
                 self.last_launched = Some(entry.display_name.clone());

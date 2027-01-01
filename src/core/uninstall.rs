@@ -25,7 +25,7 @@ impl ProgramSource {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgramCommand {
     Msi {
         product_code: String,
@@ -36,7 +36,7 @@ pub enum ProgramCommand {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramEntry {
     pub display_name: String,
     pub version: String,
@@ -181,30 +181,238 @@ pub fn scan_programs() -> Result<Vec<ProgramEntry>> {
     Ok(entries)
 }
 
-pub fn launch_program(entry: &ProgramEntry) -> Result<String> {
-    let Some(command) = &entry.command else {
-        bail!("Штатный деинсталлятор не найден.");
+/// No registry-derived install path may cause an elevated probe of an arbitrary
+/// device or remote share. Only ordinary local drive-letter paths are accepted.
+fn local_drive_root(path: &Path) -> Result<PathBuf> {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "Указан не локальный абсолютный путь",
+                "The path is not a local absolute path"
+            )
+        )
     };
+    if !matches!(prefix.kind(), Prefix::Disk(_))
+        || !matches!(components.next(), Some(Component::RootDir))
+    {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "Указан не локальный абсолютный путь",
+                "The path is not a local absolute path"
+            )
+        );
+    }
+    for component in components {
+        let Component::Normal(name) = component else {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "Указан некорректный путь установки",
+                    "Invalid installation path"
+                )
+            );
+        };
+        let base = name
+            .to_string_lossy()
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end()
+            .to_ascii_uppercase();
+        if matches!(
+            base.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|prefix| {
+            base.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            })
+        }) {
+            bail!(
+                "{}",
+                crate::i18n::tr(
+                    "Указано зарезервированное имя Windows",
+                    "Reserved Windows device name"
+                )
+            );
+        }
+    }
+    let prefixes = crate::core::path_guard::checked_prefixes(path)?;
+    if prefixes.len() < 2 {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "Не указана папка установки",
+                "No installation folder specified"
+            )
+        );
+    }
+    prefixes
+        .into_iter()
+        .next()
+        .context(crate::i18n::tr("Не указан диск", "No drive specified"))
+}
 
-    // Do not inherit ChipClean's elevated token for either per-user or machine
-    // uninstall records. Installers requiring elevation must request it normally,
-    // or be opened from Windows Settings by the user.
+fn verify_local_object(path: &Path) -> Result<crate::core::path_guard::GuardedPath> {
+    let root = local_drive_root(path)?;
+    let root = crate::win::wide_os(root.as_os_str());
+    // DRIVE_REMOVABLE=2, DRIVE_FIXED=3, DRIVE_CDROM=5. Reject network,
+    // unknown and device paths *before* opening any registry-derived path.
+    if !matches!(
+        unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(root.as_ptr())) },
+        2 | 3 | 5
+    ) {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "Сетевой или неподдерживаемый путь недоступен",
+                "Network or unsupported path is unavailable"
+            )
+        );
+    }
+    crate::core::path_guard::GuardedPath::pin(path).context(crate::i18n::tr(
+        "Объект не существует, недоступен или содержит перенаправление",
+        "Object missing, inaccessible or redirected",
+    ))
+}
+
+fn verify_install_directory(path: &Path) -> Result<crate::core::path_guard::GuardedPath> {
+    let guard = verify_local_object(path)?;
+    if !guard.metadata()?.is_dir() {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "Указанный путь не является папкой",
+                "The path is not a folder"
+            )
+        );
+    }
+    Ok(guard)
+}
+
+fn verify_local_executable(path: &Path) -> Result<crate::core::path_guard::GuardedPath> {
+    let guard = verify_local_object(path)?;
+    if !guard.metadata()?.is_file()
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "Требуется существующий локальный .exe",
+                "An existing local .exe is required"
+            )
+        );
+    }
+    Ok(guard)
+}
+
+pub fn open_install_directory(path: &Path) -> Result<()> {
+    // No directory is created. Keep the existing directory/ancestor handles
+    // pinned through process launch, and the Explorer token unelevated.
+    let _location = verify_install_directory(path)?;
+    let explorer = crate::win::paths::windows_dir()
+        .context(crate::i18n::tr(
+            "Не найден каталог Windows",
+            "Windows directory not found",
+        ))?
+        .join("explorer.exe");
+    let _executable = verify_local_executable(&explorer)?;
+    let executable_text = explorer.to_str().context(crate::i18n::tr(
+        "Некорректный путь к проводнику",
+        "Unsupported Explorer path",
+    ))?;
+    let location_text = path.to_str().context(crate::i18n::tr(
+        "Некорректный путь установки",
+        "Unsupported installation path",
+    ))?;
+    let command = format!(
+        "{} {}",
+        crate::win::quote_arg(executable_text),
+        crate::win::quote_arg(location_text)
+    );
+    crate::win::unelevated::launch(&explorer, &command).context(crate::i18n::tr(
+        "Не удалось запустить проводник с правами текущего пользователя",
+        "Could not start Explorer as the current user",
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedUninstall {
+    pub entry: ProgramEntry,
+    pub command_line: String,
+    application: PathBuf,
+    stamp: crate::core::path_guard::FileStamp,
+}
+
+/// Capture exactly the command and local executable the user is about to see.
+/// No launch is performed until the separate confirmation action.
+pub fn prepare_uninstall(entry: &ProgramEntry) -> Result<PreparedUninstall> {
+    let command = entry
+        .command
+        .as_ref()
+        .context("Штатный деинсталлятор не найден")?;
     let (application, command_line) = prepare_launch(command)?;
-    crate::win::unelevated::launch(&application, &command_line).context(
-        "Не удалось запустить деинсталлятор с правами пользователя; если приложению нужны права администратора, воспользуйтесь настройками Windows."
-    )?;
+    let guard = verify_local_executable(&application).context(crate::i18n::tr(
+        "Не удалось проверить локальный деинсталлятор; используйте штатные настройки Windows",
+        "Cannot verify a local uninstaller; use Windows Settings",
+    ))?;
+    let stamp = guard.stamp()?;
+    Ok(PreparedUninstall {
+        entry: entry.clone(),
+        command_line,
+        application,
+        stamp,
+    })
+}
 
+fn verify_prepared_executable(
+    prepared: &PreparedUninstall,
+) -> Result<crate::core::path_guard::GuardedPath> {
+    let guard = verify_local_executable(&prepared.application)?;
+    if guard.stamp()? != prepared.stamp {
+        bail!(
+            "{}",
+            crate::i18n::tr(
+                "Файл деинсталлятора изменился после проверки. Начните подтверждение заново.",
+                "The uninstaller file changed after review. Confirm it again."
+            )
+        );
+    }
+    Ok(guard)
+}
+
+pub fn launch_program(prepared: &PreparedUninstall) -> Result<String> {
+    // Re-open and pin the same verified file before passing the fixed command
+    // to the matching user's ordinary token, never the elevated GUI token.
+    let guard = verify_prepared_executable(prepared)?;
+    crate::win::unelevated::launch(&prepared.application, &prepared.command_line).context(crate::i18n::tr(
+        "Не удалось запустить деинсталлятор с правами пользователя; используйте штатные настройки Windows",
+        "Could not launch the uninstaller as the current user; use Windows Settings",
+    ))?;
+    drop(guard);
+    let entry = &prepared.entry;
     journal(json!({
         "ts": chrono::Utc::now().to_rfc3339(),
         "event": "program_uninstaller_started",
         "program": entry.display_name,
         "publisher": entry.publisher,
         "source": entry.source.label(),
-        "command": entry.command_display,
+        "command": prepared.command_line,
         "quiet": entry.quiet,
     }));
-
-    Ok(format!("Деинсталлятор запущен: {}", entry.display_name))
+    Ok(format!(
+        "{}: {}",
+        crate::i18n::tr("Деинсталлятор запущен", "Uninstaller started"),
+        entry.display_name
+    ))
 }
 
 fn is_one(key: &windows_registry::Key, name: &str) -> bool {
@@ -243,6 +451,7 @@ fn resolve_executable(executable: &str) -> Result<PathBuf> {
         );
     }
     if path.is_absolute() {
+        local_drive_root(path)?;
         return Ok(path.to_path_buf());
     }
     // Only known system executables can be resolved without an absolute path.
@@ -323,11 +532,7 @@ fn build_program_command(
 fn parse_command(command: &str) -> Option<(ProgramCommand, String)> {
     let expanded = expand_env(command);
     let (executable, arguments) = split_command_line(&expanded).ok()?;
-    let display = if arguments.is_empty() {
-        executable.clone()
-    } else {
-        format!("{} {}", executable, arguments.join(" "))
-    };
+    let display = executable_line(Path::new(&executable), &arguments);
 
     Some((
         ProgramCommand::Command {
@@ -567,5 +772,66 @@ mod tests {
         let expanded = expand_env(r"%WINDIR%\System32\notepad.exe");
         assert!(!expanded.contains('%'));
         assert!(expanded.to_lowercase().ends_with(r"\system32\notepad.exe"));
+    }
+    #[test]
+    fn install_directory_validation_never_creates_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert!(verify_install_directory(&missing).is_err());
+        assert!(!missing.exists());
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"fixture").unwrap();
+        assert!(verify_install_directory(&file).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"fixture");
+        assert!(verify_install_directory(dir.path()).is_ok());
+    }
+
+    #[test]
+    fn install_directory_lexical_gate_rejects_nonlocal_paths() {
+        assert!(local_drive_root(Path::new(r"C:\Programs\App")).is_ok());
+        for path in [
+            r"\\server\share\app",
+            r"\\?\C:\app",
+            r"C:app",
+            r"C:\app:stream",
+            r"C:\NUL",
+            r"C:\COM1\app",
+            r"C:\app\..\other",
+            r"C:\",
+        ] {
+            assert!(local_drive_root(Path::new(path)).is_err(), "{path}");
+        }
+    }
+    #[test]
+    fn changed_uninstaller_file_is_rejected_before_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let application = dir.path().join("fixture.exe");
+        std::fs::write(&application, b"not an executable; fixture before").unwrap();
+        let entry = ProgramEntry {
+            display_name: "Fixture".into(),
+            version: "1".into(),
+            publisher: "Fixture".into(),
+            size_kb: 1,
+            source: ProgramSource::CurrentUser,
+            install_location: None,
+            command: Some(ProgramCommand::Command {
+                executable: application.display().to_string(),
+                arguments: vec!["argument with spaces".into()],
+            }),
+            command_display: "fixture".into(),
+            quiet: false,
+            key_display: "fixture".into(),
+        };
+        let prepared = prepare_uninstall(&entry).unwrap();
+        assert!(prepared.command_line.contains("\"argument with spaces\""));
+        assert!(verify_prepared_executable(&prepared).is_ok());
+        std::fs::write(
+            &application,
+            b"not an executable; fixture after replacement and more bytes",
+        )
+        .unwrap();
+        assert!(verify_prepared_executable(&prepared).is_err());
+        assert!(application.exists());
+        assert!(resolve_executable(r"\\server\share\uninstall.exe").is_err());
     }
 }

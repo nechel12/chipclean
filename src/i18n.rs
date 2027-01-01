@@ -1,7 +1,7 @@
 //! Локализация интерфейса: русский / английский.
 //!
 //! Язык хранится в настройках (`Settings.lang`) и устанавливается при старте
-//! через `set_lang`. Все UI-строки читают текущий язык через `current()`.
+//! через `set_lang_force`. Все UI-строки читают текущий язык через `current()`.
 
 use crate::app::Page;
 
@@ -51,75 +51,82 @@ pub fn current() -> Lang {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Короткий перевод ключевой фразы.
-pub fn t(key: &str) -> &'static str {
-    match (current(), key) {
-        (Lang::Ru, "scan") => "Сканировать",
-        (Lang::En, "scan") => "Scan",
-        (Lang::Ru, "apply") => "Применить",
-        (Lang::En, "apply") => "Apply",
-        (Lang::Ru, "cancel") => "Отмена",
-        (Lang::En, "cancel") => "Cancel",
-        (Lang::Ru, "open") => "Открыть",
-        (Lang::En, "open") => "Open",
-        (Lang::Ru, "clean") => "Почистить",
-        (Lang::En, "clean") => "Clean",
-        (Lang::Ru, "refresh") => "Обновить",
-        (Lang::En, "refresh") => "Refresh",
-        (Lang::Ru, "find_traces") => "Найти следы",
-        (Lang::En, "find_traces") => "Find traces",
-        (Lang::Ru, "restore") => "Восстановить",
-        (Lang::En, "restore") => "Restore",
-        (Lang::Ru, "settings") => "Настройки",
-        (Lang::En, "settings") => "Settings",
-        (Lang::Ru, "help") => "Справка",
-        (Lang::En, "help") => "Help",
-        (Lang::Ru, "discard") => "Отменить изменения",
-        (Lang::En, "discard") => "Discard changes",
-        (Lang::Ru, "update_db") => "Скачать базу из интернета",
-        (Lang::En, "update_db") => "Download database from the internet",
-        (Lang::Ru, "restore_point") => "Точка восстановления",
-        (Lang::En, "restore_point") => "Restore point",
-        (Lang::Ru, "open_guide") => "Открыть руководство в браузере",
-        (Lang::En, "open_guide") => "Open guide in browser",
-        (Lang::Ru, "express_check") => "Экспресс-проверка",
-        (Lang::En, "express_check") => "Express check",
-        (Lang::Ru, "disk_analysis") => "Анализ диска",
-        (Lang::En, "disk_analysis") => "Disk analysis",
-        (Lang::Ru, "tweaks") => "Твики",
-        (Lang::En, "tweaks") => "Tweaks",
-        (Lang::Ru, "programs") => "Программы",
-        (Lang::En, "programs") => "Programs",
-        (Lang::Ru, "registry") => "Реестр",
-        (Lang::En, "registry") => "Registry",
-        (Lang::Ru, "cleanup") => "Очистка",
-        (Lang::En, "cleanup") => "Cleanup",
-        (Lang::Ru, "privacy") => "Личные данные",
-        (Lang::En, "privacy") => "Privacy",
-        (Lang::Ru, "startup") => "Автозагрузка",
-        (Lang::En, "startup") => "Startup",
-        (Lang::Ru, "traces") => "Следы",
-        (Lang::En, "traces") => "Traces",
-        (Lang::Ru, "snapshots") => "Снимки реестра",
-        (Lang::En, "snapshots") => "Registry snapshots",
-        (Lang::Ru, "rollback") => "Центр отката",
-        (Lang::En, "rollback") => "Rollback center",
-        (Lang::Ru, "editor") => "Редактор реестра",
-        (Lang::En, "editor") => "Registry editor",
-        (Lang::Ru, "community") => "Чистка сообществом",
-        (Lang::En, "community") => "Community cleanup",
-        (Lang::Ru, "status") => "Статус",
-        (Lang::En, "status") => "Status",
-        (Lang::Ru, "size") => "Размер",
-        (Lang::En, "size") => "Size",
-        (Lang::Ru, "language") => "Язык интерфейса",
-        (Lang::En, "language") => "Interface language",
-        (Lang::Ru, "beta_note") => "Часть технических сообщений пока только на русском.",
-        (Lang::En, "beta_note") => "Some technical messages are still in Russian.",
-        (Lang::Ru, "no_changes") => "Изменений нет",
-        (Lang::En, "no_changes") => "No changes",
-        _ => "",
+/// Select a translation with an explicit language for deterministic callers and tests.
+impl Lang {
+    pub fn pick<T>(self, ru: T, en: T) -> T {
+        match self {
+            Self::Ru => ru,
+            Self::En => en,
+        }
     }
+}
+
+/// A pair of static translations at the point of use.
+pub fn tr(ru: &'static str, en: &'static str) -> &'static str {
+    current().pick(ru, en)
+}
+
+/// Both translations use the same Rust format arguments. A translation with
+/// missing/extra positional arguments is a compilation error.
+#[macro_export]
+macro_rules! trf {
+    ($ru:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        match $crate::i18n::current() {
+            $crate::i18n::Lang::Ru => format!($ru $(, $arg)*),
+            $crate::i18n::Lang::En => format!($en $(, $arg)*),
+        }
+    };
+}
+
+pub fn t(key: &str) -> &'static str {
+    t_in(current(), key)
+}
+
+fn t_in(lang: Lang, key: &str) -> &'static str {
+    // Translation pairs live together, so a supported key cannot be missing
+    // from one language only.
+    let (ru, en) = match key {
+        "scan" => ("Сканировать", "Scan"),
+        "apply" => ("Применить", "Apply"),
+        "cancel" => ("Отмена", "Cancel"),
+        "open" => ("Открыть", "Open"),
+        "clean" => ("Почистить", "Clean"),
+        "refresh" => ("Обновить", "Refresh"),
+        "find_traces" => ("Найти следы", "Find traces"),
+        "restore" => ("Восстановить", "Restore"),
+        "settings" => ("Настройки", "Settings"),
+        "help" => ("Справка", "Help"),
+        "discard" => ("Отменить изменения", "Discard changes"),
+        "update_db" => (
+            "Скачать базу из интернета",
+            "Download database from the internet",
+        ),
+        "restore_point" => ("Точка восстановления", "Restore point"),
+        "open_guide" => ("Открыть руководство в браузере", "Open guide in browser"),
+        "express_check" => ("Экспресс-проверка", "Express check"),
+        "disk_analysis" => ("Анализ диска", "Disk analysis"),
+        "tweaks" => ("Твики", "Tweaks"),
+        "programs" => ("Программы", "Programs"),
+        "registry" => ("Реестр", "Registry"),
+        "cleanup" => ("Очистка", "Cleanup"),
+        "privacy" => ("Личные данные", "Privacy"),
+        "startup" => ("Автозагрузка", "Startup"),
+        "traces" => ("Следы", "Traces"),
+        "snapshots" => ("Снимки реестра", "Registry snapshots"),
+        "rollback" => ("Центр отката", "Rollback center"),
+        "editor" => ("Редактор реестра", "Registry editor"),
+        "community" => ("Чистка сообществом", "Community cleanup"),
+        "status" => ("Статус", "Status"),
+        "size" => ("Размер", "Size"),
+        "language" => ("Язык интерфейса", "Interface language"),
+        "beta_note" => (
+            "Часть технических сообщений пока только на русском.",
+            "Some technical messages are still in Russian.",
+        ),
+        "no_changes" => ("Изменений нет", "No changes"),
+        _ => ("[нет перевода]", "[missing translation]"),
+    };
+    lang.pick(ru, en)
 }
 
 impl Page {
@@ -180,16 +187,10 @@ impl Page {
 
     pub fn subtitle(self) -> &'static str {
         match (current(), self) {
-            (Lang::Ru, Page::Cleanup) => {
-                "Сканирование, предпросмотр и безопасное удаление с подтверждением."
-            }
-            (Lang::En, Page::Cleanup) => "Scan, preview and safely delete with confirmation.",
-            (Lang::Ru, Page::Registry) => {
-                "Безопасная проверка реестра и обязательный .reg-бэкап перед изменениями."
-            }
-            (Lang::En, Page::Registry) => {
-                "Safe registry check with a mandatory .reg backup before changes."
-            }
+            (Lang::Ru, Page::Cleanup) => "Сканирование, предпросмотр и удаление выбранных файлов.",
+            (Lang::En, Page::Cleanup) => "Scan, preview and delete selected files.",
+            (Lang::Ru, Page::Registry) => "Проверка реестра и резервные копии перед изменениями.",
+            (Lang::En, Page::Registry) => "Check the registry and back up entries before changes.",
             (Lang::Ru, Page::RegistryEditor) => {
                 "Просмотр, поиск и изменение реестра с .reg-бэкапами."
             }
@@ -209,10 +210,10 @@ impl Page {
             (Lang::Ru, Page::Community) => "Правила очистки из открытой базы winapp2.ini.",
             (Lang::En, Page::Community) => "Cleanup rules from the open winapp2.ini database.",
             (Lang::Ru, Page::Express) => {
-                "Скан всех групп одной кнопкой: система, личные данные, автозагрузка, твики."
+                "Скан системы, личных данных и автозагрузки одной кнопкой."
             }
             (Lang::En, Page::Express) => {
-                "Scan all groups with one button: system, privacy, startup, tweaks."
+                "Scan system files, privacy data and startup with one button."
             }
             (Lang::Ru, Page::DiskAnalysis) => {
                 "Поиск крупнейших файлов и оценка занятого места на выбранном томе."
@@ -246,8 +247,74 @@ impl Page {
                 "Правила очистки, расположение журналов и сведения о сборке."
             }
             (Lang::En, Page::Settings) => "Cleanup rules, log locations and build information.",
-            (Lang::Ru, Page::Help) => "Краткое описание возможностей и гарантий безопасности.",
-            (Lang::En, Page::Help) => "Overview of features and safety guarantees.",
+            (Lang::Ru, Page::Help) => "Краткое описание возможностей и мер безопасности.",
+            (Lang::En, Page::Help) => "Overview of features and safety controls.",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_selection_and_keys() {
+        assert_eq!(Lang::from_code("EN"), Lang::En);
+        assert_eq!(Lang::from_code("ru"), Lang::Ru);
+        assert_eq!(Lang::En.pick("русский", "English"), "English");
+        assert_eq!(Lang::Ru.pick("русский", "English"), "русский");
+        for key in [
+            "scan",
+            "apply",
+            "cancel",
+            "open",
+            "clean",
+            "refresh",
+            "find_traces",
+            "restore",
+            "settings",
+            "help",
+            "discard",
+            "update_db",
+            "restore_point",
+            "open_guide",
+            "express_check",
+            "disk_analysis",
+            "tweaks",
+            "programs",
+            "registry",
+            "cleanup",
+            "privacy",
+            "startup",
+            "traces",
+            "snapshots",
+            "rollback",
+            "editor",
+            "community",
+            "status",
+            "size",
+            "language",
+            "beta_note",
+            "no_changes",
+        ] {
+            let ru = t_in(Lang::Ru, key);
+            let en = t_in(Lang::En, key);
+            assert!(!ru.is_empty() && !en.is_empty());
+            assert_ne!(ru, "[нет перевода]", "{key}");
+            assert_ne!(en, "[missing translation]", "{key}");
+        }
+        assert_eq!(t_in(Lang::En, "unknown_key"), "[missing translation]");
+        assert_eq!(t_in(Lang::Ru, "unknown_key"), "[нет перевода]");
+    }
+
+    #[test]
+    fn format_arguments_are_evaluated_once() {
+        let mut calls = 0;
+        let display = crate::trf!("Файлов: {}", "Files: {}", {
+            calls += 1;
+            42
+        });
+        assert!(["Файлов: 42", "Files: 42"].contains(&display.as_str()));
+        assert_eq!(calls, 1);
     }
 }

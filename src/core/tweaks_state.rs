@@ -62,6 +62,10 @@ impl TweaksState {
     }
 
     pub fn toggle(&mut self, index: usize, enable: bool) {
+        if !tweaks::legacy_edit_enabled() {
+            self.error = Some(tweaks::legacy_disabled_reason().to_owned());
+            return;
+        }
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
@@ -89,6 +93,10 @@ impl TweaksState {
 
     /// Начинает редактирование значения плавающего твика.
     pub fn begin_edit(&mut self, index: usize) {
+        if !tweaks::legacy_edit_enabled() {
+            self.error = Some(tweaks::legacy_disabled_reason().to_owned());
+            return;
+        }
         if self.entries.get(index).is_some() {
             self.editing = Some(index);
             self.edit_buffer = self.entries[index].current_raw.clone().unwrap_or_default();
@@ -101,6 +109,9 @@ impl TweaksState {
 
     /// Применяет введённое значение плавающего твика.
     pub fn apply_edit(&mut self, index: usize) -> Result<()> {
+        if !tweaks::legacy_edit_enabled() {
+            anyhow::bail!("{}", tweaks::legacy_disabled_reason());
+        }
         let Some(entry) = self.entries.get(index) else {
             self.editing = None;
             return Ok(());
@@ -118,6 +129,9 @@ impl TweaksState {
 
     /// Применяет все ожидающие изменения. Возвращает сводку.
     pub fn apply_pending(&mut self) -> Result<String> {
+        if !tweaks::legacy_edit_enabled() {
+            anyhow::bail!("{}", tweaks::legacy_disabled_reason());
+        }
         let pending: Vec<_> = self
             .entries
             .iter()
@@ -174,6 +188,9 @@ impl TweaksState {
 
     /// Восстанавливает один твик к значению по умолчанию.
     pub fn reset_one(&mut self, index: usize) -> Result<()> {
+        if !tweaks::legacy_edit_enabled() {
+            anyhow::bail!("{}", tweaks::legacy_disabled_reason());
+        }
         let Some(entry) = self.entries.get(index) else {
             return Ok(());
         };

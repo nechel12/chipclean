@@ -437,11 +437,19 @@ mod tests {
         let mut state = TracesState::new();
         state.mutations_enabled = true;
         state.scanned_categories = state.selected.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example.lnk");
+        std::fs::write(&path, b"fixture").unwrap();
+        let stamp = crate::core::path_guard::GuardedPath::observe(&path)
+            .unwrap()
+            .stamp()
+            .unwrap();
         let sample = TraceEntry {
             category: TraceCategoryId::BrokenShortcuts,
             title: "Test shortcut".to_owned(),
             detail: String::new(),
-            path: "example.lnk".into(),
+            path,
+            stamp,
             kind: traces::TraceKind::Shortcut {
                 target: "missing.exe".into(),
             },

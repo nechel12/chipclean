@@ -8,7 +8,9 @@ use std::{
 
 use anyhow::Result;
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_SUCCESS, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Registry::{
     HKEY, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME, RegNotifyChangeKeyValue,
 };
@@ -27,6 +29,29 @@ pub struct RegistryMonitor {
     rx: Receiver<MonitorEvent>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RegisteredWait {
+    Changed,
+    Cancelled,
+    Failed,
+}
+
+fn await_registered_event(
+    stop: &AtomicBool,
+    mut wait: impl FnMut() -> WAIT_EVENT,
+) -> RegisteredWait {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return RegisteredWait::Cancelled;
+        }
+        match wait() {
+            WAIT_OBJECT_0 => return RegisteredWait::Changed,
+            WAIT_TIMEOUT => {}
+            _ => return RegisteredWait::Failed,
+        }
+    }
 }
 
 impl RegistryMonitor {
@@ -64,16 +89,26 @@ impl RegistryMonitor {
                         )));
                         break;
                     }
-                    match unsafe { WaitForSingleObject(event, 500) } {
-                        WAIT_OBJECT_0 => {
+                    match await_registered_event(&worker_stop, || unsafe {
+                        WaitForSingleObject(event, 500)
+                    }) {
+                        RegisteredWait::Changed => {
                             if tx.send(MonitorEvent::Changed).is_err() {
                                 break;
                             }
                         }
-                        WAIT_TIMEOUT => {}
-                        _ => break,
+                        RegisteredWait::Cancelled => break,
+                        RegisteredWait::Failed => {
+                            let _ = tx.send(MonitorEvent::Failed(
+                                "WaitForSingleObject failed".to_owned(),
+                            ));
+                            break;
+                        }
                     }
                 }
+                // Closing the registry key cancels outstanding registration
+                // before closing the event handle.
+                drop(key);
                 let _ = unsafe { CloseHandle(event) };
             })?;
 
@@ -110,6 +145,22 @@ mod tests {
     use super::*;
     use crate::core::registry_test_guard;
     use windows_registry::CURRENT_USER;
+
+    #[test]
+    fn timeout_waits_on_the_same_registration() {
+        let stop = AtomicBool::new(false);
+        let mut waits = 0;
+        let result = await_registered_event(&stop, || {
+            waits += 1;
+            if waits == 6 {
+                WAIT_OBJECT_0
+            } else {
+                WAIT_TIMEOUT
+            }
+        });
+        assert_eq!(result, RegisteredWait::Changed);
+        assert_eq!(waits, 6);
+    }
 
     #[test]
     fn reports_registry_changes() {
