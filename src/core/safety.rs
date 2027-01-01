@@ -132,6 +132,54 @@ pub fn classify_registry(hive: EditorHive, path: &str, remove_self: bool) -> Ris
     Risk::Safe
 }
 
+/// Policy for the privacy preview only. Never infer that a recursive rule
+/// is harmless from its root alone; descendants can be protected namespaces.
+pub(crate) fn privacy_registry_scope(
+    hive: EditorHive,
+    path: &str,
+    recursive: bool,
+    remove_self: bool,
+) -> Risk {
+    let path = path.to_ascii_lowercase();
+    if remove_self
+        || path
+            .split('\\')
+            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['/', '\0', '\r', '\n']))
+    {
+        return Risk::Blocked;
+    }
+    let ordinary = classify_registry(hive, &path, false);
+    if ordinary != Risk::Safe {
+        return ordinary;
+    }
+    const PROTECTED: &[&str] = &[
+        r"software\classes\clsid",
+        r"software\classes\interface",
+        r"software\classes\typelib",
+        r"software\microsoft\windows nt\currentversion\profilelist",
+        r"software\microsoft\windows nt\currentversion\winlogon",
+        r"software\microsoft\windows\currentversion\uninstall",
+        r"software\microsoft\windows\currentversion\installer",
+        r"software\microsoft\windows\currentversion\sidebyside",
+        r"software\microsoft\windows\currentversion\run",
+        r"software\microsoft\windows\currentversion\runonce",
+        r"software\policies",
+    ];
+    let subtree = |child: &str, parent: &str| {
+        child == parent
+            || child
+                .strip_prefix(parent)
+                .is_some_and(|s| s.starts_with('\\'))
+    };
+    if PROTECTED
+        .iter()
+        .any(|p| subtree(&path, p) || (recursive && subtree(p, &path)))
+    {
+        Risk::Blocked
+    } else {
+        Risk::Safe
+    }
+}
 fn classify_file_str(input: &str) -> Risk {
     let expanded = expand_env(input);
     if has_parent_dir(&expanded) {
@@ -465,6 +513,45 @@ mod tests {
             probe.status.success() && stdout.contains("redirected-temp-policy-checked"),
             "probe did not pass: {stdout}\n{}",
             String::from_utf8_lossy(&probe.stderr)
+        );
+    }
+
+    #[test]
+    fn recursive_privacy_preview_refuses_protected_descendants_and_whole_keys() {
+        use EditorHive::*;
+        for hive in [Hkcu, Hklm] {
+            for root in [
+                r"Software",
+                r"Software\Microsoft\Windows NT",
+                r"SOFTWARE\Classes",
+                r"Software\Microsoft\Windows\CurrentVersion",
+            ] {
+                assert_eq!(
+                    privacy_registry_scope(hive, root, true, false),
+                    Risk::Blocked
+                );
+            }
+            assert_eq!(
+                privacy_registry_scope(hive, r"Software\Vendor", false, true),
+                Risk::Blocked
+            );
+            assert_eq!(
+                privacy_registry_scope(hive, r"Software\Classes\CLSID\A", false, false),
+                Risk::Blocked
+            );
+            assert_eq!(
+                privacy_registry_scope(hive, r"Software\Classes\CLSIDBackups", true, false),
+                Risk::Safe
+            );
+        }
+        assert_eq!(
+            privacy_registry_scope(
+                Hkcu,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs",
+                true,
+                false
+            ),
+            Risk::Safe
         );
     }
 

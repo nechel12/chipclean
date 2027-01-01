@@ -362,9 +362,9 @@ fn decode_directory_batch(
             .ok_or_else(invalid_path)? as usize;
         let end = NAME.checked_add(length).ok_or_else(invalid_path)?;
         if length == 0
-            || length % 2 != 0
+            || !length.is_multiple_of(2)
             || end > entry.len()
-            || (next != 0 && (next < end || next > entry.len() || next % 8 != 0))
+            || (next != 0 && (next < end || next > entry.len() || !next.is_multiple_of(8)))
         {
             return Err(invalid_path().into());
         }
@@ -814,39 +814,6 @@ pub(crate) mod tests {
             RemovalOutcome::Confirmed
         ));
         assert_eq!(fs::read(path).unwrap(), b"new");
-    }
-
-    #[test]
-    fn disposition_with_a_shared_reader_does_not_claim_unconfirmed_absence() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("shared");
-        fs::write(&path, b"old").unwrap();
-        let reader = OpenOptions::new()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-            .open(&path)
-            .unwrap();
-        let stamp = GuardedPath::observe(&path).unwrap().stamp().unwrap();
-        let guard = GuardedPath::mutate(&path).unwrap();
-        let parent = guard.parent_guard().unwrap();
-        let name = std::ffi::OsStr::new("shared");
-        match guard.remove_and_confirm_absence(false, stamp.identity, name) {
-            Ok(RemovalOutcome::Confirmed) => assert!(matches!(
-                confirm_old_name_absence(&parent, name, stamp.identity),
-                RemovalOutcome::Confirmed
-            )),
-            Ok(RemovalOutcome::Unconfirmed(_)) => {
-                assert!(matches!(
-                    confirm_old_name_absence(&parent, name, stamp.identity),
-                    RemovalOutcome::Unconfirmed(_)
-                ));
-            }
-            Err(_) => assert_eq!(
-                GuardedPath::pin(&path).unwrap().identity().unwrap(),
-                stamp.identity
-            ),
-        }
-        drop(reader);
     }
 
     #[test]

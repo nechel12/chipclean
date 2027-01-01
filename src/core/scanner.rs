@@ -224,12 +224,10 @@ pub(crate) fn collect_plan(
             }
         }
         if matches!(target, ScanTarget::ChipCleanQuarantine) {
-            let stats = crate::core::quarantine::stats();
-            plan.outcome.errors = plan
-                .outcome
-                .errors
-                .saturating_add(stats.errors)
-                .saturating_add(u64::from(stats.files > 0 || stats.bytes > 0));
+            // Legacy bulk quarantine purge is disabled. Do not enumerate
+            // unapproved recovery folders merely to show a misleading total.
+            plan.outcome.errors = plan.outcome.errors.saturating_add(1);
+            plan.warnings.push(crate::i18n::tr("Карантин не сканируется в общей очистке: требуется отдельный проверенный режим. Файлы и записи восстановления сохранены.","Quarantine is unavailable in general cleanup: it requires a separate verified mode. Recovery files and records are preserved.").to_owned());
         }
     }
     let stats = walk_category_files(
@@ -258,7 +256,7 @@ pub(crate) fn collect_plan(
         ));
     }
     plan.outcome.errors = plan.outcome.errors.saturating_add(stats.errors);
-    plan.warnings = stats.warnings;
+    plan.warnings.extend(stats.warnings);
     Ok(plan)
 }
 
@@ -463,6 +461,27 @@ mod tests {
         let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
         assert!(is_older_than(Some(old), 7));
         assert!(!is_older_than(Some(old), 30));
+    }
+
+    #[test]
+    fn disabled_quarantine_plan_never_claims_an_available_total() {
+        let category = crate::core::catalog::catalog()
+            .into_iter()
+            .find(|category| category.id == CategoryId::Quarantine)
+            .unwrap();
+        let plan = collect_plan(
+            &category,
+            7,
+            None,
+            &AtomicBool::new(false),
+            &mut PlanBudget::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome.files, 0);
+        assert_eq!(plan.outcome.bytes, 0);
+        assert_eq!(plan.outcome.errors, 1);
+        assert!(plan.files.is_empty() && plan.recycle_bin.is_none() && !plan.warnings.is_empty());
     }
 
     #[test]
