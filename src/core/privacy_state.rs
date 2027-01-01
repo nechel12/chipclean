@@ -68,7 +68,7 @@ impl PrivacyState {
         let targets = privacy::personal_targets();
         let selected = targets
             .iter()
-            .filter(|target| target.default_enabled)
+            .filter(|target| target.default_enabled && target.supports_cleanup())
             .map(|target| target.id.clone())
             .collect();
         Self {
@@ -230,13 +230,14 @@ impl PrivacyState {
         if self.is_scanning() || self.is_cleaning() {
             return;
         }
-        if self
+        if let Some(reason) = self
             .targets
             .iter()
-            .any(|t| t.id == id && !t.supports_cleanup())
+            .find(|t| t.id == id)
+            .and_then(DataTarget::read_only_reason)
         {
             self.message = Some(Message {
-                text: privacy::FIREFOX_MANUAL.into(),
+                text: reason.into(),
                 is_error: false,
             });
             return;

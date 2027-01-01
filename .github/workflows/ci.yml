@@ -37,6 +37,13 @@ jobs:
           path: ~/.cargo/registry/cache
           key: windows-crate-archives-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: windows-crate-archives-v1-
+      - name: Fetch all locked Windows packages for the offline notice check
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Preflight Windows notices before compiling
+        id: notices
+        if: inputs.source_sha == ''
+        run: python -I tools/build_notices.py --root . --check --diagnostic-dir (Join-Path $env:RUNNER_TEMP 'chipclean-notice-diagnostics')
+
       - name: Install lint components
         run: rustup component add rustfmt clippy
       - name: Format
@@ -47,8 +54,6 @@ jobs:
         run: cargo test --locked
       - name: Build Windows x64
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
-      - name: Fetch all locked Windows packages for the offline notice check
-        run: cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Check out release packaging policy
         if: inputs.source_sha != ''
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,15 +62,24 @@ jobs:
           path: release-policy
           persist-credentials: false
       - name: Verify native Windows dependency notices and package the exact build
+        id: packaging
         shell: pwsh
         env:
           SIGNED_SOURCE: ${{ inputs.source_sha }}
         run: |
           $tools = if ($env:SIGNED_SOURCE) { Join-Path $env:GITHUB_WORKSPACE 'release-policy/tools' } else { Join-Path $env:GITHUB_WORKSPACE 'tools' }
-          python -I (Join-Path $tools 'build_notices.py') --root $env:GITHUB_WORKSPACE --check
+          python -I (Join-Path $tools 'build_notices.py') --root $env:GITHUB_WORKSPACE --check --diagnostic-dir (Join-Path $env:RUNNER_TEMP 'chipclean-notice-diagnostics')
           if ($LASTEXITCODE -ne 0) { throw 'Windows notice verification failed' }
           python -I (Join-Path $tools 'package_windows.py') build target/x86_64-pc-windows-msvc/release/chipclean.exe LICENSE THIRD_PARTY_NOTICES.txt artifacts
           if ($LASTEXITCODE -ne 0) { throw 'Windows package verification failed' }
+      - name: Retain the native notice candidate on mismatch
+        if: failure() && (steps.notices.outcome == 'failure' || steps.packaging.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-notice-diagnostics
+          path: ${{ runner.temp }}/chipclean-notice-diagnostics
+          if-no-files-found: warn
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chipclean-windows-x64

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import difflib
 import hashlib
 import io
 import json
@@ -289,11 +290,46 @@ def render(root, cache, packages):
         parts.extend(["="*72, digest, "", content])
     return "\n".join(parts).encode("utf-8")
 
+def mismatch_diagnostics(directory, generated, committed, tree, root):
+    """Keep the exact verified candidate and evidence without accepting a stale notice."""
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory/"native-generated-notices.txt").write_bytes(generated)
+    (directory/"cargo-tree-windows.txt").write_bytes(tree.encode("utf-8"))
+    lock = (root/"Cargo.lock").read_bytes()
+    package_rows = checked_graph(tree)
+    report = {
+        "target": TARGET,
+        "lock_sha256": sha(lock),
+        "lock_bytes": len(lock),
+        "lock_crlf_count": lock.count(b"\r\n"),
+        "committed_sha256": sha(committed) if committed is not None else None,
+        "generated_sha256": sha(generated),
+        "committed_bytes": len(committed) if committed is not None else None,
+        "generated_bytes": len(generated),
+        "resolved_package_versions": package_rows,
+        "python_version": sys.version.split()[0],
+        "cargo_version": subprocess.check_output(["cargo", "--version"], cwd=root).decode().strip(),
+    }
+    (directory/"notice-diagnostic.json").write_bytes((json.dumps(report, indent=2, ensure_ascii=False)+"\n").encode())
+    if committed is not None:
+        delta = list(difflib.unified_diff(
+            committed.decode("utf-8").splitlines(keepends=True),
+            generated.decode("utf-8").splitlines(keepends=True),
+            fromfile="committed", tofile="native-generated",
+        ))
+        (directory/"native-notices.diff").write_bytes("".join(delta).encode("utf-8"))
+        print(f"Native notice diagnostic: {len(package_rows)} external package versions; lock SHA-256 {report['lock_sha256']}")
+        if delta:
+            print("Notice difference (first 80 lines; full diff is retained):")
+            print("".join(delta[:80]), end="")
+
+
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--check", action="store_true", help="compare rather than overwrite")
     cli.add_argument("--output", type=Path, default=Path("THIRD_PARTY_NOTICES.txt"))
     cli.add_argument("--root", type=Path, help="source checkout to verify (defaults to this repository)")
+    cli.add_argument("--diagnostic-dir", type=Path, help="retain the exact candidate and graph on a check mismatch")
     args = cli.parse_args(argv)
     root = args.root.resolve() if args.root else Path(__file__).resolve().parents[1]
     out = args.output if args.output.is_absolute() else root/args.output
@@ -302,8 +338,11 @@ def main(argv=None):
     cache = Path(os.environ.get("CARGO_HOME") or Path.home()/".cargo")/"registry/cache"
     result = render(root, cache, checked_graph(tree))
     if args.check:
-        if not out.is_file() or out.read_bytes() != result:
-            current = sha(out.read_bytes()) if out.is_file() else "missing"
+        committed = out.read_bytes() if out.is_file() else None
+        if committed != result:
+            if args.diagnostic_dir is not None:
+                mismatch_diagnostics(args.diagnostic_dir, result, committed, tree, root)
+            current = sha(committed) if committed is not None else "missing"
             raise ValueError(f"notices are stale or absent: {out.name} (committed {current}, generated {sha(result)})")
     else:
         out.write_bytes(result)

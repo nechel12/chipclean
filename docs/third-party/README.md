@@ -11,7 +11,7 @@ python tools/build_notices.py --check
 python tools/test_build_notices.py
 ```
 
-Generate and check it on the **native Windows x64 release runner** before distribution. A cross-target run is useful but does not replace checking the actual release host. A change to Cargo.lock, bundled fonts, SQLite configuration, a crate's license or its source revision needs a fresh review. For a source change, commit the reviewed generated notice with the new lock. Keep ChipClean's own [Apache license](../../LICENSE) with the distributed program as well; this notice does not replace it.
+Generate and check it on the **native Windows x64 release runner** before distribution. A normal CI run checks before compiling, and every packaging run checks again afterwards. A mismatch fails CI and retains the exact generated candidate, resolved graph, file hashes and unified diff in a separate `windows-notice-diagnostics` artifact. Review those differences; do not approve a new hash alone. A cross-target run is useful but does not replace checking the actual release host. A change to Cargo.lock, bundled fonts, SQLite configuration, a crate's license or its source revision needs a fresh review. For a source change, commit the reviewed generated notice with the new lock. Keep ChipClean's own [Apache license](../../LICENSE) with the distributed program as well; this notice does not replace it.
 
 ## Where the texts come from
 

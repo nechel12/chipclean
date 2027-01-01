@@ -33,10 +33,21 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
                 group_header(ui, group, &targets, state);
                 for target in targets.iter().filter(|target| target.group == group) {
                     let scan = state.scans.get(&target.id);
-                    if !target.supports_cleanup() {
-                        ui.label(egui::RichText::new(&target.title).font(font_semibold(11.5)));
-                        ui.label(crate::core::privacy::FIREFOX_MANUAL);
-                        if let Some(scan)=scan {if scan.errors==0 {ui.label(format!("Посещений по данным завершённой проверки: {}",scan.history));} else {ui.label("Закройте Firefox и повторите проверку, чтобы получить число посещений.");}}
+                    if let Some(reason) = target.read_only_reason() {
+                        ui.label(RichText::new(&target.title).font(font_semibold(11.5)));
+                        ui.label(reason);
+                        if let Some(scan) = scan {
+                            let text = if scan.errors > 0 {
+                                "Проверка неполная. Проверьте права доступа; для истории Firefox закройте браузер и повторите.".to_owned()
+                            } else if scan.blocked_count > 0 {
+                                format!("Проверка неполная: защищённые разделы или пути пропущены ({}).", scan.blocked_count)
+                            } else if !target.registry.is_empty() {
+                                format!("Найдено записей реестра: {}", scan.registry)
+                            } else {
+                                format!("Посещений по данным завершённой проверки: {}",scan.history)
+                            };
+                            ui.label(text);
+                        }
                     } else if target_row(ui, target, scan, state.is_selected(target)) {
                         state.toggle(&target.id);
                     }
@@ -78,7 +89,7 @@ fn info_card(ui: &mut Ui) {
                     );
                     ui.label(
                         RichText::new(
-                            "История браузеров, списки файлов, недавние документы и кэш уведомлений. История Firefox доступна здесь только для проверки. Удаление личных данных необратимо; браузеры лучше закрыть.",
+                            "История браузеров, списки файлов, недавние документы и кэш уведомлений. История Firefox и история в реестре доступны только для проверки. Удаление личных данных необратимо; браузеры лучше закрыть.",
                         )
                         .font(font(10.0))
                         .color(TEXT_MUTED),

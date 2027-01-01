@@ -1,6 +1,8 @@
 import hashlib
 import importlib.util
 import io
+import json
+from unittest.mock import patch
 from pathlib import Path
 import tarfile
 import tempfile
@@ -74,6 +76,31 @@ class Notices(unittest.TestCase):
             for upd in [{"git_blob":"0"*40},{"sha256":"0"*64},{"local":"../source"}]:
                 with self.assertRaises(ValueError):
                     n.supplement({**s,**upd},root)
+
+    def test_cross_platform_license_newlines_are_canonical(self):
+        forms = [b"Text\nLine\n", b"Text\r\nLine\r\n", b"Text\rLine\r",
+                 b"\xef\xbb\xbfText\r\nLine"]
+        self.assertEqual({n.text_file(f, "fixture") for f in forms}, {"Text\nLine\n"})
+        self.assertEqual(len({n.sha(n.text_file(f, "fixture").encode()) for f in forms}), 1)
+
+    def test_notice_mismatch_retains_exact_candidate_and_graph(self):
+        tree = ("chipclean v0.1.0 (/fixture)|\nepaint_default_fonts v0.36.2|\n"
+                "egui-phosphor v0.14.0|default,regular\nlibsqlite3-sys v0.41.0|bundled,cc\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/"Cargo.lock").write_bytes(b"fixture\n")
+            diagnostics = root/"diagnostics"
+            with patch.object(n.subprocess, "check_output", return_value=b"cargo fixture 1.95.0\n"):
+                n.mismatch_diagnostics(diagnostics, b"native\n", b"committed\n", tree, root)
+            self.assertEqual((diagnostics/"native-generated-notices.txt").read_bytes(), b"native\n")
+            self.assertEqual((diagnostics/"cargo-tree-windows.txt").read_bytes(), tree.encode())
+            report = json.loads((diagnostics/"notice-diagnostic.json").read_bytes())
+            self.assertEqual(report["generated_sha256"], n.sha(b"native\n"))
+            self.assertEqual(report["lock_sha256"], n.sha(b"fixture\n"))
+            self.assertEqual(len(report["resolved_package_versions"]), 3)
+            diff = (diagnostics/"native-notices.diff").read_text()
+            self.assertIn("-committed", diff)
+            self.assertIn("+native", diff)
 
     def test_invalid_font_or_binary_notice_fails(self):
         with self.assertRaises(ValueError):
