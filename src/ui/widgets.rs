@@ -9,6 +9,7 @@ use crate::{
         model::{CleanupCategory, Group, Risk},
         scanner::ScanOutcome,
     },
+    i18n::tr,
     theme::*,
     ui::format,
 };
@@ -151,15 +152,16 @@ pub fn category_row(
         );
     }
 
-    let tooltip = format!(
+    let tooltip = crate::trf!(
         "{}\n{}\n{}\nПрава администратора: {}",
+        "{}\n{}\n{}\nAdministrator rights: {}",
         category.title,
         category.summary,
         risk_label(category.risk),
         if category.requires_admin {
-            "да"
+            tr("да", "Yes")
         } else {
-            "нет"
+            tr("нет", "No")
         }
     );
 
@@ -285,37 +287,10 @@ pub fn selectable_row(
 }
 
 pub fn confirmation_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> bool {
-    let (rect, mut response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
-
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), SURFACE_2);
-    }
-
-    draw_checkbox(
-        ui,
-        rect.left_center() + Vec2::new(12.0, 0.0),
-        *checked,
-        false,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(32.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        font(10.5),
-        if *checked { TEXT } else { TEXT_MUTED },
-    );
-
-    let changed = response.clicked();
-    if changed {
-        *checked = !*checked;
-        response.mark_changed();
-    }
-
-    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *checked, label));
-    focus_ring(ui, &response, rect, 7);
-    changed
+    // Let egui wrap the full warning and expose the checked state to
+    // accessibility tools instead of painting a single line of text.
+    let response = ui.checkbox(checked, RichText::new(label).font(font(10.5)));
+    response.changed()
 }
 
 pub fn primary_button(ui: &mut Ui, label: &str, icon: &str, enabled: bool) -> Response {
@@ -548,9 +523,9 @@ pub fn group_color(group: Group) -> Color32 {
 
 pub fn risk_label(risk: Risk) -> &'static str {
     match risk {
-        Risk::Safe => "Безопасно",
-        Risk::Caution => "Осторожно",
-        Risk::Advanced => "Расширенно",
+        Risk::Safe => tr("Низкий риск", "Low risk"),
+        Risk::Caution => tr("Осторожно", "Caution"),
+        Risk::Advanced => tr("Расширенно", "Advanced"),
     }
 }
 

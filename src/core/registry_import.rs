@@ -1,12 +1,17 @@
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde_json::json;
-use windows_registry::Type;
+use windows::Win32::{
+    Foundation::ERROR_SUCCESS,
+    System::Registry::{HKEY, REG_VALUE_TYPE, RegSetValueExW},
+};
+use windows::core::PCWSTR;
 
 use crate::{
     config,
@@ -14,9 +19,7 @@ use crate::{
         hash,
         journal::Journal,
         reg_file,
-        registry_editor::{
-            self, EditorHive, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD, REG_SZ,
-        },
+        registry_editor::{self, EditorHive, REG_BINARY, REG_DWORD, REG_SZ, RegistryView},
     },
 };
 
@@ -25,20 +28,11 @@ const MAX_KEYS: usize = 200_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportData {
-    /// A REG_SZ or REG_EXPAND_SZ value.
-    Text {
-        ty: u32,
-        text: String,
-    },
-    MultiString(Vec<String>),
-    Dword(u32),
-    Qword(u64),
-    /// REG_BINARY and every type without a dedicated representation.
+    /// Complete typed bytes, not a UI preview.
     Bytes {
         ty: u32,
         bytes: Vec<u8>,
     },
-    /// A `"name"=-` line: the value must be deleted.
     Delete,
 }
 
@@ -65,6 +59,8 @@ pub struct ImportPreview {
     pub size: u64,
     pub encoding: &'static str,
     pub hash: hash::Sha256Digest,
+    pub view: RegistryView,
+    pub provenance: Option<RegistryView>,
     pub keys: Vec<ImportKey>,
     pub value_count: usize,
     pub skipped_keys: usize,
@@ -93,14 +89,37 @@ impl ImportPreview {
 #[derive(Debug, Default)]
 pub struct ImportReport {
     pub backups: usize,
+    pub backup_paths: Vec<PathBuf>,
     pub applied_values: usize,
     pub deleted_values: usize,
     pub deleted_keys: usize,
 }
 
+/// A preview or restore must read only an ordinary file on an explicit local
+/// volume. The guard pins all components and the leaf until reading ends.
+pub(crate) fn pin_local_file(path: &Path) -> Result<crate::core::path_guard::GuardedPath> {
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+    let prefixes = crate::core::path_guard::checked_prefixes(path)?;
+    let root = prefixes
+        .first()
+        .context("не удалось определить локальный диск")?;
+    let wide = crate::win::wide_os(root.as_os_str());
+    // DRIVE_REMOVABLE, DRIVE_FIXED or DRIVE_CDROM. Reject network mappings.
+    if !matches!(unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) }, 2 | 3 | 5) {
+        bail!(".reg-файл должен находиться на локальном диске");
+    }
+    let pinned = crate::core::path_guard::GuardedPath::pin(path)?;
+    if !pinned.metadata()?.is_file() {
+        bail!("Выбранный путь не является файлом");
+    }
+    Ok(pinned)
+}
+
 pub fn preview(path: &Path) -> Result<ImportPreview> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    let pinned = pin_local_file(path)
+        .with_context(|| format!("не удалось безопасно открыть {}", path.display()))?;
+    let metadata = pinned.metadata()?;
     if !metadata.is_file() {
         bail!("Выбранный путь не является файлом");
     }
@@ -111,8 +130,14 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
         );
     }
 
-    let bytes =
-        fs::read(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .with_context(|| format!("не удалось прочитать {}", path.display()))?
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES || bytes.len() as u64 != metadata.len() {
+        bail!("размер файла изменился или превышает лимит");
+    }
     let encoding = if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         "UTF-16"
     } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -120,14 +145,27 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
     } else {
         "UTF-8/ANSI"
     };
-    let text = reg_file::decode_text(&bytes);
+    let text = reg_file::decode_text_checked(&bytes)?;
+    let provenance = parse_view_provenance(&text)?;
+    let view = provenance.unwrap_or_else(|| registry_editor::current_view().concrete());
+    if !text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with(';'))
+        .is_some_and(|line| {
+            line.eq_ignore_ascii_case("Windows Registry Editor Version 5.00")
+                || line.eq_ignore_ascii_case("REGEDIT4")
+        })
+    {
+        bail!("файл не содержит корректного заголовка .reg");
+    }
 
     let mut keys: Vec<ImportKey> = Vec::new();
     let mut value_count = 0_usize;
     let mut skipped_keys = 0_usize;
     let mut skipped_values = 0_usize;
 
-    for line in logical_lines(&text) {
+    for line in logical_lines(&text)? {
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with(';') {
             continue;
@@ -158,6 +196,10 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
                     "Файл затрагивает больше {MAX_KEYS} разделов; импорт через интерфейс ограничен"
                 );
             }
+            if (delete && path.is_empty()) || path.contains(['\0', '\r', '\n', ']']) {
+                skipped_keys += 1;
+                continue;
+            }
             keys.push(ImportKey {
                 hive,
                 path,
@@ -179,7 +221,7 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
             }
             Err(err) => {
                 skipped_values += 1;
-                tracing::warn!(%err, line, "skipped malformed .reg value");
+                tracing::warn!(%err, "skipped malformed .reg value");
             }
         }
     }
@@ -202,6 +244,8 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
         size: metadata.len(),
         encoding,
         hash: hash::sha256_bytes(&bytes),
+        view,
+        provenance,
         keys,
         value_count,
         skipped_keys,
@@ -210,58 +254,103 @@ pub fn preview(path: &Path) -> Result<ImportPreview> {
     })
 }
 
-/// Joins physical lines that belong to one `.reg` value: quoted strings may
-/// contain real newlines, and long `hex` values use a trailing backslash.
-fn logical_lines(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut pending: Option<String> = None;
+fn parse_view_provenance(text: &str) -> Result<Option<RegistryView>> {
+    let mut found = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            break;
+        }
+        let Some(value) = line.strip_prefix(crate::core::registry_export::VIEW_PREFIX) else {
+            continue;
+        };
+        let view = match value {
+            "wow32" => RegistryView::Wow32,
+            "wow64" => RegistryView::Wow64,
+            _ => bail!("неизвестное представление реестра в .reg"),
+        };
+        if found.replace(view).is_some() {
+            bail!("файл содержит несколько указаний представления реестра");
+        }
+    }
+    Ok(found)
+}
 
+/// Keep explicit continuation state so a large hex payload is processed
+/// once rather than re-scanning the accumulated buffer for every line.
+fn logical_lines(text: &str) -> Result<Vec<String>> {
+    enum Pending {
+        Hex(String),
+        Quoted(String),
+    }
+    let mut lines = Vec::new();
+    let mut pending = None;
     for raw in text.lines() {
         let line = raw.trim_end_matches('\r');
-
-        if let Some(mut buffer) = pending.take() {
-            if is_hex_value(&buffer) {
-                let part = line.trim_start();
+        match pending.take() {
+            Some(Pending::Hex(mut buffer)) => {
+                let part = line.trim();
                 let continued = part.ends_with('\\');
-                buffer.push_str(part.strip_suffix('\\').unwrap_or(part));
+                let part = part.strip_suffix('\\').unwrap_or(part);
+                if part.is_empty() || part.starts_with(['[', ';', '"', '@']) {
+                    bail!("некорректное продолжение hex");
+                }
+                buffer.push_str(part);
                 if continued {
-                    pending = Some(buffer);
+                    pending = Some(Pending::Hex(buffer));
                 } else {
                     lines.push(buffer);
                 }
-            } else {
+                continue;
+            }
+            Some(Pending::Quoted(mut buffer)) => {
                 buffer.push_str("\r\n");
                 buffer.push_str(line);
-                if quoted_value_closed(&buffer) {
+                if contains_unescaped_quote(line) {
                     lines.push(buffer);
                 } else {
-                    pending = Some(buffer);
+                    pending = Some(Pending::Quoted(buffer));
                 }
+                continue;
             }
-            continue;
+            None => {}
         }
-
         let line = line.trim();
-        if line.is_empty() || line.starts_with(';') || line.starts_with('[') {
-            if !line.is_empty() {
-                lines.push(line.to_owned());
-            }
+        if line.is_empty() {
             continue;
         }
+        if let Some((_, data)) = split_name_data(line) {
+            if data.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("hex")) && line.ends_with('\\')
+            {
+                pending = Some(Pending::Hex(line.strip_suffix('\\').unwrap().to_owned()));
+                continue;
+            }
+            if let Some(rest) = data.strip_prefix('"')
+                && !contains_unescaped_quote(rest)
+            {
+                pending = Some(Pending::Quoted(line.to_owned()));
+                continue;
+            }
+        }
+        lines.push(line.to_owned());
+    }
+    if pending.is_some() {
+        bail!("файл закончился внутри незавершённого значения .reg");
+    }
+    Ok(lines)
+}
 
-        if is_hex_value(line) && line.ends_with('\\') {
-            pending = Some(line.trim_end_matches('\\').to_owned());
-        } else if value_data_starts_with_quote(line) && !quoted_value_closed(line) {
-            pending = Some(line.to_owned());
-        } else {
-            lines.push(line.to_owned());
+fn contains_unescaped_quote(text: &str) -> bool {
+    let mut escaped = false;
+    for ch in text.chars() {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return true;
         }
     }
-
-    if let Some(buffer) = pending {
-        lines.push(buffer);
-    }
-    lines
+    false
 }
 
 fn split_name_data(line: &str) -> Option<(String, &str)> {
@@ -292,129 +381,85 @@ fn split_name_data(line: &str) -> Option<(String, &str)> {
     Some((name, data))
 }
 
+pub(crate) fn value_delete_line(line: &str) -> bool {
+    split_name_data(line).is_some_and(|(_, data)| data == "-")
+}
+
 fn parse_value_line(line: &str) -> Result<ImportValue> {
     let (name, data) =
         split_name_data(line).ok_or_else(|| anyhow!("не удалось разобрать имя значения"))?;
+    crate::core::registry_export::check_value_name(&name)?;
+    if name.contains(['\0', '\r', '\n']) {
+        bail!("недопустимое имя значения .reg");
+    }
     let data = data.trim();
-    let lower = data.to_ascii_lowercase();
+    if data == "-" {
+        return Ok(ImportValue {
+            name,
+            ty: 0,
+            preview: "(удалить значение)".to_owned(),
+            data: ImportData::Delete,
+        });
+    }
 
-    let (ty, data, preview) = if data == "-" {
-        (0, ImportData::Delete, "(удалить значение)".to_owned())
-    } else if data.starts_with('"') {
+    let (ty, bytes) = if data.starts_with('"') {
         let text = parse_quoted_string(data)?;
-        let preview = preview_text(&text);
-        (REG_SZ, ImportData::Text { ty: REG_SZ, text }, preview)
-    } else if let Some(hex) = lower.strip_prefix("dword:") {
-        let number = u32::from_str_radix(hex.trim(), 16).context("неверный DWORD")?;
-        (REG_DWORD, ImportData::Dword(number), number.to_string())
-    } else if lower.starts_with("hex:") {
-        let bytes = parse_hex(&data[4..])?;
-        let preview = preview_bytes(&bytes);
-        (
-            REG_BINARY,
-            ImportData::Bytes {
-                ty: REG_BINARY,
-                bytes,
-            },
-            preview,
-        )
-    } else if lower.starts_with("hex(") {
+        let bytes = text
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        (REG_SZ, bytes)
+    } else if data
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("dword:"))
+    {
+        let value = u32::from_str_radix(data[6..].trim(), 16).context("неверный DWORD")?;
+        (REG_DWORD, value.to_le_bytes().to_vec())
+    } else if data
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("hex:"))
+    {
+        (REG_BINARY, parse_hex(&data[4..])?)
+    } else if data
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("hex("))
+    {
         let rest = &data[4..];
         let end = rest
             .find(')')
             .ok_or_else(|| anyhow!("не закрыта скобка в типе hex(...)"))?;
-        let type_code = u32::from_str_radix(rest[..end].trim(), 16)
-            .with_context(|| format!("неверный тип hex({})", &rest[..end]))?;
+        let type_code =
+            u32::from_str_radix(rest[..end].trim(), 16).context("неверный тип hex(...)")?;
         let data_part = rest[end + 1..]
             .strip_prefix(':')
             .ok_or_else(|| anyhow!("после hex(...) ожидается ':'"))?;
-        let bytes = parse_hex(data_part)?;
-        decode_hex_value(type_code, bytes)?
+        (type_code, parse_hex(data_part)?)
     } else {
         bail!("неподдерживаемый формат значения");
     };
-
+    crate::core::registry_export::validate_raw_value(ty, &bytes)?;
+    let preview = match ty {
+        1 | 2 | 7 => {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            let text = String::from_utf16_lossy(&units);
+            preview_text(text.trim_end_matches('\0').replace('\0', " ").as_str())
+        }
+        4 => u32::from_le_bytes(bytes.as_slice().try_into().unwrap()).to_string(),
+        11 => u64::from_le_bytes(bytes.as_slice().try_into().unwrap()).to_string(),
+        _ => preview_bytes(&bytes),
+    };
     Ok(ImportValue {
         name,
         ty,
         preview,
-        data,
+        data: ImportData::Bytes { ty, bytes },
     })
-}
-
-fn decode_hex_value(type_code: u32, bytes: Vec<u8>) -> Result<(u32, ImportData, String)> {
-    match type_code {
-        REG_SZ => {
-            let text = decode_utf16(&bytes)?;
-            Ok((
-                REG_SZ,
-                ImportData::Text {
-                    ty: REG_SZ,
-                    text: text.clone(),
-                },
-                preview_text(&text),
-            ))
-        }
-        REG_EXPAND_SZ => {
-            let text = decode_utf16(&bytes)?;
-            Ok((
-                REG_EXPAND_SZ,
-                ImportData::Text {
-                    ty: REG_EXPAND_SZ,
-                    text: text.clone(),
-                },
-                preview_text(&text),
-            ))
-        }
-        REG_MULTI_SZ => {
-            let parts = decode_multi_string(&bytes)?;
-            let preview = preview_text(&parts.join("\n"));
-            Ok((REG_MULTI_SZ, ImportData::MultiString(parts), preview))
-        }
-        REG_BINARY => Ok((
-            REG_BINARY,
-            ImportData::Bytes {
-                ty: REG_BINARY,
-                bytes: bytes.clone(),
-            },
-            preview_bytes(&bytes),
-        )),
-        REG_DWORD => {
-            let number = u32::from_le_bytes(padded_array::<4>(&bytes));
-            Ok((REG_DWORD, ImportData::Dword(number), number.to_string()))
-        }
-        5 => {
-            // REG_DWORD_BIG_ENDIAN: keep the original type and byte order.
-            let preview = format!("{} (big-endian)", preview_bytes(&bytes));
-            Ok((
-                5,
-                ImportData::Bytes {
-                    ty: 5,
-                    bytes: bytes.clone(),
-                },
-                preview,
-            ))
-        }
-        REG_QWORD => {
-            let number = u64::from_le_bytes(padded_array::<8>(&bytes));
-            Ok((REG_QWORD, ImportData::Qword(number), number.to_string()))
-        }
-        other => Ok((
-            other,
-            ImportData::Bytes {
-                ty: other,
-                bytes: bytes.clone(),
-            },
-            preview_bytes(&bytes),
-        )),
-    }
-}
-
-fn padded_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut out = [0_u8; N];
-    let len = bytes.len().min(N);
-    out[..len].copy_from_slice(&bytes[..len]);
-    out
 }
 
 fn parse_quoted_string(data: &str) -> Result<String> {
@@ -442,75 +487,19 @@ fn parse_quoted_string(data: &str) -> Result<String> {
 }
 
 fn parse_hex(data: &str) -> Result<Vec<u8>> {
-    let mut digits = String::with_capacity(data.len());
-    for ch in data.chars() {
-        if ch.is_ascii_hexdigit() {
-            digits.push(ch);
-        } else if ch == ',' || ch.is_whitespace() {
-            continue;
-        } else {
-            bail!("некорректный hex-символ `{ch}`");
+    let data = data.trim();
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::with_capacity(data.len() / 3 + 1);
+    for token in data.split(',') {
+        let token = token.trim();
+        if token.len() != 2 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            bail!("некорректный или незавершённый hex-байт");
         }
-    }
-    if !digits.len().is_multiple_of(2) {
-        bail!("hex-значение должно содержать чётное число символов");
-    }
-
-    let mut bytes = Vec::with_capacity(digits.len() / 2);
-    let chars: Vec<char> = digits.chars().collect();
-    for pair in chars.chunks(2) {
-        let pair: String = pair.iter().collect();
-        bytes.push(u8::from_str_radix(&pair, 16).context("некорректный hex")?);
+        bytes.push(u8::from_str_radix(token, 16)?);
     }
     Ok(bytes)
-}
-
-fn decode_utf16(bytes: &[u8]) -> Result<String> {
-    if !bytes.len().is_multiple_of(2) {
-        bail!("UTF-16 значение содержит нечётное число байт");
-    }
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect();
-    let units = trim_trailing_nul(&units);
-    Ok(String::from_utf16_lossy(units))
-}
-
-fn decode_multi_string(bytes: &[u8]) -> Result<Vec<String>> {
-    if !bytes.len().is_multiple_of(2) {
-        bail!("MULTI_SZ значение содержит нечётное число байт");
-    }
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| u16::from_le_bytes(*pair))
-        .collect();
-    let units = trim_trailing_nul(&units);
-
-    let mut parts = Vec::new();
-    let mut start = 0;
-    for (index, unit) in units.iter().enumerate() {
-        if *unit == 0 {
-            parts.push(String::from_utf16_lossy(&units[start..index]));
-            start = index + 1;
-        }
-    }
-    if start < units.len() {
-        parts.push(String::from_utf16_lossy(&units[start..]));
-    }
-    Ok(parts)
-}
-
-fn trim_trailing_nul(units: &[u16]) -> &[u16] {
-    let mut end = units.len();
-    while end > 0 && units[end - 1] == 0 {
-        end -= 1;
-    }
-    &units[..end]
 }
 
 fn preview_text(text: &str) -> String {
@@ -533,43 +522,30 @@ fn preview_bytes(bytes: &[u8]) -> String {
     output
 }
 
-fn is_hex_value(line: &str) -> bool {
-    split_name_data(line)
-        .map(|(_, data)| data.to_ascii_lowercase().starts_with("hex"))
-        .unwrap_or(false)
-}
-
-fn value_data_starts_with_quote(line: &str) -> bool {
-    split_name_data(line)
-        .map(|(_, data)| data.starts_with('"'))
-        .unwrap_or(false)
-}
-
-fn quoted_value_closed(line: &str) -> bool {
-    let Some((_, data)) = split_name_data(line) else {
-        return false;
-    };
-    let Some(rest) = data.strip_prefix('"') else {
-        return false;
-    };
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return true;
-        }
-    }
-    false
-}
-
 pub fn import(preview: &ImportPreview) -> Result<ImportReport> {
     import_at(preview, &config::backups_dir())
 }
 
-fn import_at(preview: &ImportPreview, backups_root: &Path) -> Result<ImportReport> {
+pub(crate) fn import_at(preview: &ImportPreview, backups_root: &Path) -> Result<ImportReport> {
+    registry_editor::with_view(preview.view, || import_at_view(preview, backups_root, true))
+}
+
+/// Restoration must not recreate missing keys with different ACLs.
+pub(crate) fn restore_existing_at(
+    preview: &ImportPreview,
+    backups_root: &Path,
+) -> Result<ImportReport> {
+    registry_editor::with_view(preview.view, || {
+        import_at_view(preview, backups_root, false)
+    })
+}
+
+fn import_at_view(
+    preview: &ImportPreview,
+    backups_root: &Path,
+    allow_create: bool,
+) -> Result<ImportReport> {
+    let _mutation = registry_editor::mutation_guard()?;
     if preview.keys.is_empty() {
         bail!("Предпросмотр не содержит разделов");
     }
@@ -581,49 +557,64 @@ fn import_at(preview: &ImportPreview, backups_root: &Path) -> Result<ImportRepor
         );
     }
 
+    if preview.keys.iter().any(|key| key.delete) {
+        bail!(
+            "Импорт с удалением целых разделов отключён: нельзя гарантировать восстановление прав доступа."
+        );
+    }
+    // Pin the file and every ancestor before reading or hashing. A reparse
+    // path or concurrent writer cannot retarget the elevated import.
+    let pinned = pin_local_file(&preview.path)?;
+    let metadata = pinned.metadata()?;
+    if !metadata.is_file() || metadata.len() != preview.size || metadata.len() > MAX_FILE_BYTES {
+        bail!("Размер файла изменился после предпросмотра; выберите его заново");
+    }
     let current_hash = hash::sha256_file(&preview.path)?;
     if current_hash != preview.hash {
         bail!("Файл изменился после предпросмотра; выберите его заново");
-    }
-    let metadata = fs::metadata(&preview.path)
-        .with_context(|| format!("не удалось прочитать {}", preview.path.display()))?;
-    if metadata.len() != preview.size {
-        bail!("Размер файла изменился после предпросмотра; выберите его заново");
     }
 
     let stamp = crate::core::unique_stamp();
     let safety_dir = backups_root.join(format!("import-{stamp}"));
     let mut report = ImportReport::default();
 
-    // Back up only the top-most existing keys: a full export of a parent
-    // already contains every child that the file may touch.
-    let mut existing: Vec<&ImportKey> = preview
-        .keys
-        .iter()
-        .filter(|key| registry_editor::open_key(key.hive, &key.path).is_ok())
-        .collect();
-    existing.sort_by_key(|key| key.path.to_ascii_lowercase().len());
-    let mut covered: Vec<(EditorHive, String)> = Vec::new();
-    for key in existing {
-        let lower = key.path.to_ascii_lowercase();
-        let is_covered = covered.iter().any(|(hive, path)| {
-            *hive == key.hive
-                && (path.is_empty() || lower == *path || lower.starts_with(&format!("{path}\\")))
-        });
-        if is_covered {
-            continue;
+    // Record the exact prior value (or absence) of each planned operation.
+    // Backups never include unrelated sibling settings.
+    let mut guards = std::collections::BTreeMap::new();
+    for key in &preview.keys {
+        let exists = registry_editor::key_exists_checked(key.hive, &key.path)?;
+        if !exists && !allow_create {
+            bail!(
+                "Раздел {} больше не существует; автоматическое восстановление исходных прав из .reg невозможно.",
+                registry_editor::full_path(key.hive, &key.path)
+            );
         }
-        let contains_child_keys = preview
-            .keys
-            .iter()
-            .any(|other| other.hive == key.hive && !other.path.trim().is_empty());
-        let recurse = !key.path.trim().is_empty() || contains_child_keys;
-        registry_editor::backup_key_to(key.hive, &key.path, &safety_dir, recurse)?;
-        report.backups += 1;
-        covered.push((key.hive, lower));
+        let current = if exists {
+            Some(registry_editor::open_key(key.hive, &key.path)?)
+        } else {
+            None
+        };
+        let mut originals = Vec::new();
+        for value in &key.values {
+            let id = value_identity(key, &value.name);
+            let before = match &current {
+                Some(handle) => registry_editor::checked_value(handle, &value.name)?,
+                None => None,
+            };
+            if guards.insert(id, before.clone()).is_some() {
+                bail!("повторная запись одного значения в .reg; импорт отменён до изменений");
+            }
+            originals.push((value.name.clone(), before));
+        }
+        if !originals.is_empty() {
+            let path =
+                registry_editor::backup_values_to(key.hive, &key.path, &safety_dir, &originals)?;
+            report.backup_paths.push(path);
+            report.backups += 1;
+        }
     }
 
-    if let Err(err) = apply_keys(&preview.keys, &mut report) {
+    if let Err(err) = apply_keys(&preview.keys, &mut report, allow_create, &guards) {
         journal(json!({
             "ts": Utc::now().to_rfc3339(),
             "event": "reg_import_failed",
@@ -661,34 +652,48 @@ fn import_at(preview: &ImportPreview, backups_root: &Path) -> Result<ImportRepor
 /// Applies parsed keys directly through `windows-registry`, preserving every
 /// value type. An error aborts the operation instead of reporting a partial
 /// import as success.
-fn apply_keys(keys: &[ImportKey], report: &mut ImportReport) -> Result<()> {
+type ValueGuards =
+    std::collections::BTreeMap<(String, String, String), Option<windows_registry::Value>>;
+
+fn value_identity(key: &ImportKey, name: &str) -> (String, String, String) {
+    (
+        key.hive.short().to_owned(),
+        key.path.to_lowercase(),
+        name.to_lowercase(),
+    )
+}
+
+fn apply_keys(
+    keys: &[ImportKey],
+    report: &mut ImportReport,
+    allow_create: bool,
+    guards: &ValueGuards,
+) -> Result<()> {
     for key in keys {
         if key.delete {
-            let Some((parent, child)) = registry_editor::split_parent(&key.path) else {
-                bail!("нельзя удалить корневой раздел {}", key.path);
-            };
-            let parent_key = registry_editor::open_key_rw(key.hive, &parent)?;
-            parent_key.remove_tree(&child).with_context(|| {
-                format!(
-                    "не удалось удалить раздел {}\\{}",
-                    key.hive.short(),
-                    key.path
-                )
-            })?;
-            report.deleted_keys += 1;
-            continue;
+            bail!("Удаление целого раздела отключено.");
         }
 
-        let key_value =
-            registry_editor::open_or_create_key(key.hive, &key.path).with_context(|| {
-                format!(
-                    "не удалось открыть раздел {}\\{}",
-                    key.hive.short(),
-                    key.path
-                )
-            })?;
+        let key_value = (if allow_create {
+            registry_editor::open_or_create_key(key.hive, &key.path)
+        } else {
+            registry_editor::open_key_rw(key.hive, &key.path)
+        })
+        .with_context(|| {
+            format!(
+                "не удалось открыть раздел {}\\{}",
+                key.hive.short(),
+                key.path
+            )
+        })?;
 
         for value in &key.values {
+            let expected = guards
+                .get(&value_identity(key, &value.name))
+                .context("нет исходной записи страховой копии")?;
+            if registry_editor::checked_value(&key_value, &value.name)? != *expected {
+                bail!("Значение изменилось после страховой копии; импорт остановлен.");
+            }
             let context = || {
                 format!(
                     "не удалось записать значение {} в {}\\{}",
@@ -698,7 +703,7 @@ fn apply_keys(keys: &[ImportKey], report: &mut ImportReport) -> Result<()> {
                 )
             };
             if matches!(value.data, ImportData::Delete) {
-                if key_value.get_value(&value.name).is_ok() {
+                if expected.is_some() {
                     key_value.remove_value(&value.name).with_context(context)?;
                     report.deleted_values += 1;
                 }
@@ -711,30 +716,35 @@ fn apply_keys(keys: &[ImportKey], report: &mut ImportReport) -> Result<()> {
     Ok(())
 }
 
-fn apply_value(key: &windows_registry::Key, value: &ImportValue) -> Result<()> {
-    match &value.data {
-        ImportData::Text { ty: REG_SZ, text } => key.set_string(&value.name, text)?,
-        ImportData::Text {
-            ty: REG_EXPAND_SZ,
-            text,
-        } => key.set_expand_string(&value.name, text)?,
-        ImportData::Text { ty, .. } => bail!("неподдерживаемый строковый тип {ty}"),
-        ImportData::MultiString(parts) => {
-            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
-            key.set_multi_string(value.name.as_str(), &parts)?;
-        }
-        ImportData::Dword(number) => key.set_u32(&value.name, *number)?,
-        ImportData::Qword(number) => key.set_u64(&value.name, *number)?,
-        ImportData::Bytes { ty, bytes } => {
-            key.set_bytes(&value.name, Type::from(*ty), bytes)?;
-        }
-        ImportData::Delete => {
-            if key.get_value(&value.name).is_ok() {
-                key.remove_value(&value.name)?;
-            }
-        }
+pub(crate) fn apply_raw_value(
+    key: &windows_registry::Key,
+    name: &str,
+    ty: u32,
+    bytes: &[u8],
+) -> Result<()> {
+    crate::core::registry_export::validate_raw_value(ty, bytes)?;
+    crate::core::registry_export::check_value_name(name)?;
+    let name = crate::win::wide(name);
+    let status = unsafe {
+        RegSetValueExW(
+            HKEY(key.as_raw()),
+            PCWSTR(name.as_ptr()),
+            None,
+            REG_VALUE_TYPE(ty),
+            Some(bytes),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        bail!("RegSetValueExW: {}", status.0);
     }
     Ok(())
+}
+
+fn apply_value(key: &windows_registry::Key, value: &ImportValue) -> Result<()> {
+    match &value.data {
+        ImportData::Bytes { ty, bytes } => apply_raw_value(key, &value.name, *ty, bytes),
+        ImportData::Delete => bail!("внутренняя ошибка: удаление не является записью значения"),
+    }
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -818,7 +828,7 @@ mod tests {
         let preview = preview(&path).unwrap();
         let report = import_at(&preview, dir.path()).unwrap();
 
-        assert_eq!(report.backups, 0);
+        assert_eq!(report.backups, 1);
         let key = CURRENT_USER.open(&key_path).unwrap();
         assert_eq!(key.get_string("Value").unwrap(), "imported");
         drop(key);
@@ -978,7 +988,45 @@ mod tests {
     }
 
     #[test]
-    fn deletes_a_key_with_minus() {
+    fn restores_raw_known_and_unknown_types_without_normalization() {
+        let _guard = crate::core::registry_test_guard();
+        let key_path = format!(r"Software\ChipCleanTests\{}", crate::core::unique_stamp());
+        let key = CURRENT_USER.create(&key_path).unwrap();
+        let fixtures: &[(&str, u32, &[u8])] = &[
+            ("None", 0, &[1, 2, 3]),
+            ("BigEndian", 5, &[0x01, 0x02, 0x03, 0x04]),
+            ("ExtraNul", 1, &[0x41, 0, 0, 0, 0, 0]),
+            ("Unpaired", 1, &[0, 0xd8, 0, 0]),
+        ];
+        for (name, ty, bytes) in fixtures {
+            apply_raw_value(&key, name, *ty, bytes).unwrap();
+        }
+        let text = crate::core::registry_export::export_key_text(
+            CURRENT_USER,
+            "HKEY_CURRENT_USER",
+            &key_path,
+            false,
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("typed.reg");
+        fs::write(&path, crate::core::registry_export::encode_reg_file(&text)).unwrap();
+        for (name, _, _) in fixtures {
+            key.set_string(*name, "changed").unwrap();
+        }
+        let plan = preview(&path).unwrap();
+        restore_existing_at(&plan, directory.path()).unwrap();
+        let exact = fixtures.iter().all(|(name, ty, expected)| {
+            let value = key.get_value(*name).unwrap();
+            u32::from(value.ty()) == *ty && value.as_ref() == *expected
+        });
+        drop(key);
+        CURRENT_USER.remove_tree(&key_path).unwrap();
+        assert!(exact);
+    }
+
+    #[test]
+    fn rejects_a_key_delete_without_acl_safe_backup() {
         let _guard = crate::core::registry_test_guard();
 
         let unique = format!(
@@ -1002,9 +1050,11 @@ mod tests {
         .unwrap();
 
         let preview = preview(&path).unwrap();
-        let report = import_at(&preview, dir.path()).unwrap();
-        assert_eq!(report.deleted_keys, 1);
-        assert!(CURRENT_USER.open(&key_path).is_err());
+        assert!(import_at(&preview, dir.path()).is_err());
+        let key = CURRENT_USER.open(&key_path).unwrap();
+        assert_eq!(key.get_string("Gone").unwrap(), "remove me");
+        drop(key);
+        CURRENT_USER.remove_tree(&key_path).unwrap();
     }
 
     #[test]
@@ -1105,9 +1155,39 @@ mod tests {
     }
 
     #[test]
+    fn preserves_every_typed_hex_payload() {
+        for (ty, payload) in [
+            (0, "01,02"),
+            (5, "12,34,00,00"),
+            (1, "41,00,00,00,00,00"),
+            (1, "00,d8,00,00"),
+            (7, "41,00,00,00,00,00,42,00,00,00,00,00"),
+        ] {
+            let parsed = parse_value_line(&format!("\"test\"=hex({ty:x}):{payload}")).unwrap();
+            assert_eq!(
+                parsed.data,
+                ImportData::Bytes {
+                    ty,
+                    bytes: parse_hex(payload).unwrap()
+                }
+            );
+        }
+        assert!(parse_value_line("\"bad\"=hex(4):01,02").is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_continuations_and_utf16() {
+        assert!(logical_lines("\"x\"=hex:01,02,\\\r\n").is_err());
+        assert!(logical_lines("\"x\"=\"unterminated").is_err());
+        assert!(parse_hex("01,").is_err());
+        assert!(parse_hex("0,1").is_err());
+        assert!(reg_file::decode_text_checked(&[0xff, 0xfe, 0x41]).is_err());
+    }
+
+    #[test]
     fn parses_hex_continuations() {
         let line = "\"Value\"=hex:01,02,\\\r\n  03,04";
-        let lines = logical_lines(line);
+        let lines = logical_lines(line).unwrap();
         let value = parse_value_line(&lines[0]).unwrap();
         assert_eq!(
             value.data,

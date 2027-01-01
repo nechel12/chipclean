@@ -5,6 +5,7 @@ use egui_phosphor::regular as ph;
 
 use crate::{
     app::{ChipCleanApp, Page},
+    i18n::tr,
     theme::*,
     ui::{format, widgets},
 };
@@ -25,7 +26,11 @@ pub fn show(app: &mut ChipCleanApp, root: &mut Ui) {
         .show(root, |ui| {
             logo(ui);
             ui.add_space(26.0);
-            ui.label(RichText::new("ИНСТРУМЕНТЫ").font(font(9.0)).color(TEXT_DIM));
+            ui.label(
+                RichText::new(tr("ИНСТРУМЕНТЫ", "TOOLS"))
+                    .font(font(9.0))
+                    .color(TEXT_DIM),
+            );
             ui.add_space(8.0);
 
             let nav_height = (ui.available_height() - 190.0).max(220.0);
@@ -93,7 +98,7 @@ fn logo(ui: &mut Ui) {
                     .color(TEXT),
             );
             ui.label(
-                RichText::new("Windows care")
+                RichText::new(tr("Обслуживание Windows", "Windows care"))
                     .font(font(9.5))
                     .color(TEXT_DIM),
             );
@@ -116,9 +121,9 @@ fn admin_card(ui: &mut Ui, elevated: bool) {
                 );
                 ui.label(
                     RichText::new(if elevated {
-                        "Администратор"
+                        tr("Администратор", "Administrator")
                     } else {
-                        "Ограниченный режим"
+                        tr("Ограниченный режим", "Limited mode")
                     })
                     .font(font(10.0))
                     .color(if elevated { TEXT_MUTED } else { WARNING }),
@@ -140,7 +145,7 @@ fn disk_card(ui: &mut Ui, disk: Option<crate::win::disk::DiskSpace>) {
         .inner_margin(Margin::same(11))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("СИСТЕМНЫЙ ДИСК")
+                RichText::new(tr("СИСТЕМНЫЙ ДИСК", "SYSTEM DRIVE"))
                     .font(font(8.5))
                     .color(TEXT_DIM),
             );
@@ -148,9 +153,13 @@ fn disk_card(ui: &mut Ui, disk: Option<crate::win::disk::DiskSpace>) {
 
             if let Some(disk) = disk {
                 ui.label(
-                    RichText::new(format!("{} свободно", format::bytes(disk.free)))
-                        .font(font_semibold(12.0))
-                        .color(TEXT),
+                    RichText::new(crate::trf!(
+                        "{} свободно",
+                        "{} free",
+                        format::bytes(disk.free)
+                    ))
+                    .font(font_semibold(12.0))
+                    .color(TEXT),
                 );
                 ui.add_space(7.0);
                 widgets::progress(
@@ -165,12 +174,16 @@ fn disk_card(ui: &mut Ui, disk: Option<crate::win::disk::DiskSpace>) {
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("из {}", format::bytes(disk.total)))
+                    RichText::new(crate::trf!("из {}", "of {}", format::bytes(disk.total)))
                         .font(font(9.0))
                         .color(TEXT_DIM),
                 );
             } else {
-                ui.label(RichText::new("нет данных").font(font(10.0)).color(TEXT_DIM));
+                ui.label(
+                    RichText::new(tr("нет данных", "No data"))
+                        .font(font(10.0))
+                        .color(TEXT_DIM),
+                );
             }
         });
 }

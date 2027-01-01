@@ -39,6 +39,8 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
                         if let Some(scan) = scan {
                             let text = if scan.errors > 0 {
                                 "Проверка неполная. Проверьте права доступа; для истории Firefox закройте браузер и повторите.".to_owned()
+                            } else if scan.blocked_count > 0 {
+                                format!("Проверка неполная: защищённые разделы или пути пропущены ({}).", scan.blocked_count)
                             } else if !target.registry.is_empty() {
                                 format!("Найдено записей реестра: {}", scan.registry)
                             } else {

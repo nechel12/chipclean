@@ -1,11 +1,11 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde_json::json;
 use windows_registry::{CLASSES_ROOT, CURRENT_CONFIG, CURRENT_USER, Key, LOCAL_MACHINE, USERS};
@@ -22,6 +22,14 @@ pub enum RegistryView {
 }
 
 impl RegistryView {
+    pub fn concrete(self) -> Self {
+        match self {
+            Self::Native if cfg!(target_pointer_width = "64") => Self::Wow64,
+            Self::Native => Self::Wow32,
+            explicit => explicit,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Native => "Авто",
@@ -31,23 +39,31 @@ impl RegistryView {
     }
 }
 
-static REGISTRY_VIEW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    static REGISTRY_VIEW: std::cell::Cell<RegistryView> = const { std::cell::Cell::new(RegistryView::Native) };
+}
 
 pub fn set_view(view: RegistryView) {
-    let value = match view {
-        RegistryView::Native => 0,
-        RegistryView::Wow32 => 1,
-        RegistryView::Wow64 => 2,
-    };
-    REGISTRY_VIEW.store(value, Ordering::Relaxed);
+    REGISTRY_VIEW.set(view);
 }
 
 pub fn current_view() -> RegistryView {
-    match REGISTRY_VIEW.load(Ordering::Relaxed) {
-        1 => RegistryView::Wow32,
-        2 => RegistryView::Wow64,
-        _ => RegistryView::Native,
+    REGISTRY_VIEW.get()
+}
+
+/// Bind the view for the lifetime of a single worker/operation. Other
+/// threads changing their own UI selection cannot retarget this operation.
+pub fn with_view<T>(view: RegistryView, run: impl FnOnce() -> T) -> T {
+    struct ResetView(RegistryView);
+    impl Drop for ResetView {
+        fn drop(&mut self) {
+            set_view(self.0);
+        }
     }
+    let previous = current_view();
+    set_view(view);
+    let _reset = ResetView(previous);
+    run()
 }
 
 fn export_view() -> crate::core::registry_export::ExportView {
@@ -55,18 +71,6 @@ fn export_view() -> crate::core::registry_export::ExportView {
         RegistryView::Native => crate::core::registry_export::ExportView::Native,
         RegistryView::Wow32 => crate::core::registry_export::ExportView::Wow32,
         RegistryView::Wow64 => crate::core::registry_export::ExportView::Wow64,
-    }
-}
-
-fn apply_view(options: &mut windows_registry::OpenOptions<'_>) {
-    match current_view() {
-        RegistryView::Native => {}
-        RegistryView::Wow32 => {
-            options.wow64_32();
-        }
-        RegistryView::Wow64 => {
-            options.wow64_64();
-        }
     }
 }
 
@@ -134,6 +138,15 @@ pub struct RegValueRow {
     pub ty: u32,
     pub preview: String,
     pub size: usize,
+    digest: crate::core::hash::Sha256Digest,
+}
+
+impl RegValueRow {
+    pub fn matches_raw(&self, value: &windows_registry::Value) -> bool {
+        self.ty == u32::from(value.ty())
+            && self.size == value.len()
+            && self.digest == crate::core::hash::sha256_bytes(value.as_ref())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -151,35 +164,39 @@ pub struct KeyStats {
 }
 
 pub fn open_key(hive: EditorHive, path: &str) -> Result<Key> {
-    let mut options = hive.root().options();
-    options.read();
-    apply_view(&mut options);
-    options
-        .open(path)
+    crate::core::registry_export::open_checked(hive.root(), path, export_view(), false, false)?
         .with_context(|| format!("не удалось открыть {}", full_path(hive, path)))
 }
 
+pub(crate) fn ensure_writable_hive(hive: EditorHive) -> Result<()> {
+    if matches!(hive, EditorHive::Hkcr | EditorHive::Hkcc) {
+        bail!(crate::i18n::tr(
+            "HKCR и HKCC являются псевдонимами; запись и восстановление через них недоступны. Выберите физический раздел.",
+            "HKCR and HKCC are aliases; writing and restoration through them is unavailable. Select a physical key."
+        ));
+    }
+    Ok(())
+}
+
+/// Distinguish absence from ACL/I/O errors during preflight.
+pub(crate) fn key_exists_checked(hive: EditorHive, path: &str) -> Result<bool> {
+    ensure_writable_hive(hive)?;
+    Ok(
+        crate::core::registry_export::open_checked(hive.root(), path, export_view(), false, false)?
+            .is_some(),
+    )
+}
+
 pub(crate) fn open_key_rw(hive: EditorHive, path: &str) -> Result<Key> {
-    let mut options = hive.root().options();
-    options.read().write();
-    apply_view(&mut options);
-    options
-        .open(path)
+    ensure_writable_hive(hive)?;
+    crate::core::registry_export::open_checked(hive.root(), path, export_view(), true, false)?
         .with_context(|| format!("не удалось открыть для записи {}", full_path(hive, path)))
 }
 
-/// Открывает (или создаёт) ключ для записи.
+/// Открывает (или создаёт) ключ для записи, не переходя по ссылкам.
 pub(crate) fn open_or_create_key(hive: EditorHive, path: &str) -> Result<Key> {
-    let mut options = hive.root().options();
-    options.read().write().create();
-    apply_view(&mut options);
-    if path.trim().is_empty() {
-        return options
-            .open("")
-            .with_context(|| format!("не удалось открыть {}", full_path(hive, path)));
-    }
-    options
-        .open(path)
+    ensure_writable_hive(hive)?;
+    crate::core::registry_export::open_checked(hive.root(), path, export_view(), true, true)?
         .with_context(|| format!("не удалось создать {}", full_path(hive, path)))
 }
 
@@ -199,19 +216,84 @@ pub fn list_values(hive: EditorHive, path: &str) -> Result<Vec<RegValueRow>> {
             ty: u32::from(value.ty()),
             preview: preview_value(&value),
             size: value.len(),
+            digest: crate::core::hash::sha256_bytes(value.as_ref()),
         });
     }
     rows.sort_by_key(|row| row.name.to_lowercase());
     Ok(rows)
 }
 
-pub fn read_value_text(hive: EditorHive, path: &str, name: &str) -> Result<(u32, String)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValueSnapshot {
+    ty: u32,
+    bytes: Vec<u8>,
+}
+
+impl ValueSnapshot {
+    pub fn from_value(value: &windows_registry::Value) -> Self {
+        Self {
+            ty: u32::from(value.ty()),
+            bytes: value.to_vec(),
+        }
+    }
+}
+
+/// Serialize ChipClean's registry mutation batches. This cannot exclude
+/// external Windows processes, so operations also verify target data on
+/// the same handle immediately before mutation.
+pub(crate) fn mutation_guard() -> Result<std::sync::MutexGuard<'static, ()>> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().map_err(|_| {
+        anyhow::anyhow!("Предыдущая операция реестра завершилась аварийно; требуется перезапуск.")
+    })
+}
+
+pub fn read_value_for_edit(
+    hive: EditorHive,
+    path: &str,
+    name: &str,
+) -> Result<(windows_registry::Value, String)> {
     let key = open_key(hive, path)?;
     let value = key
         .get_value(name)
         .with_context(|| format!("не удалось прочитать значение {}", display_value_name(name)))?;
-    let ty = u32::from(value.ty());
-    Ok((ty, value_to_text(&value)))
+    let text = editable_value_text(&value)?;
+    Ok((value, text))
+}
+
+#[cfg(test)]
+pub fn read_value_text(hive: EditorHive, path: &str, name: &str) -> Result<(u32, String)> {
+    let (value, text) = read_value_for_edit(hive, path, name)?;
+    Ok((u32::from(value.ty()), text))
+}
+
+pub(crate) fn checked_value(key: &Key, name: &str) -> Result<Option<windows_registry::Value>> {
+    crate::core::registry_export::check_value_name(name)?;
+    match key.get_value(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.code().0 == 0x8007_0002_u32 as i32 => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(crate) fn backup_values_to(
+    hive: EditorHive,
+    path: &str,
+    base_dir: &Path,
+    values: &[(String, Option<windows_registry::Value>)],
+) -> Result<PathBuf> {
+    let stamp = crate::core::unique_stamp();
+    fs::create_dir_all(base_dir)?;
+    let path_file = base_dir.join(format!("values-{stamp}-{}.reg", sanitize(path)));
+    let text = crate::core::registry_export::render_value_inverse(
+        hive.reg_name(),
+        path,
+        values,
+        export_view(),
+    )?;
+    let encoded = crate::core::registry_export::encode_reg_file(&text);
+    crate::core::fs_atomic::write_bytes_atomic(&path_file, &encoded)?;
+    Ok(path_file)
 }
 
 pub fn write_value(
@@ -220,10 +302,19 @@ pub fn write_value(
     name: &str,
     ty: u32,
     text: &str,
+    expected: Option<&ValueSnapshot>,
     backup_dir: &Path,
 ) -> Result<PathBuf> {
+    let _mutation = mutation_guard()?;
     let key = open_key_rw(hive, path)?;
-    let backup = backup_key_to(hive, path, backup_dir, false)?;
+    let before = checked_value(&key, name)?;
+    if before.as_ref().map(ValueSnapshot::from_value).as_ref() != expected {
+        bail!("Значение появилось или изменилось после открытия редактора; повторите операцию.");
+    }
+    let backup = backup_values_to(hive, path, backup_dir, &[(name.to_owned(), before.clone())])?;
+    if checked_value(&key, name)? != before {
+        bail!("Значение изменилось после бэкапа; запись отменена.");
+    }
     write_raw(&key, name, ty, text)?;
     journal(json!({
         "ts": Utc::now().to_rfc3339(),
@@ -240,10 +331,27 @@ pub fn delete_value(
     hive: EditorHive,
     path: &str,
     name: &str,
+    expected: &ValueSnapshot,
     backup_dir: &Path,
 ) -> Result<PathBuf> {
+    let _mutation = mutation_guard()?;
     let key = open_key_rw(hive, path)?;
-    let backup = backup_key_to(hive, path, backup_dir, false)?;
+    let before = checked_value(&key, name)?.context("значение уже отсутствует")?;
+    if &ValueSnapshot::from_value(&before) != expected {
+        bail!(crate::i18n::tr(
+            "Значение изменилось после открытия диалога; удаление отменено.",
+            "The value changed after the confirmation opened; deletion canceled."
+        ));
+    }
+    let backup = backup_values_to(
+        hive,
+        path,
+        backup_dir,
+        &[(name.to_owned(), Some(before.clone()))],
+    )?;
+    if checked_value(&key, name)? != Some(before) {
+        bail!("Значение изменилось после бэкапа; удаление отменено.");
+    }
     key.remove_value(name)
         .with_context(|| format!("не удалось удалить значение {}", display_value_name(name)))?;
     journal(json!({
@@ -262,23 +370,15 @@ pub fn create_key(
     name: &str,
     _backup_dir: &Path,
 ) -> Result<()> {
+    let _mutation = mutation_guard()?;
     let name = name.trim();
     if name.is_empty() || name.contains('\\') {
         bail!("Имя раздела не должно быть пустым или содержать \\");
     }
     let parent = open_key_rw(hive, parent_path)?;
-    if parent
-        .keys()?
-        .any(|existing| existing.eq_ignore_ascii_case(name))
-    {
-        bail!("Раздел уже существует");
-    }
-    // Creating a key is additive: the parent values are not modified, and a
-    // backup of the whole parent (possibly the entire hive) is both useless and
-    // dangerous for memory/disk usage. The journal records how to undo it.
-    parent
-        .create(name)
-        .with_context(|| format!("не удалось создать раздел {name}"))?;
+    // Creating a key is additive. OPEN_LINK plus the disposition also
+    // detects a key/link appearing after the user confirmed the action.
+    crate::core::registry_export::create_checked_child(&parent, name, export_view())?;
     journal(json!({
         "ts": Utc::now().to_rfc3339(),
         "event": "registry_key_created",
@@ -318,21 +418,8 @@ pub fn key_stats(hive: EditorHive, path: &str, limit: usize) -> Result<KeyStats>
     Ok(stats)
 }
 
-pub fn delete_key(hive: EditorHive, path: &str, backup_dir: &Path) -> Result<PathBuf> {
-    let (parent_path, name) =
-        split_parent(path).ok_or_else(|| anyhow!("Нельзя удалить корневой раздел."))?;
-    let parent = open_key_rw(hive, &parent_path)?;
-    let backup = backup_key_to(hive, path, backup_dir, true)?;
-    parent
-        .remove_tree(&name)
-        .with_context(|| format!("не удалось удалить раздел {name}"))?;
-    journal(json!({
-        "ts": Utc::now().to_rfc3339(),
-        "event": "registry_key_deleted",
-        "key": full_path(hive, path),
-        "backup": backup.display().to_string(),
-    }));
-    Ok(backup)
+pub fn delete_key(_hive: EditorHive, _path: &str, _backup_dir: &Path) -> Result<PathBuf> {
+    bail!("Удаление целого раздела отключено: .reg не сохраняет его исходные права доступа.")
 }
 
 pub fn search_cancellable(
@@ -475,7 +562,9 @@ pub fn find_replacements_cancellable(
                 if !matches!(ty, REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ) {
                     continue;
                 }
-                let text = value_to_text(&value);
+                let Ok(text) = editable_value_text(&value) else {
+                    continue;
+                };
                 let Some(after) = replace_case_insensitive(&text, find, replacement) else {
                     continue;
                 };
@@ -522,36 +611,56 @@ pub fn find_replacements_cancellable(
 }
 
 pub fn replace_values(hits: &[ReplaceHit], backup_dir: &Path) -> Result<ReplaceReport> {
+    let _mutation = mutation_guard()?;
     if hits.is_empty() {
         bail!("Нет значений для замены");
     }
 
+    type BackupGroup = (
+        EditorHive,
+        String,
+        Vec<(String, Option<windows_registry::Value>)>,
+    );
+    let mut groups = BTreeMap::<String, BackupGroup>::new();
+    let mut guards = Vec::new();
     for hit in hits {
-        let (ty, text) = read_value_text(hit.hive, &hit.path, &hit.value_name)?;
-        if ty != hit.ty || text != hit.before {
+        let (raw, text) = read_value_for_edit(hit.hive, &hit.path, &hit.value_name)?;
+        if u32::from(raw.ty()) != hit.ty || text != hit.before {
             bail!(
                 "Значение {} изменилось после поиска; повторите поиск и замену",
                 full_path(hit.hive, &hit.path)
             );
         }
+        let identity = full_path(hit.hive, &hit.path).to_lowercase();
+        let group = groups
+            .entry(identity)
+            .or_insert_with(|| (hit.hive, hit.path.clone(), Vec::new()));
+        if group
+            .2
+            .iter()
+            .any(|(name, _)| name.to_lowercase() == hit.value_name.to_lowercase())
+        {
+            bail!("повторное значение в списке замены");
+        }
+        group.2.push((hit.value_name.clone(), Some(raw.clone())));
+        guards.push(raw);
     }
 
     let stamp = crate::core::unique_stamp();
     let safety_dir = backup_dir.join(format!("replace-{stamp}"));
-    let mut backed_up = BTreeSet::new();
     let mut report = ReplaceReport::default();
-
-    for hit in hits {
-        let identity = format!("{}\\{}", hit.hive.short(), hit.path.to_ascii_lowercase());
-        if backed_up.insert(identity) {
-            backup_key_to(hit.hive, &hit.path, &safety_dir, false)?;
-            report.backups += 1;
-        }
+    for (hive, path, values) in groups.into_values() {
+        backup_values_to(hive, &path, &safety_dir, &values)?;
+        report.backups += 1;
     }
 
-    for hit in hits {
-        let result = open_key_rw(hit.hive, &hit.path)
-            .and_then(|key| write_raw(&key, &hit.value_name, hit.ty, &hit.after));
+    for (hit, guard) in hits.iter().zip(guards) {
+        let result = open_key_rw(hit.hive, &hit.path).and_then(|key| {
+            if checked_value(&key, &hit.value_name)? != Some(guard) {
+                bail!("значение изменилось после бэкапа");
+            }
+            write_raw(&key, &hit.value_name, hit.ty, &hit.after)
+        });
         match result {
             Ok(()) => report.replaced += 1,
             Err(err) => {
@@ -644,9 +753,67 @@ pub fn type_label(ty: u32) -> &'static str {
 }
 
 pub fn preview_value(value: &windows_registry::Value) -> String {
+    let ty = u32::from(value.ty());
+    if !matches!(
+        ty,
+        REG_SZ | REG_EXPAND_SZ | REG_DWORD | REG_QWORD | REG_MULTI_SZ
+    ) {
+        let bytes = value.as_ref();
+        let mut text = binary_text(&bytes[..bytes.len().min(38)]);
+        if bytes.len() > 38 {
+            text.push('…');
+        }
+        return text;
+    }
     let text = value_to_text(value);
     let text = text.replace(['\r', '\n'], " ");
     truncate(&text, 96)
+}
+
+fn binary_text(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut output = String::with_capacity(bytes.len().saturating_mul(3));
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 && index % 2 == 0 {
+            output.push(' ');
+        }
+        let _ = write!(output, "{byte:02X}");
+    }
+    output
+}
+
+fn editable_value_text(value: &windows_registry::Value) -> Result<String> {
+    let ty = u32::from(value.ty());
+    crate::core::registry_export::validate_raw_value(ty, value.as_ref())?;
+    if matches!(ty, REG_SZ | REG_EXPAND_SZ) {
+        let units = value.as_wide();
+        let text = String::from_utf16(&units[..units.len() - 1])?;
+        if text.contains('\0') {
+            bail!(
+                "Значение содержит встроенные NUL; редактируйте его только как точные байты .reg."
+            );
+        }
+        return Ok(text);
+    }
+    if ty == REG_MULTI_SZ {
+        // The text editor uses newlines as separators. Reject values that
+        // cannot be represented without changing the bytes.
+        let units = value.as_wide();
+        let text = value_to_text(value);
+        let mut roundtrip = Vec::<u16>::new();
+        if !text.is_empty() {
+            for line in text.split('\n') {
+                roundtrip.extend(line.encode_utf16());
+                roundtrip.push(0);
+            }
+        }
+        roundtrip.push(0);
+        if units != roundtrip.as_slice() || text.contains('\u{FFFD}') {
+            bail!("MULTI_SZ нельзя редактировать текстом без изменения байтов; используйте .reg.");
+        }
+        return Ok(text);
+    }
+    Ok(value_to_text(value))
 }
 
 pub fn value_to_text(value: &windows_registry::Value) -> String {
@@ -687,24 +854,12 @@ pub fn value_to_text(value: &windows_registry::Value) -> String {
             }
             parts.join("\n")
         }
-        _ => {
-            let mut output = String::new();
-            for (index, byte) in value.iter().enumerate() {
-                if index > 0 && index % 2 == 0 {
-                    output.push(' ');
-                }
-                output.push_str(&format!("{byte:02X}"));
-                if output.len() > 180 {
-                    output.push('…');
-                    break;
-                }
-            }
-            output
-        }
+        _ => binary_text(value.as_ref()),
     }
 }
 
 pub fn write_raw(key: &Key, name: &str, ty: u32, text: &str) -> Result<()> {
+    crate::core::registry_export::check_value_name(name)?;
     match ty {
         REG_SZ => key.set_string(name, text)?,
         REG_EXPAND_SZ => key.set_expand_string(name, text)?,
@@ -718,10 +873,11 @@ pub fn write_raw(key: &Key, name: &str, ty: u32, text: &str) -> Result<()> {
             key.set_u64(name, value)?;
         }
         REG_MULTI_SZ => {
-            let lines: Vec<&str> = text
-                .lines()
-                .map(|line| line.trim_end_matches('\r'))
-                .collect();
+            let lines: Vec<&str> = if text.is_empty() {
+                Vec::new()
+            } else {
+                text.split('\n').collect()
+            };
             key.set_multi_string(name, &lines)?;
         }
         REG_BINARY => {
@@ -736,6 +892,7 @@ pub fn write_raw(key: &Key, name: &str, ty: u32, text: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn backup_key_to(
     hive: EditorHive,
     path: &str,
@@ -745,6 +902,7 @@ pub fn backup_key_to(
     backup_key_to_view(hive, path, base_dir, recurse, current_view())
 }
 
+#[cfg(test)]
 pub fn backup_key_to_view(
     hive: EditorHive,
     path: &str,
@@ -802,28 +960,6 @@ pub fn export_key_to_file(
         "key": full_path(hive, path),
         "file": destination.display().to_string(),
     }));
-    Ok(())
-}
-
-pub fn import_reg_file_checked(
-    path: &Path,
-    expected_hash: Option<crate::core::hash::Sha256Digest>,
-) -> Result<()> {
-    if !path.is_file() {
-        bail!("Файл .reg не найден: {}", path.display());
-    }
-    let preview = crate::core::registry_import::preview(path)
-        .with_context(|| format!("не удалось прочитать файл {}", path.display()))?;
-    if let Some(expected) = expected_hash
-        && preview.hash != expected
-    {
-        bail!(
-            "Файл .reg изменился после проверки; импорт отменён: {}",
-            path.display()
-        );
-    }
-    crate::core::registry_import::import(&preview)
-        .with_context(|| format!("не удалось импортировать файл {}", path.display()))?;
     Ok(())
 }
 
@@ -919,6 +1055,31 @@ mod tests {
     use windows_registry::CURRENT_USER;
 
     #[test]
+    fn view_is_scoped_per_thread_and_restored() {
+        set_view(RegistryView::Wow32);
+        let child = std::thread::spawn(|| {
+            with_view(RegistryView::Wow64, || {
+                assert_eq!(current_view(), RegistryView::Wow64)
+            });
+            current_view()
+        });
+        assert_eq!(child.join().unwrap(), RegistryView::Native);
+        assert_eq!(current_view(), RegistryView::Wow32);
+        set_view(RegistryView::Native);
+    }
+
+    #[test]
+    fn binary_editor_uses_complete_payload() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let value = windows_registry::Value::from(bytes.as_slice());
+        let preview = preview_value(&value);
+        let text = editable_value_text(&value).unwrap();
+        assert!(preview.ends_with('…'));
+        assert!(!text.contains('…'));
+        assert_eq!(parse_hex(&text).unwrap(), bytes);
+    }
+
+    #[test]
     fn replaces_text_values_after_backup() {
         let _guard = crate::core::registry_test_guard();
         let unique = format!(
@@ -995,7 +1156,14 @@ mod tests {
         let (_, text) = read_value_text(EditorHive::Hkcu, &parent, "Number").unwrap();
         assert_eq!(text, "42");
 
-        let backup = delete_value(EditorHive::Hkcu, &parent, "Text", dir.path()).unwrap();
+        let expected = ValueSnapshot::from_value(&key.get_value("Text").unwrap());
+        key.set_string("Text", "newer").unwrap();
+        assert!(delete_value(EditorHive::Hkcu, &parent, "Text", &expected, dir.path()).is_err());
+        assert_eq!(key.get_string("Text").unwrap(), "newer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let expected = ValueSnapshot::from_value(&key.get_value("Text").unwrap());
+        let backup =
+            delete_value(EditorHive::Hkcu, &parent, "Text", &expected, dir.path()).unwrap();
         assert!(backup.is_file());
         assert!(key.get_value("Text").is_err());
 
@@ -1031,9 +1199,12 @@ mod tests {
         let limited = key_stats(EditorHive::Hkcu, &child_path, 1).unwrap();
         assert!(limited.truncated);
 
-        let backup = delete_key(EditorHive::Hkcu, &child_path, dir.path()).unwrap();
-        assert!(backup.is_file());
-        assert!(CURRENT_USER.open(&child_path).is_err());
+        assert!(create_key(EditorHive::Hkcu, &parent, "Child", dir.path()).is_err());
+        assert!(delete_key(EditorHive::Hkcu, &child_path, dir.path()).is_err());
+        let child = CURRENT_USER.open(&child_path).unwrap();
+        assert_eq!(child.get_string("Value").unwrap(), "hello");
+        assert!(child.open("Grand").is_ok());
+        drop(child);
 
         let _ = CURRENT_USER.remove_tree(&parent);
     }
