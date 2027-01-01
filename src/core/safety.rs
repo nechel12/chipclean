@@ -341,21 +341,21 @@ fn known_env_value(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::win::paths;
 
-    fn env(name: &str) -> String {
-        std::env::var(name).unwrap()
+    fn local_data() -> PathBuf {
+        paths::local_app_data().expect("Windows LocalAppData known folder is required")
     }
 
     #[test]
     fn classifies_file_roots() {
-        let temp = PathBuf::from(env("TEMP"));
+        let temp = local_data().join("Temp");
         assert_eq!(classify_file(&temp.join("cache.tmp")), Risk::Safe);
 
-        let local = PathBuf::from(env("LOCALAPPDATA"));
+        let local = local_data();
         assert_eq!(classify_file(&local.join("App\\cache.bin")), Risk::Safe);
 
-        let windows = PathBuf::from(env("WINDIR"));
+        let windows = paths::windows_dir().expect("Windows known folder is required");
         assert_eq!(
             classify_file(&windows.join("System32\\kernel32.dll")),
             Risk::Blocked
@@ -381,7 +381,8 @@ mod tests {
         assert_eq!(classify_file(Path::new(&verbatim)), Risk::Blocked);
         let padded = format!(r"{}\System32. \kernel32.dll", windows.display());
         assert_eq!(classify_file(Path::new(&padded)), Risk::Blocked);
-        let startup = PathBuf::from(env("APPDATA"))
+        let startup = paths::roaming_app_data()
+            .expect("Windows RoamingAppData known folder is required")
             .join(r"Microsoft\Windows\Start Menu\Programs\Startup\evil.lnk");
         assert_eq!(classify_file(&startup), Risk::Blocked);
         assert_eq!(
@@ -396,16 +397,62 @@ mod tests {
 
     #[test]
     fn classifies_file_patterns() {
-        let temp = PathBuf::from(env("TEMP"));
+        let temp = local_data().join("Temp");
         let pattern = format!("{}\\*.*", temp.display());
         assert_eq!(classify_file_pattern(&pattern), Risk::Safe);
 
-        let windows = PathBuf::from(env("WINDIR"));
+        let windows = paths::windows_dir().expect("Windows known folder is required");
         let blocked = format!("{}\\System32\\*", windows.display());
         assert_eq!(classify_file_pattern(&blocked), Risk::Blocked);
 
         let outside = r"C:\ChipCleanOutsideRoot\*\cache";
         assert_eq!(classify_file_pattern(outside), Risk::Outside);
+    }
+
+    #[test]
+    fn redirected_temp_is_not_a_trusted_root() {
+        // Use a child process: mutating TEMP in this parallel test process would
+        // race tempfile users. The probe never creates or removes this directory.
+        const PROBE: &str = "CHIPCLEAN_TEST_REDIRECTED_TEMP";
+        if let Some(raw) = std::env::var_os(PROBE) {
+            let outside = PathBuf::from(raw);
+            assert_eq!(
+                std::env::var_os("TEMP").as_deref(),
+                Some(outside.as_os_str())
+            );
+            assert_eq!(
+                std::env::var_os("TMP").as_deref(),
+                Some(outside.as_os_str())
+            );
+            assert!(paths::user_temp().is_none());
+            assert_eq!(classify_file(&outside.join("cache.tmp")), Risk::Outside);
+            assert_ne!(classify_file_pattern(r"%TEMP%\*.tmp"), Risk::Safe);
+            println!("redirected-temp-policy-checked");
+            return;
+        }
+
+        let outside = paths::system_drive()
+            .expect("Windows system drive is required")
+            .join(format!(
+                "ChipClean-untrusted-temp-test-{}",
+                std::process::id()
+            ));
+        let (_, test_name) = concat!(module_path!(), "::redirected_temp_is_not_a_trusted_root")
+            .split_once("::")
+            .expect("test module must have a crate prefix");
+        let probe = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(PROBE, &outside)
+            .env("TEMP", &outside)
+            .env("TMP", &outside)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            probe.status.success() && stdout.contains("redirected-temp-policy-checked"),
+            "probe did not pass: {stdout}\n{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
     }
 
     #[test]
@@ -472,10 +519,11 @@ mod tests {
 
     #[test]
     fn classify_file_canonicalizes_safe_paths() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(local_data()).unwrap();
         let link = temp.path().join("junction");
-        let windows = env("WINDIR");
-        let target = format!("{windows}\\System32");
+        let target = paths::windows_dir()
+            .expect("Windows known folder is required")
+            .join("System32");
         let output = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
             .arg(&link)
@@ -486,7 +534,7 @@ mod tests {
             // Junction creation can be blocked by policy; nothing to assert then.
             return;
         }
-        // Raw path looks Safe (under TEMP), but it resolves into System32.
+        // The raw path is under LocalAppData, but it resolves into System32.
         assert_eq!(classify_file(&link.join("kernel32.dll")), Risk::Blocked);
         let _ = std::fs::remove_dir(&link);
     }
