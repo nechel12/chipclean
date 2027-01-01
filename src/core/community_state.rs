@@ -745,7 +745,10 @@ mod tests {
 
     #[test]
     fn cleanup_uses_the_frozen_selection() {
-        let dir = tempfile::tempdir().unwrap();
+        // Runner TEMP may be outside the production allowlist. Put only our
+        // disposable fixture under the actual Windows shell known folder.
+        let local = crate::win::paths::local_app_data().expect("LocalAppData is required");
+        let dir = tempfile::tempdir_in(local).unwrap();
         let first = dir.path().join("a.tmp");
         let second = dir.path().join("b.tmp");
         fs::write(&first, b"a").unwrap();
@@ -757,14 +760,21 @@ mod tests {
         state.request_clean();
         assert!(state.pending_clean);
         assert_eq!(state.pending_targets().len(), 1);
+        assert_eq!(
+            state.pending_risky().0,
+            0,
+            "fixture must be safe without a risk override"
+        );
+        assert_eq!(state.pending_blocked(), 0);
 
         state.selected.insert("b".to_owned());
         state.confirm_ack = true;
         state.confirm_clean();
         wait_clean(&mut state);
 
+        assert_eq!(state.last_report.as_ref().unwrap().files, 1);
         assert!(!first.exists());
-        assert!(second.exists());
+        assert_eq!(fs::read(&second).unwrap(), b"b");
         assert!(!state.message.as_ref().unwrap().is_error);
     }
 }
