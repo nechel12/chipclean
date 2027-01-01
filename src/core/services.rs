@@ -562,7 +562,7 @@ fn dependency_units(value: PWSTR, buffer: &[u64]) -> Result<Vec<u16>> {
         .checked_add(std::mem::size_of_val(buffer))
         .context("Некорректный буфер службы")?;
     let ptr = value.0 as usize;
-    if ptr < start || ptr >= end || ptr % 2 != 0 {
+    if ptr < start || ptr >= end || !ptr.is_multiple_of(2) {
         bail!("Некорректный список зависимостей службы");
     }
     // QueryServiceConfigW returns a null-terminated multi-string pointing
