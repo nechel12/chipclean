@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use anyhow::{Result, bail};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CategoryId {
@@ -129,40 +130,51 @@ pub enum PathSource {
 }
 
 impl PathSource {
-    pub fn resolve(&self) -> Vec<PathBuf> {
+    pub fn resolve(&self) -> Result<Vec<PathBuf>> {
+        use crate::win::paths;
         let path = match self {
             Self::Env { var, sub } => {
                 let root = match *var {
-                    "LOCALAPPDATA" => crate::win::paths::local_app_data(),
-                    "APPDATA" => crate::win::paths::roaming_app_data(),
-                    "ProgramData" | "PROGRAMDATA" => crate::win::paths::program_data(),
-                    "WINDIR" | "SystemRoot" => crate::win::paths::windows_dir(),
-                    "USERPROFILE" => crate::win::paths::profile(),
-                    _ => std::env::var_os(var).map(PathBuf::from),
+                    "LOCALAPPDATA" => paths::trusted_local_app_data()?,
+                    "APPDATA" => paths::trusted_roaming_app_data()?,
+                    "ProgramData" | "PROGRAMDATA" => paths::program_data(),
+                    "WINDIR" | "SystemRoot" => paths::windows_dir(),
+                    "USERPROFILE" => paths::profile(),
+                    _ => bail!(crate::i18n::tr(
+                        "Неизвестный источник каталога",
+                        "Unknown directory source"
+                    )),
                 };
-                root.map(|root| {
-                    let mut path = root;
-                    push_sub(&mut path, sub);
-                    path
-                })
+                safe_sub(root, sub)?
             }
-            Self::Windows { sub } => {
-                crate::win::paths::windows_dir().map(|root| join_sub(root, sub))
-            }
-            Self::ProgramData { sub } => {
-                crate::win::paths::program_data().map(|root| join_sub(root, sub))
-            }
-            Self::SystemDrive { sub } => {
-                crate::win::paths::system_drive().map(|root| join_sub(root, sub))
-            }
-            Self::UserTemp => crate::win::paths::user_temp(),
-            Self::DownloadFolder => crate::win::paths::downloads(),
+            Self::Windows { sub } => safe_sub(paths::windows_dir(), sub)?,
+            Self::ProgramData { sub } => safe_sub(paths::program_data(), sub)?,
+            Self::SystemDrive { sub } => safe_sub(paths::system_drive(), sub)?,
+            Self::UserTemp => Some(paths::trusted_user_temp()?),
+            Self::DownloadFolder => paths::trusted_downloads()?,
             #[cfg(test)]
             Self::Literal(path) => Some(path.clone()),
         };
-
-        path.map(expand_path).unwrap_or_default()
+        match path {
+            Some(path) => expand_path(path),
+            None => Ok(Vec::new()),
+        }
     }
+}
+
+fn safe_sub(root: Option<PathBuf>, sub: &str) -> Result<Option<PathBuf>> {
+    let relative = Path::new(sub);
+    if sub.is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        bail!(crate::i18n::tr(
+            "Некорректный подкаталог очистки",
+            "Invalid cleanup subdirectory"
+        ));
+    }
+    Ok(root.map(|root| join_sub(root, sub)))
 }
 
 fn join_sub(mut root: PathBuf, sub: &str) -> PathBuf {
@@ -176,19 +188,24 @@ fn push_sub(root: &mut PathBuf, sub: &str) {
     }
 }
 
-fn expand_path(path: PathBuf) -> Vec<PathBuf> {
-    let text = path.to_string_lossy();
-    if text.contains('*') || text.contains('?') {
-        let pattern = text.replace('\\', "/");
-        return glob::glob(&pattern)
-            .map(|entries| entries.filter_map(|entry| entry.ok()).collect())
-            .unwrap_or_default();
+fn expand_path(path: PathBuf) -> Result<Vec<PathBuf>> {
+    // The question mark in a verbatim Windows prefix is not a wildcard.
+    let has_glob = path.components().any(|component| matches!(component, Component::Normal(name) if name.to_string_lossy().contains(['*','?'])));
+    if has_glob {
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        {
+            bail!(crate::i18n::tr(
+                "Неподдерживаемый путь с шаблоном",
+                "Unsupported wildcard path"
+            ));
+        }
+        let pattern = path.to_string_lossy().replace('\\', "/");
+        return Ok(glob::glob(&pattern)?.collect::<std::result::Result<Vec<_>, _>>()?);
     }
-
-    if path.exists() {
-        vec![path]
+    if path.try_exists()? {
+        Ok(vec![path])
     } else {
-        Vec::new()
+        Ok(Vec::new())
     }
 }
 

@@ -314,6 +314,16 @@ impl CleanupState {
         })
     }
 
+    pub fn selected_plan_warnings(&self) -> Vec<&str> {
+        self.selected
+            .iter()
+            .filter_map(|id| self.plans.get(id))
+            .flat_map(|plan| plan.warnings.iter().map(String::as_str))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     pub fn cleanable_categories(&self) -> Vec<CleanupCategory> {
         self.categories
             .iter()
@@ -389,31 +399,36 @@ impl CleanupState {
         allow_max_only: bool,
     ) -> Result<bool, String> {
         if !self.can_clean_for(downloads_days) || !self.confirmation_matches(downloads_days) {
-            return Err(
-                "План очистки или настройки изменились. Повторите сканирование и подтверждение."
-                    .to_owned(),
-            );
+            return Err(crate::i18n::tr(
+                "План очистки или настройки изменились. Повторите сканирование и подтверждение.",
+                "The cleanup plan or settings changed. Scan again and confirm.",
+            )
+            .to_owned());
         }
 
         if self.cleanable_has_extra_confirmation() && (!allow_sensitive || !self.sensitive_ack) {
-            return Err(
-                "Для «Загрузок», корзины и карантина требуется дополнительное подтверждение."
-                    .to_owned(),
-            );
+            return Err(crate::i18n::tr(
+                "Для «Загрузок», корзины и карантина требуется дополнительное подтверждение.",
+                "Downloads, the Recycle Bin and quarantine require additional confirmation.",
+            )
+            .to_owned());
         }
 
         if self.cleanable_has_max_only() && (!allow_max_only || !self.advanced_ack) {
-            return Err(
-                "Для Windows.old и загруженных обновлений требуется отдельное подтверждение."
-                    .to_owned(),
-            );
+            return Err(crate::i18n::tr(
+                "Для Windows.old и загруженных обновлений требуется отдельное подтверждение.",
+                "Windows.old and downloaded updates require separate confirmation.",
+            )
+            .to_owned());
         }
 
         let has_bulk = self.cleanable_has_bulk();
         if has_bulk && !self.bulk_ack {
-            return Err(
-                "Требуется отдельное подтверждение полной очистки текущей корзины.".to_owned(),
-            );
+            return Err(crate::i18n::tr(
+                "Требуется отдельное подтверждение полной очистки текущей корзины.",
+                "Emptying the current Recycle Bin requires separate confirmation.",
+            )
+            .to_owned());
         }
         let final_stage = if has_bulk {
             ConfirmStage::Bulk
@@ -425,7 +440,11 @@ impl CleanupState {
             ConfirmStage::Review
         };
         if self.pending_cleanup != Some(final_stage) {
-            return Err("Не завершено подтверждение очистки.".to_owned());
+            return Err(crate::i18n::tr(
+                "Не завершено подтверждение очистки.",
+                "Cleanup confirmation is incomplete.",
+            )
+            .to_owned());
         }
         Ok(has_bulk && self.bulk_ack)
     }
@@ -451,15 +470,17 @@ impl CleanupState {
             .cleanable_categories()
             .into_iter()
             .map(|category| {
-                let plan = self
-                    .plans
-                    .get(&category.id)
-                    .ok_or_else(|| "План раздела отсутствует".to_owned())?;
+                let plan = self.plans.get(&category.id).ok_or_else(|| {
+                    crate::i18n::tr("План раздела отсутствует", "The category plan is missing.")
+                        .to_owned()
+                })?;
                 Ok((category, Arc::clone(plan)))
             })
             .collect::<Result<Vec<_>, String>>()?;
         if categories.is_empty() {
-            return Err("Нет файлов для очистки.".to_owned());
+            return Err(
+                crate::i18n::tr("Нет файлов для очистки.", "No files to clean.").to_owned(),
+            );
         }
 
         self.cancel_cleanup_confirmation();

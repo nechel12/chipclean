@@ -37,6 +37,7 @@ pub(crate) struct CategoryPlan {
     pub outcome: ScanOutcome,
     pub files: Vec<PlannedFile>,
     pub recycle_bin: Option<crate::win::recycle_bin::RecycleBinInfo>,
+    pub warnings: Vec<String>,
 }
 
 impl CategoryPlan {
@@ -46,6 +47,7 @@ impl CategoryPlan {
             outcome: ScanOutcome::default(),
             files: Vec::new(),
             recycle_bin: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -113,6 +115,7 @@ pub enum ScanEvent {
 pub(crate) struct WalkStats {
     pub errors: u64,
     pub cancelled: bool,
+    pub warnings: Vec<String>,
 }
 
 pub fn spawn(
@@ -248,11 +251,13 @@ pub(crate) fn collect_plan(
         },
     );
     if budget.exceeded {
-        bail!(
-            "Превышен лимит плана очистки. Уменьшите число выбранных разделов и повторите сканирование."
-        );
+        bail!(crate::i18n::tr(
+            "Превышен лимит плана очистки. Уменьшите число выбранных разделов и повторите сканирование.",
+            "The cleanup plan exceeded its safety limit. Select fewer categories and scan again."
+        ));
     }
     plan.outcome.errors = plan.outcome.errors.saturating_add(stats.errors);
+    plan.warnings = stats.warnings;
     Ok(plan)
 }
 
@@ -266,6 +271,7 @@ pub(crate) fn walk_category_files(
     let mut stats = WalkStats {
         errors: 0,
         cancelled: false,
+        warnings: Vec::new(),
     };
 
     'targets: for target in &category.targets {
@@ -289,7 +295,16 @@ pub(crate) fn walk_category_files(
             *min_age_days
         };
 
-        for root in source.resolve() {
+        let roots = match source.resolve() {
+            Ok(roots) => roots,
+            Err(err) => {
+                stats.errors += 1;
+                stats.warnings.push(err.to_string());
+                tracing::warn!(%err, "cleanup source rejected");
+                continue;
+            }
+        };
+        for root in roots {
             // Reject redirected roots before resolving or traversing them. Keep
             // a directory root pinned while walking, and a single-file target's
             // original identity for the callback below.

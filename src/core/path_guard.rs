@@ -15,9 +15,9 @@ use windows::Win32::{
     Storage::FileSystem::{
         DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
         FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileBasicInfo, FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx,
-        SetFileInformationByHandle,
+        FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo, FileIdInfo,
+        GetFileInformationByHandleEx, SetFileInformationByHandle,
     },
 };
 
@@ -216,6 +216,11 @@ fn open_plain(path: &Path, delete: bool, share_leaf: bool) -> io::Result<File> {
     let mut access = FILE_READ_ATTRIBUTES.0;
     if delete {
         access |= DELETE.0;
+    } else if !share_leaf {
+        // Metadata-only access does not reliably participate in Windows share
+        // access accounting. Actual READ_DATA (LIST_DIRECTORY for directories)
+        // makes the no-write/no-delete share contract meaningful.
+        access |= FILE_READ_DATA.0;
     }
     let mut share = FILE_SHARE_READ.0;
     if share_leaf {
@@ -413,6 +418,29 @@ pub(crate) mod tests {
         let scope = GuardedPath::pin(&approved).unwrap().identity().unwrap();
         assert!(delete_file_scoped(&file, stamp, Some(scope)).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn pin_denies_writers_and_renames_until_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("keep.txt");
+        fs::write(&file, b"keep").unwrap();
+        let guard = GuardedPath::pin(&file).unwrap();
+        assert!(OpenOptions::new().write(true).open(&file).is_err());
+        assert!(fs::rename(&file, folder.join("other.txt")).is_err());
+        assert!(fs::rename(&folder, dir.path().join("other-folder")).is_err());
+        drop(guard);
+        assert!(OpenOptions::new().write(true).open(&file).is_ok());
+        let folder_guard = GuardedPath::pin(&folder).unwrap();
+        assert!(fs::rename(&folder, dir.path().join("other-folder")).is_err());
+        drop(folder_guard);
+        fs::rename(&folder, dir.path().join("other-folder")).unwrap();
+        assert_eq!(
+            fs::read(dir.path().join("other-folder/keep.txt")).unwrap(),
+            b"keep"
+        );
     }
 
     pub(crate) fn create_test_junction(link: &Path, target: &Path) {

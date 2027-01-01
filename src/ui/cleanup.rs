@@ -14,6 +14,7 @@ use crate::{
         scanner::ScanOutcome,
         state::{CleanState, CleanupState, ConfirmStage, ScanState},
     },
+    i18n::tr,
     theme::*,
     ui::{common, format, widgets},
 };
@@ -84,8 +85,11 @@ pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
         } else {
             cleanup.cancel_cleanup_confirmation();
             cleanup.clean = CleanState::Failed(
-                "Выбор или настройки изменились. Подтвердите новый план после сканирования."
-                    .to_owned(),
+                tr(
+                    "Выбор или настройки изменились. Подтвердите новый план после сканирования.",
+                    "The selection or settings changed. Scan and confirm a new plan.",
+                )
+                .to_owned(),
             );
         }
     }
@@ -273,9 +277,16 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
             ui.add_space(10.0);
 
             if !cleanup.is_cleaning() {
+                let warnings = cleanup.selected_plan_warnings();
+                for warning in warnings.iter().take(3) {
+                    widgets::inline_hint(ui, ph::WARNING, warning, WARNING);
+                }
+                if warnings.len() > 3 {
+                    widgets::inline_hint(ui, ph::INFO, crate::i18n::tr("Есть другие недоступные каталоги.", "Other folders are unavailable."), TEXT_MUTED);
+                }
                 if cleanup.selected.contains(&CategoryId::Quarantine) {
                     widgets::inline_hint(ui, ph::WARNING,
-                        "Очистка карантина временно недоступна. Файлы и записи восстановления сохранены.", WARNING);
+                        tr("Очистка карантина временно недоступна. Файлы и записи восстановления сохранены.", "Quarantine purge is temporarily unavailable. Files and recovery records are preserved."), WARNING);
                 }
 
                 if cleanup.selected_has_extra_confirmation() {
@@ -310,7 +321,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                     widgets::inline_hint(
                         ui,
                         ph::INFO,
-                        "Выбор или срок хранения изменились. Запустите сканирование заново.",
+                        tr("Выбор или срок хранения изменились. Запустите сканирование заново.", "The selection or retention period changed. Scan again."),
                         TEXT_MUTED,
                     );
                 }
@@ -355,8 +366,9 @@ fn status_line(ui: &mut Ui, cleanup: &CleanupState) {
                     format::elapsed(*elapsed)
                 )
             } else if *errors > 0 {
-                format!(
+                crate::trf!(
                     "Очистка частичная · удалено {} · {} · {}",
+                    "Cleanup incomplete · removed {} · {} · {}",
                     format::bytes(*bytes),
                     format::files(*files),
                     format::elapsed(*elapsed)
@@ -370,7 +382,11 @@ fn status_line(ui: &mut Ui, cleanup: &CleanupState) {
                 )
             };
             if *errors > 0 {
-                text.push_str(&format!(" · не удалено / ошибки: {errors}"));
+                text.push_str(&crate::trf!(
+                    " · не удалено / ошибки: {}",
+                    " · not removed / errors: {}",
+                    errors
+                ));
             }
 
             ui.label(
@@ -620,7 +636,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Будут удалены только найденные при сканировании файлы, не изменённые после проверки. Для полной очистки текущей корзины потребуется отдельное подтверждение.",
+                        tr("Будут удалены только найденные при сканировании файлы, не изменённые после проверки. Для полной очистки текущей корзины потребуется отдельное подтверждение.", "Only scanned files that have not changed will be deleted. Emptying the current Recycle Bin requires separate confirmation."),
                     )
                     .font(font(8.5))
                     .color(TEXT_DIM),
@@ -670,7 +686,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     .iter()
                     .any(|category| category.id == CategoryId::RecycleBin)
                 {
-                    notes.push("Отдельно подтвердите полную очистку текущей корзины на следующем шаге.".to_owned());
+                    notes.push(tr("Отдельно подтвердите полную очистку текущей корзины на следующем шаге.", "Confirm emptying the entire current Recycle Bin in a separate step.").to_owned());
                 }
                 if sensitive_categories
                     .iter()
@@ -843,14 +859,14 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 });
             }
             ConfirmStage::Bulk => {
-                modal_header(ui, ph::TRASH, "Полная очистка корзины", "Отдельное действие Windows", ACCENT);
+                modal_header(ui, ph::TRASH, tr("Полная очистка корзины", "Empty the Recycle Bin"), tr("Отдельное действие Windows", "Separate Windows operation"), ACCENT);
                 ui.add_space(12.0);
                 if let Some(outcome) = cleanup.results.get(&CategoryId::RecycleBin) {
                     ui.label(format!("По сканированию: {} · {}", format::bytes(outcome.bytes), format::files(outcome.files)));
                 }
-                warning_box(ui, WARNING, "Windows очищает корзину целиком, а не утверждённые поимённо объекты. Перед вызовом проверим количество и размер. Если они изменились, очистка будет отменена. Содержимое может измениться между проверкой и системной операцией.");
+                warning_box(ui, WARNING, tr("Windows очищает корзину целиком, а не утверждённые поимённо объекты. Перед вызовом проверим количество и размер. Если они изменились, очистка будет отменена. Содержимое может измениться между проверкой и системной операцией.", "Windows empties the entire Recycle Bin, not individual approved items. The item count and total size are checked first; if they changed, cleanup stops. Its contents can still change between the check and the Windows operation."));
                 ui.add_space(10.0);
-                widgets::confirmation_checkbox(ui, &mut cleanup.bulk_ack, "Я отдельно подтверждаю полное удаление текущего содержимого корзины");
+                widgets::confirmation_checkbox(ui, &mut cleanup.bulk_ack, tr("Я отдельно подтверждаю полное удаление текущего содержимого корзины", "I separately confirm deleting all current Recycle Bin contents."));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

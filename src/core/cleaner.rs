@@ -160,7 +160,13 @@ fn spawn_worker(
             if categories.iter().any(|(category, plan)| {
                 category.id != plan.id || (plan.recycle_bin.is_some() && !bulk_confirmed)
             }) {
-                let _ = tx.send(CleanEvent::Failed("План очистки не подтверждён".to_owned()));
+                let _ = tx.send(CleanEvent::Failed(
+                    crate::i18n::tr(
+                        "План очистки не подтверждён",
+                        "The cleanup plan was not confirmed.",
+                    )
+                    .to_owned(),
+                ));
                 return;
             }
             // SHEmptyRecycleBin operates on the whole current bin; execute that
@@ -296,12 +302,18 @@ fn validate_recycle_bin(
     consent: bool,
 ) -> Result<(), String> {
     if !consent {
-        return Err("Полная очистка корзины не подтверждена".to_owned());
+        return Err(crate::i18n::tr(
+            "Полная очистка корзины не подтверждена",
+            "Emptying the Recycle Bin was not confirmed.",
+        )
+        .to_owned());
     }
     if expected != actual {
-        return Err(
-            "Содержимое корзины изменилось. Повторите сканирование и подтверждение.".to_owned(),
-        );
+        return Err(crate::i18n::tr(
+            "Содержимое корзины изменилось. Повторите сканирование и подтверждение.",
+            "The Recycle Bin contents changed. Scan again and confirm.",
+        )
+        .to_owned());
     }
     Ok(())
 }
@@ -340,7 +352,7 @@ fn clean_planned_category(
             let _ = journal.failure(
                 category.id,
                 Path::new("<recycle-bin>"),
-                "Корзина не очищена: подтверждение устарело или проверка недоступна",
+                crate::i18n::tr("Корзина не очищена: подтверждение устарело или проверка недоступна", "The Recycle Bin was not emptied: confirmation is stale or verification is unavailable."),
             );
             return outcome;
         }
@@ -348,14 +360,22 @@ fn clean_planned_category(
             return outcome;
         }
         if let Err(err) = crate::win::recycle_bin::empty() {
-            *fatal = Some(format!("Не удалось полностью очистить корзину: {err}"));
+            *fatal = Some(crate::trf!(
+                "Не удалось полностью очистить корзину: {}",
+                "Could not empty the Recycle Bin completely: {}",
+                err
+            ));
             let _ = journal.failure(category.id, Path::new("<recycle-bin>"), &err.to_string());
             return outcome;
         }
         outcome.bytes = expected.bytes;
         outcome.files = expected.items;
         if let Err(err) = journal.recycle_bin(category.id, expected.items, expected.bytes) {
-            *fatal = Some(format!("Корзина очищена, но журнал недоступен: {err}"));
+            *fatal = Some(crate::trf!(
+                "Корзина очищена, но журнал недоступен: {}",
+                "The Recycle Bin was emptied, but the operation log is unavailable: {}",
+                err
+            ));
             return outcome;
         }
     }
