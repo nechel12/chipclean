@@ -1,6 +1,6 @@
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect, RichText,
-    Sense, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, RichText, Sense,
+    Stroke, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -36,49 +36,19 @@ pub fn show(ui: &mut Ui, state: &mut StartupState) {
 }
 
 fn info_card(ui: &mut Ui) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(11), ACCENT_SOFT);
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    ph::ROCKET_LAUNCH,
-                    FontId::new(22.0, FontFamily::Proportional),
-                    ACCENT,
-                );
-
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Автозагрузка Windows")
-                            .font(font_semibold(15.0))
-                            .color(TEXT),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "Run/RunOnce, папки «Автозагрузка», задачи планировщика и службы. Отключение обратимо: реестр — .reg-бэкап, файлы — карантин, задачи и службы — переключатель ChipClean.",
-                        )
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
-
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        widgets::badge(ui, "3 источника", SUCCESS);
-                    },
-                );
-            });
-        });
+    widgets::info_panel(
+        ui,
+        ph::ROCKET_LAUNCH,
+        crate::i18n::tr("Автозагрузка Windows", "Windows startup"),
+        crate::i18n::tr(
+            "Записи Run/RunOnce, папки автозагрузки, задачи и службы. Изменения могут повлиять на Windows и приложения; проверяйте состояние и источник.",
+            "Run/RunOnce, startup folders, tasks and services. Changes may affect Windows and applications; check each item's status and source.",
+        ),
+        ACCENT,
+        |ui| {
+            widgets::badge(ui, crate::i18n::tr("3 источника", "3 sources"), TEXT_MUTED);
+        },
+    );
 }
 
 fn tabs(ui: &mut Ui, state: &mut StartupState) {
@@ -167,7 +137,7 @@ fn summary(ui: &mut Ui, state: &mut StartupState) {
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(summary_title(state.tab, total))
@@ -191,7 +161,7 @@ fn summary(ui: &mut Ui, state: &mut StartupState) {
                     }
                 });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if widgets::secondary_button_icon(ui, "Обновить", ph::ARROW_CLOCKWISE).clicked()
                     {
                         state.refresh();
@@ -621,94 +591,49 @@ fn toggle_row(
     accent: Color32,
     tooltip: &str,
 ) -> bool {
-    let (rect, row_response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
-    if row_response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(9), SURFACE_2);
-    }
-
-    ui.painter().text(
-        rect.left_center() + Vec2::new(20.0, 0.0),
-        Align2::LEFT_CENTER,
-        icon,
-        FontId::new(19.0, FontFamily::Proportional),
-        accent,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, -10.0),
-        Align2::LEFT_CENTER,
-        shorten(title, 40),
-        font_semibold(12.0),
-        if enabled { TEXT } else { TEXT_MUTED },
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, 9.0),
-        Align2::LEFT_CENTER,
-        shorten(if command.is_empty() { "—" } else { command }, 70),
-        FontId::new(9.0, FontFamily::Monospace),
-        TEXT_DIM,
-    );
-
-    let switch_rect = Rect::from_center_size(
-        egui::pos2(rect.right() - 27.0, rect.center().y),
-        Vec2::new(38.0, 21.0),
-    );
-    let switch_response = ui.interact(
-        switch_rect,
-        ui.id().with(("startup-toggle", id_salt, index)),
-        Sense::click(),
-    );
-    let t = ui.ctx().animate_bool(switch_response.id, enabled);
-    let background = if enabled {
-        ACCENT
-    } else {
-        Color32::from_rgb(72, 72, 82)
-    };
-    ui.painter()
-        .rect_filled(switch_rect, CornerRadius::same(11), background);
-    let knob_x = switch_rect.left() + 11.0 + (switch_rect.width() - 22.0) * t;
-    ui.painter().circle_filled(
-        egui::pos2(knob_x, switch_rect.center().y),
-        7.5,
-        Color32::WHITE,
-    );
-
-    ui.painter().text(
-        egui::pos2(switch_rect.left() - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        source,
-        font(9.0),
-        if enabled || manual_restore {
-            accent
-        } else {
-            TEXT_DIM
-        },
-    );
-
-    let switch_response = switch_response
-        .on_hover_text(if enabled {
-            "Отключить автозапуск"
-        } else if manual_restore {
-            "Вернуть в ручной запуск"
-        } else {
-            "Включить автозапуск"
-        })
-        .on_hover_cursor(CursorIcon::PointingHand);
-
-    let _ = row_response.on_hover_text(tooltip);
-
-    switch_response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            true,
-            enabled,
-            format!("{title}. {source}"),
+    ui.push_id(("startup-toggle", id_salt, index), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(icon).font(font(16.0)).color(accent));
+            ui.label(RichText::new(title).font(font_semibold(12.0)).color(TEXT));
+            widgets::badge(
+                ui,
+                source,
+                if enabled || manual_restore {
+                    accent
+                } else {
+                    TEXT_MUTED
+                },
+            );
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(if command.is_empty() { "—" } else { command })
+                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .color(TEXT_DIM),
+            )
+            .wrap()
+            .selectable(true),
         )
-    });
-    widgets::focus_ring(ui, &switch_response, switch_rect, 11);
-
-    switch_response.clicked()
+        .on_hover_text(tooltip);
+        // Local checkbox only requests the same existing confirmation.
+        let mut requested = enabled;
+        let response = ui.checkbox(
+            &mut requested,
+            RichText::new(crate::i18n::tr("Автозапуск включён", "Startup enabled"))
+                .font(font(11.5)),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                true,
+                enabled,
+                format!("{title}. {source}"),
+            )
+        });
+        widgets::focus_ring(ui, &response, response.rect, 7);
+        response.changed()
+    })
+    .inner
 }
 
 fn entry_icon(entry: &StartupEntry) -> &'static str {
@@ -731,14 +656,4 @@ fn source_color(source: StartupSource) -> Color32 {
         | StartupSource::HklmRunOnce => ACCENT,
         StartupSource::UserFolder | StartupSource::CommonFolder => WARNING,
     }
-}
-
-fn shorten(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-
-    let mut shortened: String = text.chars().take(max_chars).collect();
-    shortened.push('…');
-    shortened
 }

@@ -1,6 +1,5 @@
 use egui::{
-    Align2, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect, RichText, Sense,
-    Stroke, Ui, Vec2,
+    Align2, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Sense, Stroke, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -50,41 +49,19 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
 }
 
 fn info_card(ui: &mut Ui) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(13))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(ph::WARNING)
-                        .font(FontId::new(18.0, FontFamily::Proportional))
-                        .color(WARNING),
-                );
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Редактор реестра")
-                            .font(font_semibold(13.0))
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Изменения применяются сразу. Перед записью и удалением создаётся .reg-бэкап; для HKLM нужны права администратора.",
-                        )
-                        .font(font(10.0))
-                        .color(TEXT_MUTED),
-                    );
-                });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        widgets::badge(ui, "Для опытных", WARNING);
-                    },
-                );
-            });
-        });
+    widgets::info_panel(
+        ui,
+        ph::WARNING,
+        crate::i18n::tr("Редактор реестра", "Registry editor"),
+        crate::i18n::tr(
+            "Изменения могут повлиять на систему и приложения. Перед записью проверьте раздел, тип значения и резервную копию.",
+            "Changes can affect Windows and applications. Check the key, value type and backup before applying changes.",
+        ),
+        WARNING,
+        |ui| {
+            widgets::badge(ui, crate::i18n::tr("Для опытных", "Advanced"), WARNING);
+        },
+    );
 }
 
 fn toolbar(ui: &mut Ui, state: &mut EditorState) {
@@ -96,7 +73,7 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState) {
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("registry-editor-hive")
                     .selected_text(state.hive.label())
                     .width(190.0)
@@ -147,7 +124,7 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState) {
             });
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut state.search_query)
                         .hint_text("Поиск по разделам и значениям")
@@ -284,88 +261,69 @@ fn tree_node(ui: &mut Ui, state: &mut EditorState, path: String, name: String, d
         .get(&path)
         .map(|children| !children.is_empty())
         .unwrap_or(true);
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(260.0), 25.0),
-        Sense::click(),
-    );
     let selected = state.selected == path;
-
-    if selected {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), ACCENT_SOFT);
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), SURFACE_2);
-    }
-
-    let left = rect.left() + 8.0 + depth as f32 * 13.0;
-    let arrow_rect = Rect::from_center_size(egui::pos2(left, rect.center().y), Vec2::splat(16.0));
-    let arrow_response = ui.interact(
-        arrow_rect,
-        ui.id().with(("registry-tree-arrow", &path)),
-        if has_children {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    if has_children {
-        ui.painter().text(
-            arrow_rect.center(),
-            Align2::CENTER_CENTER,
-            if expanded {
-                ph::CARET_DOWN
-            } else {
-                ph::CARET_RIGHT
-            },
-            FontId::new(10.0, FontFamily::Proportional),
-            TEXT_DIM,
-        );
-    }
-    ui.painter().text(
-        egui::pos2(left + 18.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        ph::FOLDER_SIMPLE,
-        FontId::new(13.0, FontFamily::Proportional),
-        if selected { ACCENT } else { WARNING },
-    );
-    ui.painter().text(
-        egui::pos2(left + 36.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        shorten(&name, 32),
-        font(10.5),
-        if selected { TEXT } else { TEXT_MUTED },
-    );
-
-    if has_children {
-        arrow_response.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::Button,
-                true,
-                expanded,
-                format!(
-                    "{}: {name}",
-                    if expanded {
-                        "Свернуть"
+    let (toggle, choose) = ui
+        .push_id(&path, |ui| {
+            ui.spacing_mut().interact_size.y = 25.0;
+            ui.spacing_mut().button_padding = egui::vec2(4.0, 3.0);
+            ui.horizontal(|ui| {
+                let indent = (depth as f32 * 12.0).min((ui.available_width() - 112.0).max(0.0));
+                ui.add_space(indent);
+                let arrow = ui.add_enabled(
+                    has_children,
+                    egui::Button::new(if expanded {
+                        ph::CARET_DOWN
                     } else {
-                        "Развернуть"
-                    }
-                ),
-            )
-        });
-        widgets::focus_ring(ui, &arrow_response, arrow_rect, 4);
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            true,
-            selected,
-            name.clone(),
-        )
-    });
-    widgets::focus_ring(ui, &response, rect, 6);
-
-    if arrow_response.clicked() {
+                        ph::CARET_RIGHT
+                    })
+                    .min_size(egui::vec2(22.0, 24.0))
+                    .frame_when_inactive(false),
+                );
+                let arrow_label = crate::trf!(
+                    "{}: {}",
+                    "{}: {}",
+                    if expanded {
+                        crate::i18n::tr("Свернуть", "Collapse")
+                    } else {
+                        crate::i18n::tr("Развернуть", "Expand")
+                    },
+                    name
+                );
+                arrow.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        has_children,
+                        arrow_label.as_str(),
+                    )
+                });
+                if has_children {
+                    widgets::focus_ring(ui, &arrow, arrow.rect, 4);
+                }
+                let response = ui
+                    .add(
+                        egui::Button::selectable(
+                            selected,
+                            RichText::new(format!("{}  {}", ph::FOLDER_SIMPLE, name))
+                                .font(font(11.0)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(registry_editor::full_path(state.hive, &path));
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        selected,
+                        name.clone(),
+                    )
+                });
+                widgets::focus_ring(ui, &response, response.rect, 6);
+                (arrow.clicked(), response.clicked())
+            })
+            .inner
+        })
+        .inner;
+    if toggle {
         if expanded {
             state.collapse(&path);
         } else {
@@ -373,10 +331,9 @@ fn tree_node(ui: &mut Ui, state: &mut EditorState, path: String, name: String, d
         }
         return;
     }
-    if response.clicked() {
+    if choose {
         state.select(path.clone());
     }
-
     if expanded {
         let children = state.children.get(&path).cloned().unwrap_or_default();
         for child in children {
@@ -393,52 +350,80 @@ fn values_card(ui: &mut Ui, state: &mut EditorState, height: f32) {
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_min_height(height - 24.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(registry_editor::full_path(state.hive, &state.selected))
-                            .font(FontId::new(10.0, FontFamily::Monospace))
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {}",
-                            format::records(state.values.len() as u64),
-                            state
-                                .selected_value
-                                .as_deref()
-                                .map(registry_editor::display_value_name)
-                                .unwrap_or("значение не выбрано")
-                        ))
-                        .font(font(9.0))
-                        .color(TEXT_DIM),
-                    );
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if small_button(ui, "Удалить раздел", ph::TRASH, !state.selected.is_empty())
-                        .clicked()
-                    {
-                        state.open_delete_key();
+            let full_path = registry_editor::full_path(state.hive, &state.selected);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(full_path)
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(TEXT),
+                )
+                .wrap()
+                .selectable(true),
+            );
+            let selected_name = state
+                .selected_value
+                .as_deref()
+                .map(|name| {
+                    if name.is_empty() {
+                        crate::i18n::tr("(По умолчанию)", "(Default)")
+                    } else {
+                        name
                     }
-                    if small_button(ui, "Создать значение", ph::PLUS, true).clicked()
-                    {
-                        state.open_new_value();
-                    }
-                    if small_button(ui, "Создать раздел", ph::FOLDER_PLUS, true).clicked()
-                    {
-                        state.open_create_key();
-                    }
-                });
+                })
+                .unwrap_or(crate::i18n::tr("значение не выбрано", "no value selected"));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} · {}",
+                        format::records(state.values.len() as u64),
+                        selected_name
+                    ))
+                    .font(font(11.0))
+                    .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if small_button(
+                    ui,
+                    crate::i18n::tr("Создать раздел", "New key"),
+                    ph::FOLDER_PLUS,
+                    true,
+                )
+                .clicked()
+                {
+                    state.open_create_key();
+                }
+                if small_button(
+                    ui,
+                    crate::i18n::tr("Создать значение", "New value"),
+                    ph::PLUS,
+                    true,
+                )
+                .clicked()
+                {
+                    state.open_new_value();
+                }
+                if small_button(
+                    ui,
+                    crate::i18n::tr("Удалить раздел", "Delete key"),
+                    ph::TRASH,
+                    !state.selected.is_empty(),
+                )
+                .clicked()
+                {
+                    state.open_delete_key();
+                }
             });
 
             ui.add_space(7.0);
             widgets::line(ui);
             ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if small_button(
                     ui,
-                    "Изменить",
+                    crate::i18n::tr("Изменить", "Edit"),
                     ph::PENCIL_SIMPLE,
                     state.selected_value.is_some(),
                 )
@@ -449,7 +434,7 @@ fn values_card(ui: &mut Ui, state: &mut EditorState, height: f32) {
                 }
                 if small_button(
                     ui,
-                    "Удалить значение",
+                    crate::i18n::tr("Удалить значение", "Delete value"),
                     ph::TRASH,
                     state.selected_value.is_some(),
                 )
@@ -464,13 +449,16 @@ fn values_card(ui: &mut Ui, state: &mut EditorState, height: f32) {
             egui::ScrollArea::vertical()
                 .id_salt("registry-editor-values")
                 .auto_shrink([false, false])
-                .max_height(height - 155.0)
+                .max_height(ui.available_height().max(48.0))
                 .show(ui, |ui| {
                     if state.values.is_empty() {
                         ui.label(
-                            RichText::new("В этом разделе нет значений.")
-                                .font(font(10.0))
-                                .color(TEXT_DIM),
+                            RichText::new(crate::i18n::tr(
+                                "В этом разделе нет значений.",
+                                "No values in this key.",
+                            ))
+                            .font(font(10.0))
+                            .color(TEXT_DIM),
                         );
                     }
                     let mut action = ValueAction::None;
@@ -499,68 +487,49 @@ enum ValueAction {
 }
 
 fn value_row(ui: &mut Ui, row: &registry_editor::RegValueRow, selected: bool) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-    if selected {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), ACCENT_SOFT);
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(6), SURFACE_2);
-    }
-
-    ui.painter().text(
-        rect.left_center() + Vec2::new(8.0, -7.0),
-        Align2::LEFT_CENTER,
-        shorten(
-            if row.name.is_empty() {
-                "(По умолчанию)"
-            } else {
-                &row.name
-            },
-            46,
-        ),
-        font(10.0),
-        if selected { TEXT } else { TEXT_MUTED },
+    let name = if row.name.is_empty() {
+        crate::i18n::tr("(По умолчанию)", "(Default)")
+    } else {
+        &row.name
+    };
+    let type_and_size = crate::trf!(
+        "{} · {} байт",
+        "{} · {} bytes",
+        registry_editor::type_label(row.ty),
+        row.size
     );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(8.0, 7.0),
-        Align2::LEFT_CENTER,
-        format!(
-            "{} · {} байт",
-            registry_editor::type_label(row.ty),
-            row.size
-        ),
-        FontId::new(8.5, FontFamily::Monospace),
-        TEXT_DIM,
-    );
-    ui.painter().text(
-        egui::pos2(rect.right() - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        shorten(&row.preview, 70),
-        FontId::new(9.0, FontFamily::Monospace),
-        TEXT_MUTED,
-    );
-
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let preview = shorten(&row.preview, 100);
+    // Name, type and preview flow on separate wrapped lines. There is only
+    // one selection/edit hit target for this value; no painter text competes
+    // for the same horizontal coordinates.
+    let response = ui
+        .push_id(&row.name, |ui| {
+            ui.add(
+                egui::Button::selectable(
+                    selected,
+                    RichText::new(format!("{name}\n{type_and_size}\n{preview}"))
+                        .font(font(11.0))
+                        .color(if selected { TEXT } else { TEXT_MUTED }),
+                )
+                .wrap()
+                .min_size(egui::vec2(ui.available_width(), 42.0)),
+            )
+        })
+        .inner
+        .on_hover_text(format!("{name}\n{type_and_size}\n{}", row.preview));
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             true,
             selected,
             format!(
-                "{} · {} · {}",
-                if row.name.is_empty() {
-                    "(По умолчанию)"
-                } else {
-                    &row.name
-                },
+                "{name} · {} · {}",
                 registry_editor::type_label(row.ty),
                 row.preview
             ),
         )
     });
-    widgets::focus_ring(ui, &response, rect, 6);
+    widgets::focus_ring(ui, &response, response.rect, 6);
     response
 }
 
@@ -1284,38 +1253,16 @@ fn dialog_footer(ui: &mut Ui, label: &str, enabled: bool, action: &mut DialogAct
 }
 
 fn small_button(ui: &mut Ui, label: &str, icon: &str, enabled: bool) -> egui::Response {
-    let width = 150.0_f32.min(ui.available_width());
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(width, 30.0),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(format!("{icon}  {label}")).font(font(11.0)))
+            .min_size(egui::vec2(0.0, 28.0))
+            .corner_radius(6)
+            .wrap(),
     );
-    let fill = if !enabled {
-        SURFACE_2
-    } else if response.hovered() {
-        SURFACE_3
-    } else {
-        SURFACE_2
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        format!("{icon}  {label}"),
-        font(9.5),
-        if enabled { TEXT } else { TEXT_DIM },
-    );
-    let response = if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     if enabled {
-        widgets::focus_ring(ui, &response, rect, 7);
+        widgets::focus_ring(ui, &response, response.rect, 6);
     }
     response
 }

@@ -90,7 +90,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     let heading = if cleanup.results.is_empty() {
                         format!(
@@ -115,8 +115,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                     status_line(ui, cleanup);
                 });
 
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
+                ui.horizontal_wrapped(
                     |ui| {
                         let scanning = cleanup.is_scanning();
                         let cleaning = cleanup.is_cleaning();
@@ -991,13 +990,13 @@ fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(ph::WARNING)
                         .font(FontId::new(13.0, FontFamily::Proportional))
                         .color(color),
                 );
-                ui.label(RichText::new(text).font(font(9.5)).color(color));
+                ui.add(egui::Label::new(RichText::new(text).font(font(11.0)).color(color)).wrap());
             });
         });
 }

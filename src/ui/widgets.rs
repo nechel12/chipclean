@@ -1,8 +1,7 @@
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect,
-    Response, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType,
+    Align, Color32, CornerRadius, CursorIcon, Frame, Margin, Rect, Response, RichText, Sense,
+    Stroke, Ui, Vec2, WidgetInfo, WidgetType,
 };
-use egui_phosphor::regular as ph;
 
 use crate::{
     core::{
@@ -31,50 +30,25 @@ pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: u8) {
 }
 
 pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
-
-    let fill = if selected {
-        ACCENT_SOFT
-    } else if response.hovered() {
-        SURFACE_2
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-
-    if selected {
-        ui.painter().rect_filled(
-            Rect::from_min_size(rect.min + Vec2::new(0.0, 10.0), Vec2::new(3.0, 20.0)),
-            CornerRadius::same(2),
-            ACCENT,
-        );
-    }
-
     let foreground = if selected { TEXT } else { TEXT_MUTED };
-    ui.painter().text(
-        rect.left_center() + Vec2::new(16.0, 0.0),
-        Align2::LEFT_CENTER,
-        icon,
-        FontId::new(17.0, FontFamily::Proportional),
-        if selected { ACCENT } else { TEXT_DIM },
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(44.0, 0.0),
-        Align2::LEFT_CENTER,
-        label,
-        if selected {
-            font_semibold(13.0)
-        } else {
-            font(13.0)
-        },
-        foreground,
-    );
-
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let mut button = egui::Button::selectable(
+        selected,
+        RichText::new(format!("{icon}  {label}"))
+            .font(font(12.0))
+            .color(foreground),
+    )
+    .min_size(Vec2::new(ui.available_width(), 26.0))
+    .corner_radius(6)
+    .wrap();
+    if selected {
+        button = button.fill(ACCENT_SOFT).stroke(Stroke::new(1.0, ACCENT));
+    } else {
+        button = button.frame_when_inactive(false);
+    }
+    let response = ui.add(button).on_hover_cursor(CursorIcon::PointingHand);
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label));
-    focus_ring(ui, &response, rect, 8);
+    focus_ring(ui, &response, response.rect, 6);
     response
 }
 
@@ -84,75 +58,31 @@ pub fn category_row(
     checked: bool,
     outcome: Option<&ScanOutcome>,
 ) -> Response {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
-
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(9), SURFACE_2);
-    }
-
-    draw_checkbox(
+    let size = outcome.map(|outcome| format::bytes(outcome.bytes));
+    let right_text = size
+        .as_deref()
+        .or(if category.max_only { Some("max") } else { None });
+    let summary = if category.extra_confirmation {
+        format!(
+            "{} · {}",
+            category.summary,
+            tr("Требуется подтверждение", "Confirmation required")
+        )
+    } else {
+        category.summary.to_owned()
+    };
+    let enabled = ui.is_enabled();
+    selectable_row(
         ui,
-        rect.left_center() + Vec2::new(20.0, 0.0),
-        checked,
-        false,
-    );
-
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, 0.0),
-        Align2::LEFT_CENTER,
         category.icon,
-        FontId::new(19.0, FontFamily::Proportional),
-        group_color(category.group),
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(72.0, -9.0),
-        Align2::LEFT_CENTER,
         category.title,
-        font_semibold(12.0),
-        TEXT,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(72.0, 9.0),
-        Align2::LEFT_CENTER,
-        category.summary,
-        font(10.0),
-        TEXT_DIM,
-    );
-
-    let mut right = rect.right() - 12.0;
-
-    if category.extra_confirmation {
-        ui.painter().text(
-            egui::pos2(right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            ph::WARNING,
-            FontId::new(13.0, FontFamily::Proportional),
-            WARNING,
-        );
-        right -= 20.0;
-    }
-
-    if let Some(outcome) = outcome {
-        ui.painter().text(
-            egui::pos2(right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            format::bytes(outcome.bytes),
-            font_semibold(10.5),
-            if outcome.bytes > 0 { TEXT } else { TEXT_DIM },
-        );
-    } else if category.max_only {
-        ui.painter().text(
-            egui::pos2(right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            "max",
-            font(9.0),
-            TEXT_DIM,
-        );
-    }
-
-    let tooltip = crate::trf!(
+        &summary,
+        checked,
+        enabled,
+        group_color(category.group),
+        right_text,
+    )
+    .on_hover_text(crate::trf!(
         "{}\n{}\n{}\nПрава администратора: {}",
         "{}\n{}\n{}\nAdministrator rights: {}",
         category.title,
@@ -163,44 +93,12 @@ pub fn category_row(
         } else {
             tr("нет", "No")
         }
-    );
-
-    let response = response
-        .on_hover_text(tooltip)
-        .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::Checkbox,
-            true,
-            checked,
-            format!("{} — {}", category.title, category.summary),
-        )
-    });
-    focus_ring(ui, &response, rect, 9);
-    response
+    ))
 }
 
-fn draw_checkbox(ui: &mut Ui, center: egui::Pos2, checked: bool, muted: bool) {
-    let rect = Rect::from_center_size(center, Vec2::splat(18.0));
-    let outer = if muted { BORDER } else { ACCENT };
-
-    if checked {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), outer);
-        ui.painter().text(
-            center,
-            Align2::CENTER_CENTER,
-            ph::CHECK,
-            FontId::new(11.0, FontFamily::Proportional),
-            Color32::WHITE,
-        );
-    } else {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(5), BORDER);
-        ui.painter()
-            .rect_filled(rect.shrink(1.0), CornerRadius::same(4), BG);
-    }
-}
-
+/// Layout uses ordinary widgets rather than independently painted rectangles.
+/// The checkbox/title is the single interactive region; count and explanation
+/// wrap separately and cannot cover another clickable control.
 #[allow(clippy::too_many_arguments)]
 pub fn selectable_row(
     ui: &mut Ui,
@@ -212,76 +110,48 @@ pub fn selectable_row(
     accent: Color32,
     right_text: Option<&str>,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 54.0),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-
-    if response.hovered() && enabled {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(9), SURFACE_2);
-    }
-
-    draw_checkbox(
-        ui,
-        rect.left_center() + Vec2::new(20.0, 0.0),
-        checked,
-        !enabled,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, 0.0),
-        Align2::LEFT_CENTER,
-        icon,
-        FontId::new(19.0, FontFamily::Proportional),
-        accent,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(72.0, -9.0),
-        Align2::LEFT_CENTER,
-        title,
-        font_semibold(12.0),
-        TEXT,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(72.0, 9.0),
-        Align2::LEFT_CENTER,
-        summary,
-        font(10.0),
-        TEXT_DIM,
-    );
-
-    if let Some(right_text) = right_text {
-        ui.painter().text(
-            egui::pos2(rect.right() - 12.0, rect.center().y),
-            Align2::RIGHT_CENTER,
-            right_text,
-            font_semibold(10.5),
-            TEXT_MUTED,
-        );
-    }
-
-    let response = response.on_hover_text(format!("{title}\n{summary}"));
-
-    let response = if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    };
-
+    let mut value = checked;
+    let response = ui
+        .scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.spacing_mut().interact_size.y = 26.0;
+            let response = ui
+                .horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(icon).font(font(15.0)).color(accent));
+                    let response = ui.add_enabled(
+                        enabled,
+                        egui::Checkbox::new(
+                            &mut value,
+                            RichText::new(title).font(font_semibold(12.0)),
+                        ),
+                    );
+                    if let Some(text) = right_text {
+                        ui.label(
+                            RichText::new(text)
+                                .font(font_semibold(11.0))
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    response
+                })
+                .inner;
+            ui.add(
+                egui::Label::new(RichText::new(summary).font(font(11.0)).color(TEXT_DIM)).wrap(),
+            );
+            response
+        })
+        .inner
+        .on_hover_text(format!("{title}\n{summary}"));
     response.widget_info(|| {
         WidgetInfo::selected(
             WidgetType::Checkbox,
             enabled,
-            checked,
+            value,
             format!("{title} — {summary}"),
         )
     });
     if enabled {
-        focus_ring(ui, &response, rect, 9);
+        focus_ring(ui, &response, response.rect, 7);
     }
     response
 }
@@ -293,182 +163,71 @@ pub fn confirmation_checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> bo
     response.changed()
 }
 
-pub fn primary_button(ui: &mut Ui, label: &str, icon: &str, enabled: bool) -> Response {
-    let width = 172.0_f32.min(ui.available_width());
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(width, 38.0),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
+#[derive(Clone, Copy)]
+enum ActionStyle {
+    Primary,
+    Danger,
+    Secondary,
+}
 
-    let fill = if !enabled {
-        SURFACE_2
-    } else if response.is_pointer_button_down_on() {
-        ACCENT_DARK
-    } else if response.hovered() {
-        ACCENT_HOVER
+/// Let egui measure the localized label instead of shrinking a fixed-width hit
+/// rectangle independently of its text. Callers with multiple actions should
+/// put them in a horizontal_wrapped or vertical layout.
+fn action_button(
+    ui: &mut Ui,
+    label: &str,
+    icon: Option<&str>,
+    enabled: bool,
+    style: ActionStyle,
+) -> Response {
+    let text = if let Some(icon) = icon {
+        format!("{icon}  {label}")
     } else {
-        ACCENT
+        label.to_owned()
     };
-    let foreground = if enabled { Color32::WHITE } else { TEXT_DIM };
-
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        format!("{icon}  {label}"),
-        font_semibold(12.5),
-        foreground,
-    );
-
-    let response = if enabled {
+    let color = match style {
+        ActionStyle::Primary => Color32::WHITE,
+        ActionStyle::Danger => ACCENT,
+        ActionStyle::Secondary => TEXT,
+    };
+    let mut button = egui::Button::new(RichText::new(text).font(font_semibold(12.0)).color(color))
+        .min_size(Vec2::new(0.0, 34.0))
+        .corner_radius(8)
+        .wrap();
+    button = match style {
+        ActionStyle::Primary => button.fill(ACCENT_DARK),
+        ActionStyle::Danger => button.fill(SURFACE_2).stroke(Stroke::new(1.0, ACCENT)),
+        ActionStyle::Secondary => button.fill(SURFACE_2),
+    };
+    let response = ui.add_enabled(enabled, button);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
+    if enabled {
+        focus_ring(ui, &response, response.rect, 8);
         response.on_hover_cursor(CursorIcon::PointingHand)
     } else {
         response
-    };
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
-    if enabled {
-        focus_ring(ui, &response, rect, 9);
     }
-    response
+}
+
+pub fn primary_button(ui: &mut Ui, label: &str, icon: &str, enabled: bool) -> Response {
+    action_button(ui, label, Some(icon), enabled, ActionStyle::Primary)
 }
 
 pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let width = 172.0_f32.min(ui.available_width());
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(width, 38.0),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-
-    let fill = if !enabled {
-        SURFACE_2
-    } else if response.is_pointer_button_down_on() {
-        ACCENT
-    } else if response.hovered() {
-        ACCENT_SOFT
-    } else {
-        SURFACE_2
-    };
-    let foreground = if enabled { ACCENT } else { TEXT_DIM };
-
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(9),
-        Stroke::new(1.0, if enabled { ACCENT } else { BORDER }),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        font_semibold(12.0),
-        if enabled && response.is_pointer_button_down_on() {
-            Color32::WHITE
-        } else {
-            foreground
-        },
-    );
-
-    let response = if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    };
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, label));
-    if enabled {
-        focus_ring(ui, &response, rect, 9);
-    }
-    response
+    action_button(ui, label, None, enabled, ActionStyle::Danger)
 }
 
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
-    let width = 160.0_f32.min(ui.available_width());
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
-    let fill = if response.hovered() {
-        SURFACE_3
-    } else {
-        SURFACE_2
-    };
-
-    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        font(11.5),
-        TEXT,
-    );
-
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-    focus_ring(ui, &response, rect, 8);
-    response
+    action_button(ui, label, None, true, ActionStyle::Secondary)
 }
 
 pub fn secondary_button_icon(ui: &mut Ui, label: &str, icon: &str) -> Response {
-    let width = 160.0_f32.min(ui.available_width());
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::click());
-    let fill = if response.hovered() {
-        SURFACE_3
-    } else {
-        SURFACE_2
-    };
-
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        format!("{icon}  {label}"),
-        font_semibold(12.0),
-        TEXT,
-    );
-
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
-    focus_ring(ui, &response, rect, 9);
-    response
+    action_button(ui, label, Some(icon), true, ActionStyle::Secondary)
 }
 
 pub fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> bool {
-    let mut changed = false;
-
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).font(font(11.0)).color(TEXT_MUTED));
-        ui.add_space(2.0);
-
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(38.0, 21.0), Sense::click());
-        let t = ui.ctx().animate_bool(response.id, *value);
-        let background = if *value {
-            ACCENT
-        } else {
-            Color32::from_rgb(72, 72, 82)
-        };
-
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(11), background);
-        let knob_x = rect.left() + 11.0 + (rect.width() - 22.0) * t;
-        ui.painter()
-            .circle_filled(egui::pos2(knob_x, rect.center().y), 7.5, Color32::WHITE);
-
-        if response.clicked() {
-            *value = !*value;
-            changed = true;
-        }
-
-        let response = response.on_hover_cursor(CursorIcon::PointingHand);
-        response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, true, *value, label));
-        focus_ring(ui, &response, rect, 11);
-    });
-
-    changed
+    ui.checkbox(value, RichText::new(label).font(font(11.5)))
+        .changed()
 }
 
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) {
@@ -502,14 +261,43 @@ pub fn line(ui: &mut Ui) {
     ui.painter().rect_filled(rect, CornerRadius::ZERO, BORDER);
 }
 
+/// Keep the action area independent of the description. Long text wraps
+/// below the title and therefore cannot cover a badge or command button.
+pub fn info_panel(
+    ui: &mut Ui,
+    icon: &str,
+    title: &str,
+    description: &str,
+    color: Color32,
+    actions: impl FnOnce(&mut Ui),
+) {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(icon).font(font(17.0)).color(color));
+                ui.label(RichText::new(title).font(font_semibold(14.0)).color(TEXT));
+                actions(ui);
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(description)
+                        .font(font(11.5))
+                        .color(TEXT_MUTED),
+                )
+                .wrap(),
+            );
+        });
+}
+
 pub fn inline_hint(ui: &mut Ui, icon: &str, text: &str, color: Color32) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(icon)
-                .font(FontId::new(13.0, FontFamily::Proportional))
-                .color(color),
-        );
-        ui.label(RichText::new(text).font(font(10.5)).color(color));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(icon).font(font(13.0)).color(color));
+        ui.add(egui::Label::new(RichText::new(text).font(font(11.0)).color(color)).wrap());
     });
 }
 
@@ -534,5 +322,77 @@ pub fn risk_color(risk: Risk) -> Color32 {
         Risk::Safe => SUCCESS,
         Risk::Caution => WARNING,
         Risk::Advanced => ACCENT,
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    fn test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("semibold".into()), proportional);
+        ctx.set_fonts(fonts);
+        ctx
+    }
+
+    #[test]
+    fn localized_action_buttons_keep_distinct_hitboxes_at_compact_width() {
+        // No app, Windows API, configuration, file access or mutation worker.
+        for width in [340.0, 480.0, 720.0] {
+            for names in [
+                ["Новый раздел", "Новое значение", "Удалить выбранный раздел"],
+                ["New key", "New value", "Delete the selected registry key"],
+            ] {
+                let ctx = test_context();
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 420.0),
+                    )),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let rects = [
+                            secondary_button(ui, names[0]).rect,
+                            secondary_button(ui, names[1]).rect,
+                            danger_button(ui, names[2], true).rect,
+                        ];
+                        for (index, rect) in rects.iter().enumerate() {
+                            assert!(
+                                rect.right() <= ui.clip_rect().right() + 1.0,
+                                "{names:?}: {rect:?}"
+                            );
+                            assert!(rect.height() >= 26.0);
+                            for other in &rects[index + 1..] {
+                                assert!(
+                                    !rect.intersects(*other),
+                                    "Overlapping action hitboxes: {rect:?} and {other:?}"
+                                );
+                            }
+                        }
+                    });
+                });
+                output.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn wrapped_row_keeps_action_and_following_row_separate() {
+        let ctx = test_context();
+        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(340.0, 600.0))), ..Default::default() }, |ui| {
+            let first = selectable_row(ui, "", "Длинное название для проверки параметров автозагрузки", "A long explanation that includes its original path and wraps to multiple lines instead of overlapping the next selectable entry.", false, true, ACCENT, Some("123.45 GiB"));
+            let second = selectable_row(ui, "", "Second entry", "Separate action", false, true, ACCENT, None);
+            assert!(first.rect.bottom() <= second.rect.top());
+            assert!(first.rect.right() <= ui.clip_rect().right() + 1.0);
+            assert!(!first.rect.intersects(second.rect));
+        });
+        output.drop_without_applying_deltas();
     }
 }

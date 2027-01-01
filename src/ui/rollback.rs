@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local, Utc};
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, RichText, Sense,
-    Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Sense, Stroke, Ui,
+    Vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -51,83 +51,37 @@ pub fn show(ui: &mut Ui, state: &mut RollbackState) {
 }
 
 fn info_card(ui: &mut Ui, state: &mut RollbackState) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(11), ACCENT_SOFT);
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    ph::CLOCK_COUNTER_CLOCKWISE,
-                    FontId::new(22.0, FontFamily::Proportional),
-                    ACCENT,
+    widgets::info_panel(
+        ui,
+        ph::CLOCK_COUNTER_CLOCKWISE,
+        crate::i18n::tr("Единый центр отката", "Rollback center"),
+        crate::i18n::tr(
+            "Проверьте доступные резервные копии, карантин и отключённые записи автозагрузки. Некоторые объекты могут требовать ручного восстановления.",
+            "Review available backups, quarantined items and disabled startup entries. Some items may require manual recovery.",
+        ),
+        ACCENT,
+        |ui| {
+            if widgets::secondary_button_icon(
+                ui,
+                crate::i18n::tr("Точка восстановления", "Restore point"),
+                ph::SHIELD_CHECK,
+            )
+            .clicked()
+            {
+                state.create_restore_point();
+            }
+            if let Some(message) = &state.message {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&message.text)
+                            .font(font(11.0))
+                            .color(if message.is_error { ERROR } else { SUCCESS }),
+                    )
+                    .wrap(),
                 );
-
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Единый центр отката")
-                            .font(font_semibold(15.0))
-                            .color(TEXT),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "Восстановление реестра из .reg-бэкапов, возврат объектов из карантина следов и включение отключённой автозагрузки. Перед импортом .reg автоматически сохраняются страховые копии затронутых разделов.",
-                        )
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
-
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        ui.vertical(|ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if widgets::secondary_button_icon(
-                                        ui,
-                                        "Точка восстановления",
-                                        ph::SHIELD_CHECK,
-                                    )
-                                    .clicked()
-                                    {
-                                        state.create_restore_point();
-                                    }
-                                    ui.add_space(6.0);
-                                    widgets::badge(ui, "Undo", WARNING);
-                                },
-                            );
-                            if let Some(message) = &state.message {
-                                ui.add_space(4.0);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(&message.text)
-                                                .font(font(9.0))
-                                                .color(if message.is_error {
-                                                    ERROR
-                                                } else {
-                                                    SUCCESS
-                                                }),
-                                        );
-                                    },
-                                );
-                            }
-                        });
-                    },
-                );
-            });
-        });
+            }
+        },
+    );
 }
 
 fn summary(ui: &mut Ui, state: &mut RollbackState) {
@@ -405,221 +359,184 @@ enum RowAction {
 }
 
 fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction {
-    let mut action = RowAction::None;
-
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
+    ui.push_id(("rollback-backup", index), |ui| {
+        Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&backup.label)
+                            .font(font_semibold(12.0))
+                            .color(TEXT),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+                let mut details = vec![format::bytes(backup.size)];
+                if let Some(created) = backup.created_at.as_ref() {
+                    details.push(format_date(created));
+                }
+                details.push(crate::trf!(
+                    "Разделов: {}",
+                    "Keys: {}",
+                    backup.targets.len()
+                ));
                 ui.label(
-                    RichText::new(ph::ARCHIVE_BOX)
-                        .font(FontId::new(17.0, FontFamily::Proportional))
+                    RichText::new(details.join(" · "))
+                        .font(font(11.0))
                         .color(TEXT_MUTED),
                 );
-                ui.vertical(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(shorten(&backup.label, 78))
-                                .font(font_semibold(10.5))
-                                .color(TEXT),
-                        )
-                        .truncate(),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(backup.target_summary())
+                            .font(FontId::new(10.0, FontFamily::Monospace))
+                            .color(TEXT_DIM),
                     )
-                    .on_hover_text(&backup.label);
-
-                    let mut details = vec![format::bytes(backup.size)];
-                    if let Some(created) = backup.created_at.as_ref() {
-                        details.push(format_date(created));
-                    }
-                    details.push(format!("разделов: {}", backup.targets.len()));
+                    .wrap()
+                    .selectable(true),
+                )
+                .on_hover_text(
+                    backup
+                        .targets
+                        .iter()
+                        .map(crate::core::rollback::target_display)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+                if backup.truncated {
+                    widgets::inline_hint(
+                        ui,
+                        ph::WARNING,
+                        crate::i18n::tr(
+                            "Предпросмотр сокращён. Проверьте полный список перед восстановлением.",
+                            "Preview is shortened. Review all targets before restoring.",
+                        ),
+                        WARNING,
+                    );
+                }
+                if backup.deletes > 0 || backup.value_deletes > 0 {
                     ui.label(
-                        RichText::new(details.join(" · "))
-                            .font(font(9.5))
-                            .color(TEXT_MUTED),
+                        RichText::new(crate::trf!(
+                            "Удаляет разделов: {} · значений: {}",
+                            "Deletes keys: {} · values: {}",
+                            backup.deletes,
+                            backup.value_deletes
+                        ))
+                        .font(font(11.0))
+                        .color(ACCENT),
                     );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(backup.target_summary())
-                                .font(FontId::new(8.5, FontFamily::Monospace))
-                                .color(TEXT_DIM),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(
-                        backup
-                            .targets
-                            .iter()
-                            .map(crate::core::rollback::target_display)
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
-                    if backup.truncated {
-                        ui.label(
-                            RichText::new(
-                                "Предпросмотр сокращён; восстановление прочитает весь файл",
-                            )
-                            .font(font(8.5))
-                            .color(WARNING),
-                        );
-                    }
-                    if backup.deletes > 0 || backup.value_deletes > 0 {
-                        ui.label(
-                            RichText::new(format!(
-                                "Удаляет разделов: {} · значений: {}",
-                                backup.deletes, backup.value_deletes
-                            ))
-                            .font(font(8.5))
-                            .color(ACCENT),
-                        );
-                    }
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if compact_button(
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::secondary_button_icon(
                         ui,
-                        "Восстановить",
-                        ph::CLOCK_COUNTER_CLOCKWISE,
-                        ACCENT,
-                        true,
-                        ui.id().with(("rollback-restore", index)),
-                    )
-                    .clicked()
-                    {
-                        action = RowAction::Restore;
-                    }
-                    ui.add_space(6.0);
-                    if icon_button(
-                        ui,
+                        crate::i18n::tr("Открыть папку", "Open folder"),
                         ph::FOLDER_OPEN,
-                        ui.id().with(("rollback-folder", index)),
                     )
-                    .on_hover_text("Открыть папку бэкапа")
                     .clicked()
                     {
-                        action = RowAction::OpenFolder;
+                        return RowAction::OpenFolder;
                     }
-                });
-            });
-        });
-
-    action
+                    if widgets::primary_button(
+                        ui,
+                        crate::i18n::tr("Восстановить", "Restore"),
+                        ph::CLOCK_COUNTER_CLOCKWISE,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        return RowAction::Restore;
+                    }
+                    RowAction::None
+                })
+                .inner
+            })
+            .inner
+    })
+    .inner
 }
 
 fn trace_row(ui: &mut Ui, entry: &QuarantinedTrace, index: usize) -> bool {
-    let mut clicked = false;
-
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
+    ui.push_id(("rollback-trace", index), |ui| {
+        Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new(ph::FOOTPRINTS)
-                        .font(FontId::new(17.0, FontFamily::Proportional))
-                        .color(TEXT_MUTED),
+                    RichText::new(&entry.title)
+                        .font(font_semibold(12.0))
+                        .color(TEXT),
                 );
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(shorten(&entry.title, 70))
-                            .font(font_semibold(10.5))
-                            .color(TEXT),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(entry.original_path.display().to_string())
-                                .font(FontId::new(8.5, FontFamily::Monospace))
-                                .color(TEXT_DIM),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(entry.original_path.display().to_string());
-                    ui.label(
-                        RichText::new(format!("В карантине с {}", entry.quarantined_at))
-                            .font(font(9.0))
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(entry.original_path.display().to_string())
+                            .font(FontId::new(11.0, FontFamily::Monospace))
                             .color(TEXT_MUTED),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if compact_button(
-                        ui,
-                        "Вернуть",
-                        ph::ARROW_COUNTER_CLOCKWISE,
-                        ACCENT,
-                        true,
-                        ui.id().with(("rollback-trace", index)),
                     )
-                    .clicked()
-                    {
-                        clicked = true;
-                    }
-                });
-            });
-        });
-
-    clicked
+                    .wrap()
+                    .selectable(true),
+                );
+                ui.label(
+                    RichText::new(crate::trf!(
+                        "В карантине с {}",
+                        "Quarantined since {}",
+                        entry.quarantined_at
+                    ))
+                    .font(font(11.0))
+                    .color(TEXT_DIM),
+                );
+                widgets::secondary_button_icon(
+                    ui,
+                    crate::i18n::tr("Вернуть", "Restore"),
+                    ph::ARROW_COUNTER_CLOCKWISE,
+                )
+                .clicked()
+            })
+            .inner
+    })
+    .inner
 }
 
 fn startup_row(ui: &mut Ui, entry: &StartupEntry, index: usize) -> bool {
-    let mut clicked = false;
-
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(Margin::symmetric(12, 10))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
+    ui.push_id(("rollback-startup", index), |ui| {
+        Frame::new()
+            .fill(SURFACE)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.label(
-                    RichText::new(ph::ROCKET_LAUNCH)
-                        .font(FontId::new(17.0, FontFamily::Proportional))
-                        .color(TEXT_MUTED),
+                    RichText::new(&entry.title)
+                        .font(font_semibold(12.0))
+                        .color(TEXT),
                 );
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(shorten(&entry.title, 70))
-                            .font(font_semibold(10.5))
-                            .color(TEXT),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(shorten(&entry.command, 90))
-                                .font(FontId::new(8.5, FontFamily::Monospace))
-                                .color(TEXT_DIM),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&entry.command);
-                    ui.label(
-                        RichText::new(entry.source.label())
-                            .font(font(9.0))
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&entry.command)
+                            .font(FontId::new(11.0, FontFamily::Monospace))
                             .color(TEXT_MUTED),
-                    );
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if compact_button(
-                        ui,
-                        "Включить",
-                        ph::POWER,
-                        ACCENT,
-                        true,
-                        ui.id().with(("rollback-startup", index)),
                     )
+                    .wrap()
+                    .selectable(true),
+                );
+                ui.label(
+                    RichText::new(entry.source.label())
+                        .font(font(11.0))
+                        .color(TEXT_DIM),
+                );
+                widgets::secondary_button_icon(ui, crate::i18n::tr("Включить", "Enable"), ph::POWER)
                     .clicked()
-                    {
-                        clicked = true;
-                    }
-                });
-            });
-        });
-
-    clicked
+            })
+            .inner
+    })
+    .inner
 }
 
 fn journal_row(ui: &mut Ui, event: &JournalEvent) {
@@ -669,72 +586,6 @@ fn journal_row(ui: &mut Ui, event: &JournalEvent) {
                 });
             });
         });
-}
-
-fn compact_button(
-    ui: &mut Ui,
-    label: &str,
-    icon: &str,
-    color: Color32,
-    enabled: bool,
-    id: egui::Id,
-) -> egui::Response {
-    let width = 132.0_f32.min(ui.available_width());
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 30.0), Sense::hover());
-    let response = ui.interact(
-        rect,
-        id,
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(7),
-        if enabled && response.hovered() {
-            ACCENT_SOFT
-        } else {
-            SURFACE_3
-        },
-    );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        format!("{icon}  {label}"),
-        font(9.5),
-        if enabled { color } else { TEXT_DIM },
-    );
-
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    widgets::focus_ring(ui, &response, rect, 7);
-    response
-}
-
-fn icon_button(ui: &mut Ui, icon: &str, id: egui::Id) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-    let response = ui.interact(rect, id, Sense::click());
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(7),
-        if response.hovered() {
-            ACCENT_SOFT
-        } else {
-            SURFACE_3
-        },
-    );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::new(14.0, FontFamily::Proportional),
-        TEXT_MUTED,
-    );
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    widgets::focus_ring(ui, &response, rect, 7);
-    response
 }
 
 fn empty_hint(ui: &mut Ui, text: &str) {
@@ -809,7 +660,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
 
         ui.add_space(14.0);
         ui.label(
-            RichText::new(shorten(&request.title(), 90))
+            RichText::new(request.title())
                 .font(font_semibold(12.0))
                 .color(TEXT),
         );
@@ -953,13 +804,13 @@ fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(ph::WARNING)
                         .font(FontId::new(13.0, FontFamily::Proportional))
                         .color(color),
                 );
-                ui.label(RichText::new(text).font(font(9.5)).color(color));
+                ui.add(egui::Label::new(RichText::new(text).font(font(11.0)).color(color)).wrap());
             });
         });
 }

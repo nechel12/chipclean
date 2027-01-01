@@ -1,6 +1,6 @@
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect, RichText,
-    Sense, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Sense, Stroke, Ui,
+    Vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -41,49 +41,23 @@ pub fn show(ui: &mut Ui, state: &mut UninstallState) {
 }
 
 fn info_card(ui: &mut Ui) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(11), ACCENT_SOFT);
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    ph::PACKAGE,
-                    FontId::new(22.0, FontFamily::Proportional),
-                    ACCENT,
-                );
-
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Штатные деинсталляторы")
-                            .font(font_semibold(15.0))
-                            .color(TEXT),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "ChipClean не удаляет программы сам: он запускает официальный деинсталлятор выбранной программы. Store/MSIX-приложения, не попавшие в Uninstall, здесь не отображаются.",
-                        )
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
-
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        widgets::badge(ui, "Uninstall", SUCCESS);
-                    },
-                );
-            });
-        });
+    widgets::info_panel(
+        ui,
+        ph::PACKAGE,
+        crate::i18n::tr("Штатные деинсталляторы", "Registered uninstallers"),
+        crate::i18n::tr(
+            "ChipClean запускает зарегистрированный деинсталлятор выбранной программы. Приложения Store/MSIX без такой записи здесь не отображаются.",
+            "ChipClean launches the selected program's registered uninstaller. Store/MSIX apps without a registered uninstaller are not listed.",
+        ),
+        ACCENT,
+        |ui| {
+            widgets::badge(
+                ui,
+                crate::i18n::tr("Деинсталлятор", "Uninstaller"),
+                TEXT_MUTED,
+            );
+        },
+    );
 }
 
 fn summary(ui: &mut Ui, state: &mut UninstallState) {
@@ -93,7 +67,7 @@ fn summary(ui: &mut Ui, state: &mut UninstallState) {
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     let total = state.entries.len();
                     let shown = state.filtered_indices().len();
@@ -121,7 +95,7 @@ fn summary(ui: &mut Ui, state: &mut UninstallState) {
                     }
                 });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if widgets::secondary_button_icon(ui, "Обновить", ph::ARROW_CLOCKWISE).clicked()
                     {
                         state.refresh();
@@ -325,156 +299,27 @@ fn list(ui: &mut Ui, state: &mut UninstallState) {
 }
 
 fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> bool {
-    let (rect, row_response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 68.0), Sense::hover());
-
-    let fill = if row_response.hovered() {
-        SURFACE_2
-    } else {
-        SURFACE
-    };
-    ui.painter().rect_filled(rect, CornerRadius::same(9), fill);
-
-    ui.painter().text(
-        rect.left_center() + Vec2::new(20.0, 0.0),
-        Align2::LEFT_CENTER,
-        ph::PACKAGE,
-        FontId::new(20.0, FontFamily::Proportional),
-        if entry.command.is_some() {
-            ACCENT
-        } else {
-            TEXT_DIM
-        },
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, -14.0),
-        Align2::LEFT_CENTER,
-        shorten(&entry.display_name, 54),
-        font_semibold(12.5),
-        TEXT,
-    );
-
-    let mut details = Vec::new();
-    if !entry.version.trim().is_empty() {
-        details.push(format!("v{}", entry.version.trim()));
-    }
-    details.push(entry.publisher.clone());
-    if entry.size_kb > 0 {
-        details.push(format::bytes(u64::from(entry.size_kb) * 1024));
-    }
-    details.push(entry.source.label().to_owned());
-
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, 6.0),
-        Align2::LEFT_CENTER,
-        shorten(&details.join(" · "), 90),
-        font(9.5),
-        TEXT_MUTED,
-    );
-
-    if let Some(location) = entry.install_location.as_ref().filter(|path| path.is_dir()) {
-        let folder_rect = Rect::from_center_size(
-            egui::pos2(rect.right() - 140.0, rect.center().y),
-            Vec2::splat(32.0),
-        );
-        let folder_response = ui.interact(
-            folder_rect,
-            ui.id().with(("program-folder", index)),
-            Sense::click(),
-        );
-        ui.painter().rect_filled(
-            folder_rect,
-            CornerRadius::same(8),
-            if folder_response.hovered() {
-                ACCENT_SOFT
-            } else {
-                SURFACE_3
-            },
-        );
-        ui.painter().text(
-            folder_rect.center(),
-            Align2::CENTER_CENTER,
-            ph::FOLDER_OPEN,
-            FontId::new(15.0, FontFamily::Proportional),
-            TEXT_MUTED,
-        );
-        let folder_response = folder_response
-            .on_hover_text("Открыть папку установки")
-            .on_hover_cursor(CursorIcon::PointingHand);
-        folder_response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                format!("Открыть папку установки {}", entry.display_name),
-            )
-        });
-        widgets::focus_ring(ui, &folder_response, folder_rect, 8);
-        if folder_response.clicked()
-            && let Err(err) = config::open_dir(location)
-        {
-            tracing::warn!(%err, path = %location.display(), "failed to open install location");
-        }
-    }
-
-    let button_rect = Rect::from_center_size(
-        egui::pos2(rect.right() - 64.0, rect.center().y),
-        Vec2::new(104.0, 32.0),
-    );
-    let enabled = entry.command.is_some();
-    let button_response = ui.interact(
-        button_rect,
-        ui.id().with(("program-uninstall", index)),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let button_fill = if enabled && button_response.hovered() {
-        ACCENT_SOFT
-    } else {
-        SURFACE_3
-    };
-    ui.painter()
-        .rect_filled(button_rect, CornerRadius::same(8), button_fill);
-    ui.painter().text(
-        button_rect.center(),
-        Align2::CENTER_CENTER,
-        if enabled {
-            "Удалить"
-        } else {
-            "Недоступно"
-        },
-        font(10.0),
-        if enabled { ACCENT } else { TEXT_DIM },
-    );
-
-    let button_response = if enabled {
-        button_response
-            .on_hover_text(format!(
-                "Запустить штатный деинсталлятор\n{}",
-                entry.command_display
-            ))
-            .on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        button_response.on_hover_text("Штатный деинсталлятор не найден")
-    };
-
-    button_response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            enabled,
-            format!("Удалить {}", entry.display_name),
-        )
-    });
-    if enabled {
-        widgets::focus_ring(ui, &button_response, button_rect, 8);
-    }
-
-    let row_response = row_response.on_hover_text(&entry.key_display);
-    let _ = row_response;
-
-    button_response.clicked() && enabled
+    ui.push_id(("program",index),|ui| {
+        Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(12)).show(ui,|ui|{
+            ui.set_min_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(&entry.display_name).font(font_semibold(12.0)).color(TEXT)).wrap().selectable(true)).on_hover_text(&entry.key_display);
+            let mut details=Vec::new();
+            if !entry.version.trim().is_empty(){details.push(format!("v{}",entry.version.trim()));}
+            details.push(entry.publisher.clone());
+            if entry.size_kb>0{details.push(format::bytes(u64::from(entry.size_kb)*1024));}
+            details.push(entry.source.label().to_owned());
+            ui.add(egui::Label::new(RichText::new(details.join(" · ")).font(font(11.0)).color(TEXT_MUTED)).wrap());
+            ui.horizontal_wrapped(|ui|{
+                if let Some(location)=entry.install_location.as_ref().filter(|path|path.is_dir()){
+                    if widgets::secondary_button_icon(ui,crate::i18n::tr("Открыть папку","Open install folder"),ph::FOLDER_OPEN).clicked()&&let Err(err)=config::open_dir(location){
+                        tracing::warn!(%err,path=%location.display(),"failed to open install location");
+                    }
+                }
+                let enabled=entry.command.is_some();
+                widgets::danger_button(ui,if enabled{crate::i18n::tr("Запустить деинсталлятор","Run uninstaller")}else{crate::i18n::tr("Недоступно","Unavailable")},enabled).on_hover_text(if enabled{entry.command_display.as_str()}else{crate::i18n::tr("Штатный деинсталлятор не найден","Registered uninstaller unavailable")}).clicked()&&enabled
+            }).inner
+        }).inner
+    }).inner
 }
 
 fn empty_card(ui: &mut Ui, text: &str) {
@@ -522,7 +367,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                modal_stat(ui, "Программа", &shorten(&entry.display_name, 42), TEXT);
+                modal_stat(ui, "Программа", &entry.display_name, TEXT);
                 ui.add_space(24.0);
                 modal_stat(
                     ui,
@@ -698,14 +543,4 @@ fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
                 ui.label(RichText::new(text).font(font(9.5)).color(color));
             });
         });
-}
-
-fn shorten(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-
-    let mut shortened: String = text.chars().take(max_chars).collect();
-    shortened.push('…');
-    shortened
 }

@@ -1,7 +1,4 @@
-use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Sense, Stroke, Ui,
-    Vec2,
-};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke, Ui};
 use egui_phosphor::regular as ph;
 
 use crate::{
@@ -44,45 +41,24 @@ pub fn show(ui: &mut Ui, state: &mut SnapshotState) {
 }
 
 fn info_card(ui: &mut Ui) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(13))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(ph::CAMERA)
-                        .font(FontId::new(19.0, FontFamily::Proportional))
-                        .color(ACCENT),
-                );
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Снимки реестра")
-                            .font(font_semibold(13.0))
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Снимок сохраняет разделы, значения и хеши данных, а также полные .reg-копии выбранных веток, если они помещаются в лимит. Можно сравнить состояние и восстановить выбранные ветки из снимка.",
-                        )
-                        .font(font(10.0))
-                        .color(TEXT_MUTED),
-                    );
-                });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if widgets::secondary_button(ui, "Открыть папку").clicked()
-                            && let Err(err) = config::open_dir(&config::snapshots_dir())
-                        {
-                            tracing::warn!(%err, "failed to open snapshots directory");
-                        }
-                    },
-                );
-            });
-        });
+    widgets::info_panel(
+        ui,
+        ph::CAMERA,
+        crate::i18n::tr("Снимки реестра", "Registry snapshots"),
+        crate::i18n::tr(
+            "Снимки позволяют сравнивать значения и разделы. Восстановление возможно только из подготовленных совместимых резервных копий.",
+            "Snapshots allow comparison of keys and values. Restoration requires compatible, prepared backups.",
+        ),
+        ACCENT,
+        |ui| {
+            if widgets::secondary_button(ui, crate::i18n::tr("Открыть папку", "Open folder"))
+                .clicked()
+                && let Err(err) = config::open_dir(&config::snapshots_dir())
+            {
+                tracing::warn!(%err,"failed to open snapshots directory");
+            }
+        },
+    );
 }
 
 fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
@@ -98,7 +74,7 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
                     .color(TEXT),
             );
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_enabled(
                     !state.is_busy(),
                     egui::TextEdit::singleline(&mut state.name)
@@ -142,7 +118,7 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
             widgets::line(ui);
             ui.add_space(6.0);
             ui.label(RichText::new("Своя ветка").font(font(9.5)).color(TEXT_DIM));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("snapshot-custom-hive")
                     .selected_text(state.custom_hive.label())
                     .width(210.0)
@@ -173,7 +149,7 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
                 }
             });
             for root in state.custom_roots.clone() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut checked = state.is_root_selected(&root);
                     if widgets::confirmation_checkbox(
                         ui,
@@ -212,7 +188,7 @@ fn list_card(ui: &mut Ui, state: &mut SnapshotState) {
         .corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Сохранённые снимки")
                         .font(font_semibold(13.0))
@@ -280,111 +256,76 @@ fn snapshot_row(
     meta: &SnapshotMeta,
     selected: bool,
 ) -> (bool, bool) {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::click());
-    if selected {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), ACCENT_SOFT);
-    } else if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), SURFACE_2);
-    }
-    ui.painter().text(
-        rect.left_center() + Vec2::new(12.0, -10.0),
-        Align2::LEFT_CENTER,
-        &meta.name,
-        font_semibold(11.5),
-        if selected { TEXT } else { TEXT_MUTED },
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(12.0, 9.0),
-        Align2::LEFT_CENTER,
-        format!(
-            "{} · {} разделов · {} значений · {}",
-            format_date(&meta.created_at),
-            meta.keys,
-            meta.values,
-            format::bytes(state.snapshot_size(meta))
-        ),
-        font(9.0),
-        TEXT_DIM,
+    let details = crate::trf!(
+        "{} · {} разделов · {} значений · {}",
+        "{} · {} keys · {} values · {}",
+        format_date(&meta.created_at),
+        meta.keys,
+        meta.values,
+        format::bytes(state.snapshot_size(meta))
     );
     let (status, status_color) = if meta.incomplete {
-        ("неполный", WARNING)
+        (crate::i18n::tr("неполный", "incomplete"), WARNING)
     } else if meta.truncated {
-        ("обрезан", WARNING)
+        (crate::i18n::tr("обрезан", "truncated"), WARNING)
     } else if meta.backups.is_empty() {
-        ("без копии", WARNING)
+        (crate::i18n::tr("без копии", "no backup"), WARNING)
     } else {
-        ("снимок", TEXT_DIM)
+        (crate::i18n::tr("снимок", "snapshot"), TEXT_MUTED)
     };
-    ui.painter().text(
-        egui::pos2(rect.right() - 66.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        status,
-        font(9.0),
-        status_color,
-    );
-
-    let delete_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - 28.0, rect.center().y),
-        Vec2::new(34.0, 24.0),
-    );
-    let delete_response = ui.interact(
-        delete_rect,
-        ui.id().with(("snapshot-delete", &meta.id)),
-        Sense::click(),
-    );
-    ui.painter().text(
-        delete_rect.center(),
-        Align2::CENTER_CENTER,
-        ph::TRASH,
-        FontId::new(13.0, FontFamily::Proportional),
-        if delete_response.hovered() {
-            ACCENT
-        } else {
-            TEXT_DIM
-        },
-    );
-
-    let response = response.on_hover_text(format!(
-        "{}\n{}",
-        meta.name,
-        meta.roots
-            .iter()
-            .map(SnapshotRoot::display)
-            .collect::<Vec<_>>()
-            .join("\n")
-    ));
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            true,
-            selected,
-            format!(
-                "{} · {} · {} разделов · {} значений",
-                meta.name,
-                format_date(&meta.created_at),
-                meta.keys,
-                meta.values
-            ),
-        )
-    });
-    widgets::focus_ring(ui, &response, rect, 8);
-
-    delete_response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            true,
-            format!("Удалить снимок {}", meta.name),
-        )
-    });
-    widgets::focus_ring(ui, &delete_response, delete_rect, 6);
-
-    (
-        response.clicked() && !delete_response.clicked(),
-        delete_response.clicked(),
-    )
+    ui.push_id(&meta.id, |ui| {
+        let response = ui
+            .add(
+                egui::Button::selectable(
+                    selected,
+                    RichText::new(&meta.name)
+                        .font(font_semibold(12.0))
+                        .color(TEXT),
+                )
+                .wrap()
+                .min_size(egui::vec2(ui.available_width(), 30.0)),
+            )
+            .on_hover_text(
+                meta.roots
+                    .iter()
+                    .map(SnapshotRoot::display)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                selected,
+                format!("{} · {}", meta.name, details),
+            )
+        });
+        widgets::focus_ring(ui, &response, response.rect, 7);
+        let delete_response = ui
+            .horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&details).font(font(11.0)).color(TEXT_MUTED));
+                widgets::badge(ui, status, status_color);
+                let response = ui.add_enabled(
+                    !state.is_busy(),
+                    egui::Button::new(crate::i18n::tr("Удалить снимок", "Delete snapshot")),
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::WidgetType::Button,
+                        !state.is_busy(),
+                        format!(
+                            "{} {}",
+                            crate::i18n::tr("Удалить снимок", "Delete snapshot"),
+                            meta.name
+                        ),
+                    )
+                });
+                response
+            })
+            .inner;
+        (response.clicked(), delete_response.clicked())
+    })
+    .inner
 }
 
 fn diff_card(ui: &mut Ui, state: &mut SnapshotState) {
