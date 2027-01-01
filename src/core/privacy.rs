@@ -1377,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_self_deletes_the_key_tree() {
+    fn remove_self_refuses_to_delete_the_key_tree() {
         use windows_registry::CURRENT_USER;
 
         let _guard = crate::core::registry_test_guard();
@@ -1415,9 +1415,15 @@ mod tests {
         assert_eq!(scan.registry, 4);
 
         let report = clean_target(&target);
-        assert_eq!(report.registry, 4);
-        assert!(report.errors.is_empty());
-        assert!(CURRENT_USER.open(&key_path).is_err());
+        assert_eq!(report.registry, 0);
+        assert!(!report.errors.is_empty());
+        let parent = CURRENT_USER.open(&key_path).unwrap();
+        assert_eq!(parent.get_string("One").unwrap(), "1");
+        let child = parent.open("Child").unwrap();
+        assert_eq!(child.get_string("Keep").unwrap(), "1");
+        drop(child);
+        drop(parent);
+        let _ = CURRENT_USER.remove_tree(&key_path);
     }
 
     #[test]
