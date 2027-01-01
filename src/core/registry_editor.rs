@@ -74,18 +74,6 @@ fn export_view() -> crate::core::registry_export::ExportView {
     }
 }
 
-fn apply_view(options: &mut windows_registry::OpenOptions<'_>) {
-    match current_view() {
-        RegistryView::Native => {}
-        RegistryView::Wow32 => {
-            options.wow64_32();
-        }
-        RegistryView::Wow64 => {
-            options.wow64_64();
-        }
-    }
-}
-
 pub const REG_SZ: u32 = 1;
 pub const REG_EXPAND_SZ: u32 = 2;
 pub const REG_BINARY: u32 = 3;
@@ -150,6 +138,15 @@ pub struct RegValueRow {
     pub ty: u32,
     pub preview: String,
     pub size: usize,
+    digest: crate::core::hash::Sha256Digest,
+}
+
+impl RegValueRow {
+    pub fn matches_raw(&self, value: &windows_registry::Value) -> bool {
+        self.ty == u32::from(value.ty())
+            && self.size == value.len()
+            && self.digest == crate::core::hash::sha256_bytes(value.as_ref())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,47 +164,39 @@ pub struct KeyStats {
 }
 
 pub fn open_key(hive: EditorHive, path: &str) -> Result<Key> {
-    let mut options = hive.root().options();
-    options.read();
-    apply_view(&mut options);
-    options
-        .open(path)
+    crate::core::registry_export::open_checked(hive.root(), path, export_view(), false, false)?
         .with_context(|| format!("не удалось открыть {}", full_path(hive, path)))
+}
+
+pub(crate) fn ensure_writable_hive(hive: EditorHive) -> Result<()> {
+    if matches!(hive, EditorHive::Hkcr | EditorHive::Hkcc) {
+        bail!(crate::i18n::tr(
+            "HKCR и HKCC являются псевдонимами; запись и восстановление через них недоступны. Выберите физический раздел.",
+            "HKCR and HKCC are aliases; writing and restoration through them is unavailable. Select a physical key."
+        ));
+    }
+    Ok(())
 }
 
 /// Distinguish absence from ACL/I/O errors during preflight.
 pub(crate) fn key_exists_checked(hive: EditorHive, path: &str) -> Result<bool> {
-    let mut options = hive.root().options();
-    options.read();
-    apply_view(&mut options);
-    match options.open(path) {
-        Ok(_) => Ok(true),
-        Err(err) if matches!(err.code().0 as u32, 0x8007_0002 | 0x8007_0003) => Ok(false),
-        Err(err) => Err(err.into()),
-    }
+    ensure_writable_hive(hive)?;
+    Ok(
+        crate::core::registry_export::open_checked(hive.root(), path, export_view(), false, false)?
+            .is_some(),
+    )
 }
 
 pub(crate) fn open_key_rw(hive: EditorHive, path: &str) -> Result<Key> {
-    let mut options = hive.root().options();
-    options.read().write();
-    apply_view(&mut options);
-    options
-        .open(path)
+    ensure_writable_hive(hive)?;
+    crate::core::registry_export::open_checked(hive.root(), path, export_view(), true, false)?
         .with_context(|| format!("не удалось открыть для записи {}", full_path(hive, path)))
 }
 
-/// Открывает (или создаёт) ключ для записи.
+/// Открывает (или создаёт) ключ для записи, не переходя по ссылкам.
 pub(crate) fn open_or_create_key(hive: EditorHive, path: &str) -> Result<Key> {
-    let mut options = hive.root().options();
-    options.read().write().create();
-    apply_view(&mut options);
-    if path.trim().is_empty() {
-        return options
-            .open("")
-            .with_context(|| format!("не удалось открыть {}", full_path(hive, path)));
-    }
-    options
-        .open(path)
+    ensure_writable_hive(hive)?;
+    crate::core::registry_export::open_checked(hive.root(), path, export_view(), true, true)?
         .with_context(|| format!("не удалось создать {}", full_path(hive, path)))
 }
 
@@ -227,6 +216,7 @@ pub fn list_values(hive: EditorHive, path: &str) -> Result<Vec<RegValueRow>> {
             ty: u32::from(value.ty()),
             preview: preview_value(&value),
             size: value.len(),
+            digest: crate::core::hash::sha256_bytes(value.as_ref()),
         });
     }
     rows.sort_by_key(|row| row.name.to_lowercase());
@@ -278,6 +268,7 @@ pub fn read_value_text(hive: EditorHive, path: &str, name: &str) -> Result<(u32,
 }
 
 pub(crate) fn checked_value(key: &Key, name: &str) -> Result<Option<windows_registry::Value>> {
+    crate::core::registry_export::check_value_name(name)?;
     match key.get_value(name) {
         Ok(value) => Ok(Some(value)),
         Err(err) if err.code().0 == 0x8007_0002_u32 as i32 => Ok(None),
@@ -340,11 +331,18 @@ pub fn delete_value(
     hive: EditorHive,
     path: &str,
     name: &str,
+    expected: &ValueSnapshot,
     backup_dir: &Path,
 ) -> Result<PathBuf> {
     let _mutation = mutation_guard()?;
     let key = open_key_rw(hive, path)?;
     let before = checked_value(&key, name)?.context("значение уже отсутствует")?;
+    if &ValueSnapshot::from_value(&before) != expected {
+        bail!(crate::i18n::tr(
+            "Значение изменилось после открытия диалога; удаление отменено.",
+            "The value changed after the confirmation opened; deletion canceled."
+        ));
+    }
     let backup = backup_values_to(
         hive,
         path,
@@ -367,6 +365,7 @@ pub fn delete_value(
 }
 
 pub(crate) fn remove_value_raw(hive: EditorHive, path: &str, name: &str) -> Result<()> {
+    crate::core::registry_export::check_value_name(name)?;
     let key = open_key_rw(hive, path)?;
     key.remove_value(name)
         .with_context(|| format!("не удалось удалить значение {}", display_value_name(name)))?;
@@ -385,18 +384,9 @@ pub fn create_key(
         bail!("Имя раздела не должно быть пустым или содержать \\");
     }
     let parent = open_key_rw(hive, parent_path)?;
-    if parent
-        .keys()?
-        .any(|existing| existing.eq_ignore_ascii_case(name))
-    {
-        bail!("Раздел уже существует");
-    }
-    // Creating a key is additive: the parent values are not modified, and a
-    // backup of the whole parent (possibly the entire hive) is both useless and
-    // dangerous for memory/disk usage. The journal records how to undo it.
-    parent
-        .create(name)
-        .with_context(|| format!("не удалось создать раздел {name}"))?;
+    // Creating a key is additive. OPEN_LINK plus the disposition also
+    // detects a key/link appearing after the user confirmed the action.
+    crate::core::registry_export::create_checked_child(&parent, name, export_view())?;
     journal(json!({
         "ts": Utc::now().to_rfc3339(),
         "event": "registry_key_created",
@@ -877,6 +867,7 @@ pub fn value_to_text(value: &windows_registry::Value) -> String {
 }
 
 pub fn write_raw(key: &Key, name: &str, ty: u32, text: &str) -> Result<()> {
+    crate::core::registry_export::check_value_name(name)?;
     match ty {
         REG_SZ => key.set_string(name, text)?,
         REG_EXPAND_SZ => key.set_expand_string(name, text)?,
@@ -1171,7 +1162,14 @@ mod tests {
         let (_, text) = read_value_text(EditorHive::Hkcu, &parent, "Number").unwrap();
         assert_eq!(text, "42");
 
-        let backup = delete_value(EditorHive::Hkcu, &parent, "Text", dir.path()).unwrap();
+        let expected = ValueSnapshot::from_value(&key.get_value("Text").unwrap());
+        key.set_string("Text", "newer").unwrap();
+        assert!(delete_value(EditorHive::Hkcu, &parent, "Text", &expected, dir.path()).is_err());
+        assert_eq!(key.get_string("Text").unwrap(), "newer");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let expected = ValueSnapshot::from_value(&key.get_value("Text").unwrap());
+        let backup =
+            delete_value(EditorHive::Hkcu, &parent, "Text", &expected, dir.path()).unwrap();
         assert!(backup.is_file());
         assert!(key.get_value("Text").is_err());
 
@@ -1207,9 +1205,12 @@ mod tests {
         let limited = key_stats(EditorHive::Hkcu, &child_path, 1).unwrap();
         assert!(limited.truncated);
 
-        let backup = delete_key(EditorHive::Hkcu, &child_path, dir.path()).unwrap();
-        assert!(backup.is_file());
-        assert!(CURRENT_USER.open(&child_path).is_err());
+        assert!(create_key(EditorHive::Hkcu, &parent, "Child", dir.path()).is_err());
+        assert!(delete_key(EditorHive::Hkcu, &child_path, dir.path()).is_err());
+        let child = CURRENT_USER.open(&child_path).unwrap();
+        assert_eq!(child.get_string("Value").unwrap(), "hello");
+        assert!(child.open("Grand").is_ok());
+        drop(child);
 
         let _ = CURRENT_USER.remove_tree(&parent);
     }

@@ -152,19 +152,6 @@ impl ChipCleanApp {
         }
     }
 
-    fn poll_preview_requests(&mut self) {
-        for path in config::take_preview_requests() {
-            if self.registry_editor.enqueue_import_path(path) {
-                self.page = Page::RegistryEditor;
-            } else {
-                self.toast(crate::i18n::tr(
-                    "Очередь предпросмотра .reg заполнена",
-                    ".reg preview queue is full",
-                ));
-            }
-        }
-    }
-
     pub fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some(Toast {
             text: text.into(),
@@ -211,7 +198,6 @@ impl ChipCleanApp {
 
 impl eframe::App for ChipCleanApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_preview_requests();
         self.cleanup.poll();
         self.cleanup.poll_clean();
         self.registry.poll_scan();

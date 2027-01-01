@@ -4,10 +4,14 @@ use std::{collections::VecDeque, fmt::Write};
 
 use anyhow::{Result, bail};
 use windows::Win32::{
-    Foundation::{ERROR_SUCCESS, FILETIME},
-    System::Registry::{HKEY, RegEnumKeyExW, RegEnumValueW, RegQueryInfoKeyW},
+    Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, FILETIME},
+    System::Registry::{
+        HKEY, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE, REG_CREATE_KEY_DISPOSITION,
+        REG_CREATED_NEW_KEY, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegCreateKeyExW, RegEnumKeyExW,
+        RegEnumValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW,
+    },
 };
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR, w};
 use windows_registry::{Key, Type, Value};
 
 const MAX_EXPORT_TEXT_BYTES: usize = 60 * 1024 * 1024;
@@ -48,6 +52,165 @@ impl ExportView {
             Self::Native => unreachable!(),
         }
     }
+}
+
+/// Explicit WOW flags on every relative open, including descendants. The
+/// predefined hives HKCR/HKCC are aliases, not physical mutation targets;
+/// callers must reject writes to those hives before opening.
+fn key_access(view: ExportView, write: bool) -> REG_SAM_FLAGS {
+    KEY_READ
+        | if write { KEY_WRITE } else { REG_SAM_FLAGS(0) }
+        | match view.concrete() {
+            ExportView::Wow32 => KEY_WOW64_32KEY,
+            ExportView::Wow64 => KEY_WOW64_64KEY,
+            ExportView::Native => unreachable!(),
+        }
+}
+
+pub(crate) fn check_value_name(name: &str) -> Result<()> {
+    if name.contains('\0') || name.eq_ignore_ascii_case("SymbolicLinkValue") {
+        bail!(crate::i18n::tr(
+            "Недопустимое или зарезервированное имя значения реестра.",
+            "Invalid or reserved registry value name."
+        ));
+    }
+    Ok(())
+}
+
+fn checked_component(name: &str) -> Result<Vec<u16>> {
+    if name.is_empty() || name.contains(['\\', '\0', '\r', '\n']) || matches!(name, "." | "..") {
+        bail!(crate::i18n::tr(
+            "Недопустимый компонент пути реестра.",
+            "Invalid registry path component."
+        ));
+    }
+    Ok(crate::win::wide(name))
+}
+
+/// A registry link has the reserved SymbolicLinkValue value. Query only its
+/// metadata, never follow or read its destination. Refuse all ambiguity,
+/// including a regular key using the reserved name. An open handle remains
+/// bound to the opened key; later steps must use this handle, not a path.
+fn reject_link(key: &Key) -> Result<()> {
+    let mut len = 0;
+    let status = unsafe {
+        RegQueryValueExW(
+            HKEY(key.as_raw()),
+            w!("SymbolicLinkValue"),
+            None,
+            None,
+            None,
+            Some(&mut len),
+        )
+    };
+    if status != ERROR_FILE_NOT_FOUND {
+        bail!(crate::i18n::tr(
+            "Символическая ссылка реестра или неопределённый тип раздела; операция недоступна.",
+            "Registry link or uncertain key type; operation unavailable."
+        ));
+    }
+    Ok(())
+}
+
+fn open_component(parent: &Key, name: &str, view: ExportView, write: bool) -> Result<Option<Key>> {
+    // The empty string is allowed only for a predefined physical root.
+    let name = if name.is_empty() {
+        vec![0]
+    } else {
+        checked_component(name)?
+    };
+    let mut raw = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY(parent.as_raw()),
+            PCWSTR(name.as_ptr()),
+            Some(REG_OPTION_OPEN_LINK.0),
+            key_access(view, write),
+            &mut raw,
+        )
+    };
+    if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        bail!("RegOpenKeyExW: {}", status.0);
+    }
+    let key = unsafe { Key::from_raw(raw.0) };
+    reject_link(&key)?;
+    Ok(Some(key))
+}
+
+fn create_component(
+    parent: &Key,
+    name: &str,
+    view: ExportView,
+    write: bool,
+    require_new: bool,
+) -> Result<Key> {
+    let name = checked_component(name)?;
+    let mut raw = HKEY::default();
+    let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
+    // MS-RRP BaseRegCreateKey defines OPEN_LINK: if the component appeared
+    // concurrently and is a link, return the link itself, not its target.
+    // If the local provider rejects the flag, fail closed; never retry with 0.
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY(parent.as_raw()),
+            PCWSTR(name.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_OPEN_LINK,
+            key_access(view, write),
+            None,
+            &mut raw,
+            Some(&mut disposition),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        bail!("RegCreateKeyExW (OPEN_LINK): {}", status.0);
+    }
+    let key = unsafe { Key::from_raw(raw.0) };
+    reject_link(&key)?;
+    if require_new && disposition != REG_CREATED_NEW_KEY {
+        bail!(crate::i18n::tr(
+            "Раздел уже существует.",
+            "The key already exists."
+        ));
+    }
+    Ok(key)
+}
+
+/// Walk one component at a time relative to the preceding handle. Applying
+/// OPEN_LINK only to a full pathname would leave ancestor links traversable.
+pub(crate) fn open_checked(
+    root: &Key,
+    path: &str,
+    view: ExportView,
+    write: bool,
+    create: bool,
+) -> Result<Option<Key>> {
+    if path.is_empty() {
+        return open_component(root, "", view, write);
+    }
+    let mut current: Option<Key> = None;
+    let mut parts = path.split('\\').peekable();
+    while let Some(part) = parts.next() {
+        checked_component(part)?;
+        let parent = current.as_ref().unwrap_or(root);
+        let write_here = write && (create || parts.peek().is_none());
+        let next = match open_component(parent, part, view, write_here)? {
+            Some(key) => key,
+            None if create => create_component(parent, part, view, write_here, false)?,
+            None => return Ok(None),
+        };
+        current = Some(next);
+    }
+    Ok(current)
+}
+
+pub(crate) fn create_checked_child(parent: &Key, name: &str, view: ExportView) -> Result<()> {
+    create_component(parent, name, view, true, true)?;
+    Ok(())
 }
 
 pub const VIEW_PREFIX: &str = "; ChipClean-RegistryView: ";
@@ -165,18 +328,8 @@ pub(crate) fn capture_keys_view(
         if captured.len() >= MAX_EXPORT_KEYS {
             bail!("резервная копия содержит слишком много разделов");
         }
-        let mut options = root.options();
-        options.read();
-        match view.concrete() {
-            ExportView::Wow32 => {
-                options.wow64_32();
-            }
-            ExportView::Wow64 => {
-                options.wow64_64();
-            }
-            ExportView::Native => unreachable!(),
-        }
-        let key = options.open(&path)?;
+        let key = open_checked(root, &path, view, false, false)?
+            .ok_or_else(|| anyhow::anyhow!("registry key not found"))?;
         let (values, children) = strict_contents(&key, recurse)?;
         value_count = value_count.saturating_add(values.len());
         bytes = bytes.saturating_add(path.len());
@@ -291,6 +444,7 @@ pub(crate) fn strict_contents(key: &Key, recurse: bool) -> Result<StrictContents
         }
         let name = String::from_utf16(&name[..name_len as usize])?;
         let data = &data[..data_len as usize];
+        check_value_name(&name)?;
         if name.contains(['\0', '\r', '\n']) {
             bail!("имя значения нельзя безопасно представить в формате .reg");
         }
@@ -427,6 +581,144 @@ fn escape(text: &str) -> String {
 mod tests {
     use super::*;
     use windows_registry::CURRENT_USER;
+
+    #[test]
+    fn refuses_merged_hive_mutations_and_reserved_value_names() {
+        use crate::core::registry_editor::{EditorHive, ensure_writable_hive};
+        assert!(ensure_writable_hive(EditorHive::Hkcr).is_err());
+        assert!(ensure_writable_hive(EditorHive::Hkcc).is_err());
+        assert!(ensure_writable_hive(EditorHive::Hkcu).is_ok());
+        assert!(check_value_name("sYmBoLiClInKvAlUe").is_err());
+        assert!(checked_component("x\\y").is_err());
+        assert!(checked_component("x\0y").is_err());
+    }
+
+    /// The target and alias are both unique synthetic HKCU test data.
+    /// No test accesses real Windows settings through the link.
+    #[test]
+    fn refuses_a_registry_link_at_the_leaf_or_ancestor() {
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree},
+            Security::{
+                Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY,
+                TOKEN_USER, TokenUser,
+            },
+            System::{
+                Registry::{REG_LINK, REG_OPTION_CREATE_LINK, RegDeleteKeyExW, RegSetValueExW},
+                Threading::{GetCurrentProcess, OpenProcessToken},
+            },
+        };
+
+        let _guard = crate::core::registry_test_guard();
+        let unique = format!(
+            r"Software\ChipCleanLinkTest-{}",
+            crate::core::unique_stamp()
+        );
+        let parent = CURRENT_USER.create(&unique).unwrap();
+        let target = parent.create("Target").unwrap();
+        let child = target.create("Child").unwrap();
+        child.set_string("Marker", "unchanged").unwrap();
+        let mut token = HANDLE::default();
+        let sid = unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+            let mut size = 0;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut size);
+            assert!(size > 0);
+            let mut data = vec![0_usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(data.as_mut_ptr().cast()),
+                size,
+                &mut size,
+            )
+            .unwrap();
+            let mut sid = PWSTR::null();
+            ConvertSidToStringSidW((*data.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut sid)
+                .unwrap();
+            let text = sid.to_string().unwrap();
+            let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
+            CloseHandle(token).unwrap();
+            text
+        };
+        let nt_target = format!(r"\Registry\User\{sid}\{unique}\Target");
+        let bytes: Vec<u8> = nt_target
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut raw = HKEY::default();
+        assert_eq!(
+            unsafe {
+                RegCreateKeyExW(
+                    HKEY(parent.as_raw()),
+                    w!("Alias"),
+                    None,
+                    PCWSTR::null(),
+                    REG_OPTION_CREATE_LINK,
+                    key_access(ExportView::Native, true),
+                    None,
+                    &mut raw,
+                    None,
+                )
+            },
+            ERROR_SUCCESS
+        );
+        let link = unsafe { Key::from_raw(raw.0) };
+        assert_eq!(
+            unsafe {
+                RegSetValueExW(
+                    HKEY(link.as_raw()),
+                    w!("SymbolicLinkValue"),
+                    None,
+                    REG_LINK,
+                    Some(&bytes),
+                )
+            },
+            ERROR_SUCCESS
+        );
+        assert_eq!(
+            parent
+                .open(r"Alias\Child")
+                .unwrap()
+                .get_string("Marker")
+                .unwrap(),
+            "unchanged"
+        );
+        drop(link);
+
+        for path in [format!(r"{unique}\Alias"), format!(r"{unique}\Alias\Child")] {
+            assert!(open_checked(CURRENT_USER, &path, ExportView::Native, false, false).is_err());
+            assert!(open_checked(CURRENT_USER, &path, ExportView::Native, true, false).is_err());
+            assert!(open_checked(CURRENT_USER, &path, ExportView::Native, true, true).is_err());
+        }
+        // A direct create attempt simulates an alias appearing between an
+        // absent open and RegCreateKeyExW. OPEN_LINK must reject it even if
+        // the caller permits opening an existing *ordinary* key.
+        assert!(create_component(&parent, "Alias", ExportView::Native, true, false).is_err());
+        assert!(create_checked_child(&parent, "Alias", ExportView::Native).is_err());
+        let new = format!(r"{unique}\Alias\Unexpected");
+        assert!(open_checked(CURRENT_USER, &new, ExportView::Native, true, true).is_err());
+        assert!(target.open("Unexpected").is_err());
+        assert_eq!(child.get_string("Marker").unwrap(), "unchanged");
+
+        // Cleanup is limited to the same unique test subtree, including the link.
+        drop(child);
+        drop(target);
+        let _ = unsafe {
+            RegDeleteKeyExW(
+                HKEY(parent.as_raw()),
+                w!("Alias"),
+                if cfg!(target_pointer_width = "64") {
+                    KEY_WOW64_64KEY.0
+                } else {
+                    KEY_WOW64_32KEY.0
+                },
+                None,
+            )
+        };
+        drop(parent);
+        let _ = CURRENT_USER.remove_tree(&unique);
+    }
 
     #[test]
     fn export_keeps_unknown_types_and_exact_bytes() {

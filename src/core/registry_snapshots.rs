@@ -42,7 +42,7 @@ impl SnapshotRoot {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotMeta {
     pub id: String,
     pub name: String,
@@ -370,24 +370,81 @@ fn snapshot_view(meta: &SnapshotMeta) -> Option<RegistryView> {
     }
 }
 
-pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
-    let path = snapshot_path(meta)?;
-    if path.exists() {
-        fs::remove_file(&path).with_context(|| format!("не удалось удалить {}", path.display()))?;
+/// Validate and pin every file before deleting the first one. A stale
+/// index entry must never authorize removal of another snapshot or a link.
+fn delete_snapshot_files_at(meta: &SnapshotMeta, dir: &Path) -> Result<usize> {
+    use crate::core::path_guard::GuardedPath;
+
+    let name = snapshot_file_name(meta)?;
+    if !meta.backup_hashes.is_empty() && meta.backup_hashes.len() != meta.backups.len() {
+        bail!("Неполный список контрольных сумм снимка.");
     }
+    let mut files = vec![(name, meta.data_hash)];
     for (index, name) in meta.backups.iter().enumerate() {
         if *name != format!("{}-{index:02}.reg", meta.id) {
             bail!("копия не относится к выбранному снимку");
         }
-        let backup = snapshot_backup_path(name)?;
-        if backup.exists() {
-            fs::remove_file(&backup)
-                .with_context(|| format!("не удалось удалить {}", backup.display()))?;
-        }
+        files.push((name.clone(), meta.backup_hashes.get(index).copied()));
     }
+
+    let root = GuardedPath::pin(dir)?;
+    if !root.metadata()?.is_dir() {
+        bail!("Каталог снимков недоступен.");
+    }
+    let root_id = root.identity()?;
+    let mut pending = Vec::new();
+    for (name, digest) in files {
+        let path = dir.join(name);
+        let guard = match GuardedPath::mutate(&path) {
+            Ok(guard) => guard,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("не удалось проверить {}", path.display()));
+            }
+        };
+        let metadata = guard.metadata()?;
+        if !metadata.is_file() || !guard.parent_in_scope(root_id, true)? {
+            bail!("Файл не относится к каталогу снимков.");
+        }
+        if let Some(expected) = digest {
+            if metadata.len() > 256 * 1024 * 1024 || hash::sha256_file(&path)? != expected {
+                bail!("Файл снимка изменился; удаление отменено.");
+            }
+        }
+        let identity = guard.identity()?;
+        pending.push((path, guard, identity));
+    }
+    let mut removed = 0;
+    for (path, guard, identity) in pending {
+        guard.remove(false, identity).with_context(|| {
+            format!(
+                "Удаление снимка остановлено после {removed} файлов; не удалось удалить {}",
+                path.display()
+            )
+        })?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
+    // Refuse stale or unindexed metadata. Load before any file is removed.
     let mut index = load_index(&index_path())?;
+    if index
+        .entries
+        .iter()
+        .filter(|entry| entry.id == meta.id)
+        .count()
+        != 1
+        || !index.entries.iter().any(|entry| entry == meta)
+    {
+        bail!("Запись снимка изменилась; обновите список.");
+    }
+    let removed = delete_snapshot_files_at(meta, &config::snapshots_dir())?;
     index.entries.retain(|entry| entry.id != meta.id);
     save_index(&index)
+        .with_context(|| format!("Удалено файлов снимка: {removed}; не удалось обновить индекс."))
 }
 
 pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
@@ -775,6 +832,32 @@ mod tests {
                 "должно быть отклонено: id={id:?}, file={file:?}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_delete_validates_every_file_before_removing_any() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("snapshot-test.json");
+        let backup = dir.path().join("snapshot-test-00.reg");
+        let foreign = dir.path().join("snapshot-other-01.reg");
+        fs::write(&data, b"data").unwrap();
+        fs::write(&backup, b"backup").unwrap();
+        fs::write(&foreign, b"foreign").unwrap();
+        let mut meta = meta_with("snapshot-test", "snapshot-test.json");
+        meta.backups = vec![
+            "snapshot-test-00.reg".to_owned(),
+            "snapshot-other-01.reg".to_owned(),
+        ];
+        assert!(delete_snapshot_files_at(&meta, dir.path()).is_err());
+        assert!(data.is_file() && backup.is_file() && foreign.is_file());
+        meta.backups.pop();
+        meta.backup_hashes = vec![hash::sha256_bytes(b"not backup")];
+        assert!(delete_snapshot_files_at(&meta, dir.path()).is_err());
+        assert!(data.is_file() && backup.is_file());
+        meta.backup_hashes = vec![hash::sha256_bytes(b"backup")];
+        meta.data_hash = Some(hash::sha256_bytes(b"data"));
+        assert_eq!(delete_snapshot_files_at(&meta, dir.path()).unwrap(), 2);
+        assert!(!data.exists() && !backup.exists() && foreign.is_file());
     }
 
     #[test]

@@ -907,7 +907,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     dialog_error(ui, error);
                     dialog_footer(ui, "Сохранить", true, &mut action);
                 }
-                EditorDialog::DeleteValue { name } => {
+                EditorDialog::DeleteValue { name, .. } => {
                     dialog_header(
                         ui,
                         ph::TRASH,

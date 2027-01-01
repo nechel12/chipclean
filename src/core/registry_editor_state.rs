@@ -86,6 +86,7 @@ pub enum EditorDialog {
     },
     DeleteValue {
         name: String,
+        expected: registry_editor::ValueSnapshot,
     },
     DeleteKey {
         path: String,
@@ -1076,7 +1077,36 @@ impl EditorState {
     }
 
     pub fn open_delete_value(&mut self, name: String) {
-        self.dialog = Some(EditorDialog::DeleteValue { name });
+        let expected = registry_editor::open_key(self.hive, &self.selected)
+            .and_then(|key| registry_editor::checked_value(&key, &name));
+        match expected {
+            Ok(Some(raw)) => {
+                if !self
+                    .values
+                    .iter()
+                    .any(|row| row.name == name && row.matches_raw(&raw))
+                {
+                    self.load_values();
+                    self.set_error(
+                        crate::i18n::tr(
+                            "Значение изменилось после отображения; повторите удаление.",
+                            "The displayed value changed; retry deletion.",
+                        )
+                        .to_owned(),
+                    );
+                    return;
+                }
+                self.dialog = Some(EditorDialog::DeleteValue {
+                    name,
+                    expected: registry_editor::ValueSnapshot::from_value(&raw),
+                })
+            }
+            Ok(None) => self.set_error(
+                crate::i18n::tr("Значение уже отсутствует.", "The value no longer exists.")
+                    .to_owned(),
+            ),
+            Err(err) => self.set_error(err.to_string()),
+        }
     }
 
     pub fn open_delete_key(&mut self) {
@@ -1219,16 +1249,21 @@ impl EditorState {
                     },
                 ));
             }
-            EditorDialog::DeleteValue { name } => {
+            EditorDialog::DeleteValue { name, expected } => {
                 self.pending_mutation = Some(PendingMutation::DeleteValue);
                 self.mutation_job = Some(spawn_view_job(
                     self.view,
                     "chipclean-registry-mutation",
                     move |_cancel, tx| {
-                        let result =
-                            registry_editor::delete_value(hive, &selected, &name, &backup_dir)
-                                .map(Some)
-                                .map_err(|err| err.to_string());
+                        let result = registry_editor::delete_value(
+                            hive,
+                            &selected,
+                            &name,
+                            &expected,
+                            &backup_dir,
+                        )
+                        .map(Some)
+                        .map_err(|err| err.to_string());
                         let _ = tx.send(MutationEvent::Done(result));
                     },
                 ));

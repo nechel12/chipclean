@@ -1911,7 +1911,15 @@ fn capture_precondition(finding: &RegistryFinding) -> Result<RegistryPreconditio
             key_path,
             value_name,
         } => {
-            let key = finding.hive.root().open(key_path)?;
+            crate::core::registry_export::check_value_name(value_name)?;
+            let key = crate::core::registry_export::open_checked(
+                finding.hive.root(),
+                key_path,
+                crate::core::registry_export::ExportView::Native,
+                false,
+                false,
+            )?
+            .context("registry key not found")?;
             Ok(RegistryPrecondition::Value(key.get_value(value_name)?))
         }
         RegistryAction::DeleteKey { .. } => {
@@ -1935,14 +1943,15 @@ fn delete_finding(finding: &RegistryFinding, guard: &RegistryPrecondition) -> Re
             key_path,
             value_name,
         } => {
-            let key = finding
-                .hive
-                .root()
-                .options()
-                .read()
-                .write()
-                .open(key_path)
-                .map_err(|err| anyhow!("не удалось открыть {}: {err}", finding.key_display))?;
+            crate::core::registry_export::check_value_name(value_name)?;
+            let key = crate::core::registry_export::open_checked(
+                finding.hive.root(),
+                key_path,
+                crate::core::registry_export::ExportView::Native,
+                true,
+                false,
+            )?
+            .with_context(|| format!("не удалось открыть {}", finding.key_display))?;
             verify_finding(finding, &key)?;
             if *guard != RegistryPrecondition::Value(key.get_value(value_name)?) {
                 bail!(

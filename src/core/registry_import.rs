@@ -388,6 +388,7 @@ pub(crate) fn value_delete_line(line: &str) -> bool {
 fn parse_value_line(line: &str) -> Result<ImportValue> {
     let (name, data) =
         split_name_data(line).ok_or_else(|| anyhow!("не удалось разобрать имя значения"))?;
+    crate::core::registry_export::check_value_name(&name)?;
     if name.contains(['\0', '\r', '\n']) {
         bail!("недопустимое имя значения .reg");
     }
@@ -722,9 +723,7 @@ pub(crate) fn apply_raw_value(
     bytes: &[u8],
 ) -> Result<()> {
     crate::core::registry_export::validate_raw_value(ty, bytes)?;
-    if name.contains('\0') {
-        bail!("недопустимое имя значения");
-    }
+    crate::core::registry_export::check_value_name(name)?;
     let name = crate::win::wide(name);
     let status = unsafe {
         RegSetValueExW(
