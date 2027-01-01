@@ -443,6 +443,18 @@ impl CommunityState {
     }
 
     pub fn request_clean(&mut self) {
+        if !CAN_APPLY_RULES {
+            self.cancel_clean();
+            self.set_message(
+                "Для базы сообщества сейчас доступна только проверка. Ничего не удалено.",
+                true,
+            );
+            return;
+        }
+        self.prepare_review();
+    }
+
+    fn prepare_review(&mut self) {
         if self.is_scanning() || self.is_cleaning() {
             return;
         }
@@ -723,6 +735,20 @@ mod tests {
     }
 
     #[test]
+    fn scan_only_requests_leave_no_invisible_confirmation_or_stale_approval() {
+        let mut state = state_with(Vec::new());
+        state.pending_clean = true;
+        state.confirm_ack = true;
+        state.risk_ack = true;
+        state.pending_ids.push("fixture".into());
+        state.request_clean();
+        assert!(!state.pending_clean && !state.confirm_ack && !state.risk_ack);
+        assert!(state.pending_ids.is_empty());
+        assert!(state.clean_job.is_none());
+        assert!(state.message.unwrap().text.contains("только проверка"));
+    }
+
+    #[test]
     fn requires_a_scan_before_cleaning() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.tmp");
@@ -730,7 +756,7 @@ mod tests {
         let mut state = state_with(vec![target("a", &path)]);
         state.selected.insert("a".to_owned());
 
-        state.request_clean();
+        state.prepare_review();
         assert!(!state.pending_clean);
         assert!(
             state
@@ -743,7 +769,7 @@ mod tests {
 
         state.scan();
         wait_scan(&mut state);
-        state.request_clean();
+        state.prepare_review();
         assert!(state.pending_clean);
     }
 
@@ -764,7 +790,7 @@ mod tests {
 
         state.toggle("a");
         assert!(state.scans.is_empty());
-        state.request_clean();
+        state.prepare_review();
         assert!(!state.pending_clean);
     }
 
@@ -782,7 +808,7 @@ mod tests {
         state.selected.insert("a".to_owned());
         state.scan();
         wait_scan(&mut state);
-        state.request_clean();
+        state.prepare_review();
         assert!(state.pending_clean);
         assert_eq!(state.pending_targets().len(), 1);
         assert_eq!(

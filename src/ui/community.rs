@@ -63,7 +63,7 @@ fn warning_card(ui: &mut Ui) {
                     );
                     ui.label(
                         RichText::new(
-                            "Для правил сообщества доступна только проверка: вы увидите найденные файлы и значения реестра, но ChipClean не удалит их.",
+                            "Режим «Только проверка» показывает число найденных файлов, их общий размер и число значений реестра. Данные не удаляются.",
                         )
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -187,40 +187,37 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
                         .color(TEXT_MUTED),
                     );
                 });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if state.is_scanning() || state.is_cleaning() {
-                            if widgets::secondary_button(ui, "Отмена").clicked() {
-                                if state.is_scanning() {
-                                    state.cancel_scan();
-                                } else {
-                                    state.cancel_cleaning();
-                                }
-                            }
-                        } else {
-                            if widgets::danger_button(
-                                ui,
-                                if CAN_APPLY_RULES {"Очистить выбранное"} else {"Только проверка"},
-                                CAN_APPLY_RULES && (files > 0 || registry > 0),
-                            )
-                            .clicked()
-                            {
-                                state.request_clean();
-                            }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button_icon(
-                                ui,
-                                "Проверить",
-                                ph::MAGNIFYING_GLASS,
-                            )
-                            .clicked()
-                            {
-                                state.scan();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.is_scanning() || state.is_cleaning() {
+                        if widgets::secondary_button(ui, "Отмена").clicked() {
+                            if state.is_scanning() {
+                                state.cancel_scan();
+                            } else {
+                                state.cancel_cleaning();
                             }
                         }
-                    },
-                );
+                    } else {
+                        if widgets::danger_button(
+                            ui,
+                            if CAN_APPLY_RULES {
+                                "Очистить выбранное"
+                            } else {
+                                "Только проверка"
+                            },
+                            CAN_APPLY_RULES && (files > 0 || registry > 0),
+                        )
+                        .clicked()
+                        {
+                            state.request_clean();
+                        }
+                        ui.add_space(8.0);
+                        if widgets::secondary_button_icon(ui, "Проверить", ph::MAGNIFYING_GLASS)
+                            .clicked()
+                        {
+                            state.scan();
+                        }
+                    }
+                });
             });
             if let Some(progress) = state.scan_progress() {
                 ui.add_space(10.0);
@@ -278,7 +275,7 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
             widgets::inline_hint(
                 ui,
                 ph::INFO,
-                "Проверка выбранных секций может занять время; очистка необратима и не заменяет снимок реестра.",
+                "Вы можете отменить проверку. Она не изменяет файлы или реестр.",
                 TEXT_DIM,
             );
         });
