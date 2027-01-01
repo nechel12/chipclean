@@ -18,8 +18,7 @@ use crate::core::{fs_atomic, journal::Journal};
 pub const WINAPP2_URL: &str =
     "https://raw.githubusercontent.com/MoscaDotTo/Winapp2/master/Winapp2.ini";
 
-/// Верхняя граница размера базы (защита от аномального ответа).
-pub const MAX_BYTES: usize = 20 * 1024 * 1024;
+use crate::core::community::{MAX_BYTES, validate_download};
 
 /// Результат успешного обновления.
 #[derive(Debug)]
@@ -58,7 +57,7 @@ pub fn download_winapp2() -> Result<UpdateOutcome> {
     if body.len() > MAX_BYTES {
         bail!("база слишком большая (больше 20 МБ)");
     }
-    validate_ini(&body)?;
+    validate_download(&body)?;
 
     let path = config::community_db_path();
     fs_atomic::write_bytes_atomic(&path, &body)
@@ -77,34 +76,4 @@ pub fn download_winapp2() -> Result<UpdateOutcome> {
     Ok(UpdateOutcome {
         bytes: body.len() as u64,
     })
-}
-
-/// Минимальная проверка, что ответ действительно является базой правил,
-/// а не HTML-страницей ошибки или произвольным текстом.
-fn validate_ini(body: &[u8]) -> Result<()> {
-    let text = String::from_utf8_lossy(body);
-    if text.contains("<html") || text.starts_with("404") || text.contains("Not Found") {
-        bail!("ответ сервера не похож на базу правил");
-    }
-    if !text.contains('[') {
-        bail!("в ответе нет секций базы правил");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_html_and_404_responses() {
-        assert!(validate_ini(b"<html><body>Not Found</body></html>").is_err());
-        assert!(validate_ini(b"404: Not Found").is_err());
-        assert!(validate_ini(b"hello world").is_err());
-    }
-
-    #[test]
-    fn accepts_section_like_ini() {
-        assert!(validate_ini(b"[Temporary Files]\nFileKey1=%TEMP%\\|*").is_ok());
-    }
 }
