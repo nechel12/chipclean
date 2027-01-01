@@ -172,7 +172,7 @@ impl RegistryState {
             && self
                 .findings
                 .iter()
-                .any(|finding| finding.selected && !finding.ignored)
+                .any(|finding| finding.cleanup_selected())
             && self.selected == self.scanned_categories
             && matches!(
                 self.scan,
@@ -186,7 +186,7 @@ impl RegistryState {
     pub fn selected_count(&self) -> usize {
         self.findings
             .iter()
-            .filter(|finding| finding.selected && !finding.ignored)
+            .filter(|finding| finding.cleanup_selected())
             .count()
     }
 
@@ -199,7 +199,7 @@ impl RegistryState {
 
     pub fn set_all_selected(&mut self, selected: bool) {
         for finding in &mut self.findings {
-            if !finding.ignored {
+            if !finding.ignored && finding.actionable() {
                 finding.selected = selected;
             }
         }
@@ -210,7 +210,7 @@ impl RegistryState {
             return;
         };
         finding.ignored = !finding.ignored;
-        finding.selected = !finding.ignored;
+        finding.selected = !finding.ignored && finding.actionable();
         let identity = finding.identity();
         if finding.ignored {
             self.ignored.insert(identity);
@@ -226,7 +226,7 @@ impl RegistryState {
         self.ignored.clear();
         for finding in &mut self.findings {
             finding.ignored = false;
-            finding.selected = true;
+            finding.selected = finding.actionable();
         }
         if let Err(err) = save_ignored(&self.ignored) {
             tracing::warn!(%err, "failed to save registry ignore list");
@@ -329,7 +329,7 @@ impl RegistryState {
         let selected: Vec<_> = self
             .findings
             .iter()
-            .filter(|finding| finding.selected && !finding.ignored)
+            .filter(|finding| finding.cleanup_selected())
             .cloned()
             .collect();
         if selected.is_empty() {
@@ -391,7 +391,7 @@ impl RegistryState {
                     let mut findings = findings;
                     for finding in &mut findings {
                         finding.ignored = self.ignored.contains(&finding.identity());
-                        finding.selected = !finding.ignored;
+                        finding.selected = !finding.ignored && finding.actionable();
                     }
                     self.findings.extend(findings);
                     if let RegistryScanState::Scanning { done, .. } = &mut self.scan {

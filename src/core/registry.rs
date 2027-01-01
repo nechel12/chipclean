@@ -216,6 +216,16 @@ pub struct RegistryFinding {
 }
 
 impl RegistryFinding {
+    /// Whole-key backups do not yet preserve the original security
+    /// descriptor. Keep such findings visible, but do not delete them.
+    pub fn actionable(&self) -> bool {
+        matches!(self.action, RegistryAction::DeleteValue { .. })
+    }
+
+    pub fn cleanup_selected(&self) -> bool {
+        self.actionable() && self.selected && !self.ignored
+    }
+
     pub fn identity(&self) -> String {
         format!(
             "{}\\{}\\{}\\{}",
@@ -328,6 +338,11 @@ fn scan_category(id: RegistryCategoryId, cancel: &AtomicBool) -> Result<Vec<Regi
         RegistryCategoryId::AppEvents => scan_app_events(cancel),
     };
     deduplicate_findings(&mut findings);
+    for finding in &mut findings {
+        if !finding.actionable() {
+            finding.selected = false;
+        }
+    }
     Ok(findings)
 }
 
@@ -1435,6 +1450,13 @@ pub fn spawn_clean(
             let started = Instant::now();
             let total = findings.len();
             let _ = tx.send(RegistryCleanEvent::Started { total });
+            if findings.iter().any(|finding| !finding.actionable()) {
+                let _ = tx.send(RegistryCleanEvent::Failed(
+                    "Удаление целых разделов отключено: .reg не сохраняет все права и данные."
+                        .to_owned(),
+                ));
+                return;
+            }
 
             let mut journal = match Journal::open() {
                 Ok(journal) => journal,
@@ -1705,36 +1727,10 @@ fn delete_finding(finding: &RegistryFinding, guard: &RegistryPrecondition) -> Re
             key.remove_value(value_name)
                 .map_err(|err| anyhow!("не удалось удалить значение: {err}"))?;
         }
-        RegistryAction::DeleteKey {
-            parent_path,
-            subkey_name,
-        } => {
-            let parent = finding
-                .hive
-                .root()
-                .options()
-                .read()
-                .write()
-                // RegDeleteTreeW requires DELETE in addition to query and
-                // enumeration access, which KEY_WRITE alone does not grant.
-                .access(0x0001_0000)
-                .open(parent_path)
-                .map_err(|err| anyhow!("не удалось открыть {}: {err}", finding.key_display))?;
-            let key = parent.open(subkey_name)?;
-            verify_finding(finding, &key)?;
-            if *guard != capture_precondition(finding)? {
-                bail!(
-                    "{}: содержимое раздела изменилось после бэкапа; удаление отменено",
-                    finding.key_display
-                );
-            }
-            // Revalidate the original evidence after the potentially expensive
-            // tree check. This narrows the race window but is not a Win32
-            // compare-and-delete transaction.
-            verify_finding(finding, &key)?;
-            parent
-                .remove_tree(subkey_name)
-                .map_err(|err| anyhow!("не удалось удалить ключ: {err}"))?;
+        RegistryAction::DeleteKey { .. } => {
+            bail!(
+                "Удаление целого раздела отключено: невозможно гарантировать точное восстановление данных и прав доступа."
+            );
         }
     }
 
@@ -2126,9 +2122,14 @@ mod tests {
         };
         let temp = tempfile::tempdir().unwrap();
         let backup = create_backup(std::slice::from_ref(&finding), temp.path()).unwrap();
+        let guard = backup.guards.get(&finding.identity()).unwrap();
+        assert!(!finding.actionable());
+        assert!(!finding.cleanup_selected());
+        assert!(delete_finding(&finding, guard).is_err());
+        assert!(CURRENT_USER.open(&path).is_ok());
         let child = key.create("NewChild").unwrap();
         child.set_string("Entry", "new").unwrap();
-        let guard = backup.guards.get(&finding.identity()).unwrap();
+        assert_ne!(*guard, capture_precondition(&finding).unwrap());
         let result = delete_finding(&finding, guard);
         let still_exists = CURRENT_USER.open(join_path(&path, "NewChild")).is_ok();
         drop(child);
