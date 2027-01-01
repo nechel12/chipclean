@@ -60,6 +60,7 @@ enum CleanupInput {
     Approved {
         categories: ApprovedCategories,
         bulk_confirmed: bool,
+        scan_errors: u64,
     },
 }
 
@@ -87,6 +88,7 @@ pub(crate) fn spawn_approved(
     categories: ApprovedCategories,
     downloads_days: u32,
     bulk_confirmed: bool,
+    scan_errors: u64,
     cancel: Arc<AtomicBool>,
     tx: Sender<CleanEvent>,
 ) -> JoinHandle<()> {
@@ -94,6 +96,7 @@ pub(crate) fn spawn_approved(
         CleanupInput::Approved {
             categories,
             bulk_confirmed,
+            scan_errors,
         },
         downloads_days,
         cancel,
@@ -111,11 +114,12 @@ fn spawn_worker(
         .name("chipclean-clean".to_owned())
         .spawn(move || {
             let started = Instant::now();
-            let (mut categories, bulk_confirmed, scheduled) = match input {
+            let (mut categories, bulk_confirmed, scan_errors) = match input {
                 CleanupInput::Approved {
                     categories,
                     bulk_confirmed,
-                } => (categories, bulk_confirmed, false),
+                    scan_errors,
+                } => (categories, bulk_confirmed, scan_errors),
                 CleanupInput::Scheduled { categories, cutoff } => {
                     let mut budget = PlanBudget::default();
                     let mut approved = Vec::new();
@@ -144,14 +148,17 @@ fn spawn_worker(
                             }
                         }
                     }
-                    (approved, false, true)
+                    let errors = approved.iter().fold(0u64, |errors, (_, plan)| {
+                        errors.saturating_add(plan.outcome.errors)
+                    });
+                    (approved, false, errors)
                 }
             };
             if cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(CleanEvent::Finished {
                     bytes: 0,
                     files: 0,
-                    errors: 0,
+                    errors: scan_errors,
                     elapsed: started.elapsed(),
                     cancelled: true,
                 });
@@ -201,13 +208,7 @@ fn spawn_worker(
             let _ = tx.send(CleanEvent::Started { total_categories });
 
             let mut outcome = CleanOutcome {
-                errors: if scheduled {
-                    categories.iter().fold(0u64, |errors, (_, plan)| {
-                        errors.saturating_add(plan.outcome.errors)
-                    })
-                } else {
-                    0
-                },
+                errors: scan_errors,
                 ..Default::default()
             };
             let mut cancelled = false;

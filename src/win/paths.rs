@@ -10,27 +10,33 @@ use windows::Win32::UI::Shell::{
     FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_LocalAppData,
     FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
     FOLDERID_Programs, FOLDERID_PublicDesktop, FOLDERID_RoamingAppData, FOLDERID_Windows,
-    KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
 };
 use windows::core::{GUID, PWSTR};
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
-    let raw: PWSTR = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+fn raw_known_folder(id: &GUID) -> Option<PathBuf> {
+    // Resolve the configured name without Windows probing an arbitrary
+    // redirected path. Destructive callers verify lexical scope first.
+    let raw: PWSTR = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, None) }.ok()?;
     let text = unsafe { raw.to_string() }.ok();
     unsafe {
         CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
     }
 
-    let path = PathBuf::from(text?);
+    Some(PathBuf::from(text?))
+}
+
+fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let path = raw_known_folder(id)?;
     path.is_dir().then_some(path)
 }
 
 pub fn local_app_data() -> Option<PathBuf> {
-    known_folder(&FOLDERID_LocalAppData)
+    trusted_local_app_data().ok().flatten()
 }
 
 pub fn roaming_app_data() -> Option<PathBuf> {
-    known_folder(&FOLDERID_RoamingAppData)
+    trusted_roaming_app_data().ok().flatten()
 }
 
 pub fn program_data() -> Option<PathBuf> {
@@ -78,15 +84,15 @@ pub fn common_programs() -> Option<PathBuf> {
     known_folder(&FOLDERID_CommonPrograms)
 }
 
-pub fn downloads() -> Option<PathBuf> {
-    known_folder(&FOLDERID_Downloads)
-}
-
 /// Shell known folders can be directly redirected to another regular path,
 /// not only via junctions. Elevated cleanup must never turn an arbitrary
 /// per-user folder mapping into a write/delete authority. Require identity
 /// equality with the normal location under the actual profile.
-fn verified_profile_child(profile: &Path, actual: &Path, relative: &Path) -> Result<PathBuf> {
+fn verified_profile_child(
+    profile: &Path,
+    actual: &Path,
+    relative: &Path,
+) -> Result<(PathBuf, GuardedPath)> {
     if !profile
         .components()
         .any(|component| matches!(component, std::path::Component::Normal(_)))
@@ -96,7 +102,8 @@ fn verified_profile_child(profile: &Path, actual: &Path, relative: &Path) -> Res
             "Invalid user profile root"
         ));
     }
-    let profile_id = GuardedPath::pin(profile)?.identity()?;
+    path_guard::checked_prefixes(profile)?;
+    path_guard::checked_prefixes(actual)?;
     if relative.is_absolute()
         || !relative
             .components()
@@ -106,6 +113,16 @@ fn verified_profile_child(profile: &Path, actual: &Path, relative: &Path) -> Res
         bail!("invalid default profile child");
     }
     let expected = profile.join(relative);
+    if !path_guard::is_within(actual, &expected) || !path_guard::is_within(&expected, actual) {
+        bail!(crate::trf!(
+            "Перенаправленный каталог {} не очищается; ожидается {}.",
+            "Redirected folder {} is not cleaned; expected {}.",
+            actual.display(),
+            expected.display()
+        ));
+    }
+    let profile_guard = GuardedPath::pin(profile)?;
+    let profile_id = profile_guard.identity()?;
     let expected_guard = GuardedPath::pin(&expected).context(tr(
         "Обычный каталог профиля недоступен; перенаправленные папки не очищаются.",
         "The standard profile folder is unavailable; redirected folders are not cleaned.",
@@ -127,41 +144,60 @@ fn verified_profile_child(profile: &Path, actual: &Path, relative: &Path) -> Res
             expected.display()
         ));
     }
-    Ok(expected)
+    Ok((expected, expected_guard))
 }
 
-fn strict_user_folder(actual: Option<PathBuf>, relative: &str) -> Result<Option<PathBuf>> {
+fn strict_user_folder(
+    actual: Option<PathBuf>,
+    relative: &str,
+) -> Result<Option<(PathBuf, GuardedPath)>> {
     let Some(actual) = actual else {
         return Ok(None);
     };
-    let profile = profile().context(tr(
+    let profile = raw_known_folder(&FOLDERID_Profile).context(tr(
         "Профиль пользователя недоступен",
         "The user profile is unavailable",
     ))?;
     verified_profile_child(&profile, &actual, Path::new(relative)).map(Some)
 }
 
+pub(crate) fn trusted_local_app_data_guard() -> Result<Option<(PathBuf, GuardedPath)>> {
+    strict_user_folder(raw_known_folder(&FOLDERID_LocalAppData), r"AppData\Local")
+}
+
+pub(crate) fn trusted_roaming_app_data_guard() -> Result<Option<(PathBuf, GuardedPath)>> {
+    strict_user_folder(
+        raw_known_folder(&FOLDERID_RoamingAppData),
+        r"AppData\Roaming",
+    )
+}
+
+pub(crate) fn trusted_downloads_guard() -> Result<Option<(PathBuf, GuardedPath)>> {
+    strict_user_folder(raw_known_folder(&FOLDERID_Downloads), "Downloads")
+}
+
 pub(crate) fn trusted_local_app_data() -> Result<Option<PathBuf>> {
-    strict_user_folder(local_app_data(), r"AppData\Local")
+    Ok(trusted_local_app_data_guard()?.map(|(path, _)| path))
 }
 
 pub(crate) fn trusted_roaming_app_data() -> Result<Option<PathBuf>> {
-    strict_user_folder(roaming_app_data(), r"AppData\Roaming")
+    Ok(trusted_roaming_app_data_guard()?.map(|(path, _)| path))
 }
 
-pub(crate) fn trusted_downloads() -> Result<Option<PathBuf>> {
-    strict_user_folder(downloads(), "Downloads")
-}
-
-fn verified_temp_in_roots(temp: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
-    let guard = GuardedPath::pin(temp)?;
-    if guard.metadata()?.is_dir() {
-        for path in roots {
-            if let Ok(root) = GuardedPath::pin(path)
-                && root.metadata()?.is_dir()
+fn verified_temp_in_roots(temp: &Path, roots: &[PathBuf]) -> Result<(PathBuf, GuardedPath)> {
+    path_guard::checked_prefixes(temp)?;
+    for path in roots {
+        // Do not probe a redirect, UNC path, or unrelated regular directory.
+        if !path_guard::is_within(temp, path) {
+            continue;
+        }
+        if let Ok(root) = GuardedPath::pin(path) {
+            let guard = GuardedPath::pin(temp)?;
+            if root.metadata()?.is_dir()
+                && guard.metadata()?.is_dir()
                 && guard.within_root(root.identity()?)?
             {
-                return path_guard::canonical_existing(temp);
+                return Ok((path_guard::canonical_existing(temp)?, guard));
             }
         }
     }
@@ -171,9 +207,9 @@ fn verified_temp_in_roots(temp: &Path, roots: &[PathBuf]) -> Result<PathBuf> {
     ))
 }
 
-/// The temporary directory is accepted only beneath a verified ordinary user
-/// Temp or Windows Temp root. A redirected LocalAppData is not a trusted base.
-pub(crate) fn trusted_user_temp() -> Result<PathBuf> {
+/// Only the ordinary user Temp is eligible here. Windows Temp has a separate
+/// cleanup category and is never reached through a redirected user TEMP.
+pub(crate) fn trusted_user_temp_guard() -> Result<(PathBuf, GuardedPath)> {
     let mut buffer = vec![0_u16; 32_768];
     let len = unsafe { GetTempPath2W(Some(&mut buffer)) } as usize;
     if len == 0 || len >= buffer.len() {
@@ -183,18 +219,13 @@ pub(crate) fn trusted_user_temp() -> Result<PathBuf> {
         ));
     }
     let temp = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
-    let mut roots = Vec::new();
-    if let Ok(Some(local)) = trusted_local_app_data() {
-        roots.push(local.join("Temp"));
-    }
-    if let Some(windows) = windows_dir() {
-        roots.push(windows.join("Temp"));
-    }
-    verified_temp_in_roots(&temp, &roots)
+    let (local, _local_guard) =
+        trusted_local_app_data_guard()?.context("Локальные данные пользователя недоступны")?;
+    verified_temp_in_roots(&temp, &[local.join("Temp")])
 }
 
 pub fn user_temp() -> Option<PathBuf> {
-    trusted_user_temp().ok()
+    trusted_user_temp_guard().ok().map(|(path, _)| path)
 }
 
 #[cfg(test)]
@@ -216,15 +247,10 @@ mod tests {
         if let Some(temp) = user_temp() {
             let local = local_app_data()
                 .and_then(|path| path_guard::canonical_existing(&path.join("Temp")).ok());
-            let windows = windows_dir()
-                .and_then(|path| path_guard::canonical_existing(&path.join("Temp")).ok());
             assert!(
                 local
                     .as_ref()
                     .is_some_and(|root| crate::core::path_guard::is_within(&temp, root))
-                    || windows
-                        .as_ref()
-                        .is_some_and(|root| crate::core::path_guard::is_within(&temp, root))
             );
         }
     }
@@ -241,7 +267,9 @@ mod tests {
         }
         std::fs::write(outside.join("keep"), b"keep").unwrap();
         assert_eq!(
-            verified_profile_child(&profile, &expected, Path::new("Downloads")).unwrap(),
+            verified_profile_child(&profile, &expected, Path::new("Downloads"))
+                .unwrap()
+                .0,
             expected
         );
         assert!(verified_profile_child(&profile, &outside, Path::new("Downloads")).is_err());

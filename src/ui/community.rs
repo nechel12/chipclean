@@ -10,7 +10,7 @@ use crate::{
     app::Page,
     config,
     core::{
-        community_state::CommunityState,
+        community_state::{CAN_APPLY_RULES, CommunityState},
         privacy::{DataTarget, TargetScan},
     },
     theme::*,
@@ -36,7 +36,7 @@ pub fn show(ui: &mut Ui, state: &mut CommunityState) {
             }
         });
 
-    if state.pending_clean {
+    if CAN_APPLY_RULES && state.pending_clean {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -63,7 +63,7 @@ fn warning_card(ui: &mut Ui) {
                     );
                     ui.label(
                         RichText::new(
-                            "Это открытая база правил сообщества. Разработчики ChipClean не проверяют её содержимое и не несут ответственности за удалённые данные. Используйте на свой риск и проверяйте выбранные секции.",
+                            "Режим «Только проверка» показывает число найденных файлов, их общий размер и число значений реестра. Данные не удаляются.",
                         )
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -121,7 +121,7 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Поддерживаются FileKey и RegKey (только HKCU/HKLM), Detect, Default, Warning и ExcludeKey. FileKey с REGEX пропускается, RegKey других веток не применяется.",
+                    "Поддерживаются маски файлов, RECURSE, исключения FILE/PATH/REG и отдельные значения HKCU/HKLM. Секции с непонятным условием или удалением каталогов и разделов пропускаются целиком.",
                 )
                 .font(font(9.0))
                 .color(TEXT_DIM),
@@ -187,40 +187,37 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
                         .color(TEXT_MUTED),
                     );
                 });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if state.is_scanning() || state.is_cleaning() {
-                            if widgets::secondary_button(ui, "Отмена").clicked() {
-                                if state.is_scanning() {
-                                    state.cancel_scan();
-                                } else {
-                                    state.cancel_cleaning();
-                                }
-                            }
-                        } else {
-                            if widgets::danger_button(
-                                ui,
-                                "Очистить выбранное",
-                                files > 0 || registry > 0,
-                            )
-                            .clicked()
-                            {
-                                state.request_clean();
-                            }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button_icon(
-                                ui,
-                                "Проверить",
-                                ph::MAGNIFYING_GLASS,
-                            )
-                            .clicked()
-                            {
-                                state.scan();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if state.is_scanning() || state.is_cleaning() {
+                        if widgets::secondary_button(ui, "Отмена").clicked() {
+                            if state.is_scanning() {
+                                state.cancel_scan();
+                            } else {
+                                state.cancel_cleaning();
                             }
                         }
-                    },
-                );
+                    } else {
+                        if widgets::danger_button(
+                            ui,
+                            if CAN_APPLY_RULES {
+                                "Очистить выбранное"
+                            } else {
+                                "Только проверка"
+                            },
+                            CAN_APPLY_RULES && (files > 0 || registry > 0),
+                        )
+                        .clicked()
+                        {
+                            state.request_clean();
+                        }
+                        ui.add_space(8.0);
+                        if widgets::secondary_button_icon(ui, "Проверить", ph::MAGNIFYING_GLASS)
+                            .clicked()
+                        {
+                            state.scan();
+                        }
+                    }
+                });
             });
             if let Some(progress) = state.scan_progress() {
                 ui.add_space(10.0);
@@ -278,7 +275,7 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
             widgets::inline_hint(
                 ui,
                 ph::INFO,
-                "Проверка выбранных секций может занять время; очистка необратима и не заменяет снимок реестра.",
+                "Вы можете отменить проверку. Она не изменяет файлы или реестр.",
                 TEXT_DIM,
             );
         });

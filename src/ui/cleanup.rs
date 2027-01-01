@@ -611,8 +611,10 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     warning_box(
                         ui,
                         WARNING,
-                        &format!(
-                            "{total_errors} объектов были недоступны при сканировании и не будут удалены."
+                        &crate::trf!(
+                            "Сканирование частичное: недоступные объекты/каталоги ({}). Они не будут удалены.",
+                            "Scan coverage is partial: {} unavailable items or folders. They will not be deleted.",
+                            total_errors
                         ),
                     );
                 }

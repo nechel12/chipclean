@@ -347,9 +347,7 @@ impl CleanupState {
             if !self.selected.contains(&category.id) {
                 continue;
             }
-            if let Some(outcome) = self.results.get(&category.id)
-                && (outcome.bytes > 0 || outcome.files > 0)
-            {
+            if let Some(outcome) = self.results.get(&category.id) {
                 bytes = bytes.saturating_add(outcome.bytes);
                 files = files.saturating_add(outcome.files);
                 errors = errors.saturating_add(outcome.errors);
@@ -483,6 +481,7 @@ impl CleanupState {
             );
         }
 
+        let scan_errors = self.cleanable_totals().2;
         self.cancel_cleanup_confirmation();
         self.clean_cancel_requested = false;
         self.clean_cancel = Arc::new(AtomicBool::new(false));
@@ -492,7 +491,7 @@ impl CleanupState {
             current: None,
             bytes: 0,
             files: 0,
-            errors: 0,
+            errors: scan_errors,
             started: Instant::now(),
         };
 
@@ -502,6 +501,7 @@ impl CleanupState {
             categories,
             downloads_days,
             bulk_confirmed,
+            scan_errors,
             Arc::clone(&self.clean_cancel),
             tx,
         ));
@@ -827,6 +827,22 @@ mod tests {
             cancelled: false,
         };
         state
+    }
+
+    #[test]
+    fn selected_empty_but_inaccessible_category_counts_as_partial_scan() {
+        let mut state = simulated_scan(&[CategoryId::TempUser, CategoryId::ChromeCache], 7);
+        let mut failed = CategoryPlan::empty(CategoryId::ChromeCache);
+        failed.outcome.errors = 3;
+        state
+            .results
+            .insert(CategoryId::ChromeCache, failed.outcome);
+        state
+            .plans
+            .insert(CategoryId::ChromeCache, Arc::new(failed));
+        assert_eq!(state.cleanable_totals(), (42, 1, 3));
+        assert_eq!(state.cleanable_categories().len(), 1);
+        assert!(state.request_cleanup(7));
     }
 
     #[test]

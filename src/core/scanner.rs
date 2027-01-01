@@ -10,7 +10,6 @@ use std::{
 
 use anyhow::{Result, bail};
 use crossbeam_channel::Sender;
-use walkdir::WalkDir;
 
 use super::{
     model::{CategoryId, CleanupCategory, ScanTarget},
@@ -116,6 +115,8 @@ pub(crate) struct WalkStats {
     pub errors: u64,
     pub cancelled: bool,
     pub warnings: Vec<String>,
+    limit_exceeded: bool,
+    examined: usize,
 }
 
 pub fn spawn(
@@ -250,7 +251,7 @@ pub(crate) fn collect_plan(
             true
         },
     );
-    if budget.exceeded {
+    if budget.exceeded || stats.limit_exceeded {
         bail!(crate::i18n::tr(
             "Превышен лимит плана очистки. Уменьшите число выбранных разделов и повторите сканирование.",
             "The cleanup plan exceeded its safety limit. Select fewer categories and scan again."
@@ -272,6 +273,8 @@ pub(crate) fn walk_category_files(
         errors: 0,
         cancelled: false,
         warnings: Vec::new(),
+        limit_exceeded: false,
+        examined: 0,
     };
 
     'targets: for target in &category.targets {
@@ -295,7 +298,7 @@ pub(crate) fn walk_category_files(
             *min_age_days
         };
 
-        let roots = match source.resolve() {
+        let roots = match source.resolve(cancel) {
             Ok(roots) => roots,
             Err(err) => {
                 stats.errors += 1;
@@ -305,137 +308,138 @@ pub(crate) fn walk_category_files(
             }
         };
         for root in roots {
-            // Reject redirected roots before resolving or traversing them. Keep
-            // a directory root pinned while walking, and a single-file target's
-            // original identity for the callback below.
-            let Ok(observed) = GuardedPath::observe(&root) else {
-                stats.errors += 1;
-                continue;
-            };
-            let (Ok(root_meta), Ok(root_stamp)) = (observed.metadata(), observed.stamp()) else {
+            let (Ok(root_meta), Ok(root_id)) = (root.guard.metadata(), root.guard.identity())
+            else {
                 stats.errors += 1;
                 continue;
             };
             if root_meta.is_dir()
                 && !root
+                    .path
                     .components()
                     .any(|component| matches!(component, std::path::Component::Normal(_)))
             {
                 stats.errors += 1;
                 continue;
             }
-            let _root_guard = if root_meta.is_dir() {
-                drop(observed);
-                match GuardedPath::pin(&root) {
-                    Ok(guard) if guard.identity().ok() == Some(root_stamp.identity) => guard,
-                    _ => {
-                        stats.errors += 1;
-                        continue;
-                    }
-                }
-            } else {
-                observed
+            // Every directory is pinned during its own enumeration, and each
+            // child is opened without following reparse points. The held root
+            // guard comes from literal/guarded source resolution above: no
+            // unchecked wildcard or root replacement gap.
+            let mut context = GuardedWalk {
+                stats: &mut stats,
+                cancel,
+                root_id,
+                days,
+                cutoff: not_modified_after,
+                max_depth: *max_depth,
+                visit: &mut visit,
             };
-
-            let mut walker = WalkDir::new(&root)
-                .follow_links(false)
-                .follow_root_links(false);
-            if *max_depth > 0 {
-                walker = walker.max_depth(*max_depth);
-            }
-
-            for (index, entry) in walker.into_iter().filter_entry(should_visit).enumerate() {
-                if index % 256 == 0 && cancel.load(Ordering::Relaxed) {
-                    stats.cancelled = true;
-                    break 'targets;
-                }
-
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(err) => {
-                        tracing::trace!(path = %root.display(), %err, "walk error");
-                        stats.errors += 1;
-                        continue;
-                    }
-                };
-
-                if !entry.file_type().is_file() || entry.file_type().is_symlink() {
-                    continue;
-                }
-
-                // Take the metadata and file identity from one pinned handle.
-                // The cleanup callback must recheck this stamp on the handle
-                // it will actually delete through; a replacement is not eligible.
-                let Ok(guard) = GuardedPath::pin(entry.path()) else {
-                    stats.errors += 1;
-                    continue;
-                };
-                let (Ok(metadata), Ok(stamp)) = (guard.metadata(), guard.stamp()) else {
-                    stats.errors += 1;
-                    continue;
-                };
-                if !metadata.is_file() || (!root_meta.is_dir() && stamp != root_stamp) {
-                    stats.errors += 1;
-                    continue;
-                }
-
-                if days > 0 && !is_older_than(metadata.modified().ok(), days) {
-                    continue;
-                }
-
-                if let Some(cutoff) = not_modified_after
-                    && metadata
-                        .modified()
-                        .map(|modified| modified > cutoff)
-                        .unwrap_or(true)
-                {
-                    continue;
-                }
-
-                drop(guard);
-                if !visit(entry.path(), &metadata, stamp, root_stamp.identity) {
-                    stats.cancelled = true;
-                    break 'targets;
-                }
-            }
-
-            if cancel.load(Ordering::Relaxed) {
-                stats.cancelled = true;
+            if !context.walk(&root.path, &root.guard, 0) {
                 break 'targets;
             }
         }
     }
-
     stats
 }
 
-fn should_visit(entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return true;
-    }
+struct GuardedWalk<'a, F> {
+    stats: &'a mut WalkStats,
+    cancel: &'a AtomicBool,
+    root_id: FileIdentity,
+    days: u32,
+    cutoff: Option<SystemTime>,
+    max_depth: usize,
+    visit: &'a mut F,
+}
 
-    if entry.file_type().is_symlink() {
-        return false;
-    }
-
-    if !entry.file_type().is_dir() {
-        return true;
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-        if let Ok(metadata) = std::fs::symlink_metadata(entry.path())
-            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-        {
+impl<F> GuardedWalk<'_, F>
+where
+    F: FnMut(&Path, &std::fs::Metadata, FileStamp, FileIdentity) -> bool,
+{
+    fn walk(&mut self, path: &Path, guard: &GuardedPath, depth: usize) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.stats.cancelled = true;
             return false;
         }
+        self.stats.examined = self.stats.examined.saturating_add(1);
+        if self.stats.examined > 500_000 || depth > 128 {
+            self.stats.limit_exceeded = true;
+            return false;
+        }
+        if !guard.within_root(self.root_id).unwrap_or(false) {
+            self.stats.errors += 1;
+            return true;
+        }
+        let Ok(metadata) = guard.metadata() else {
+            self.stats.errors += 1;
+            return true;
+        };
+        if metadata.is_file() {
+            if self.days > 0 && !is_older_than(metadata.modified().ok(), self.days) {
+                return true;
+            }
+            if let Some(cutoff) = self.cutoff
+                && metadata
+                    .modified()
+                    .map(|modified| modified > cutoff)
+                    .unwrap_or(true)
+            {
+                return true;
+            }
+            let Ok(stamp) = guard.stamp() else {
+                self.stats.errors += 1;
+                return true;
+            };
+            return (self.visit)(path, &metadata, stamp, self.root_id);
+        }
+        if !metadata.is_dir() || (self.max_depth > 0 && depth >= self.max_depth) {
+            return true;
+        }
+        let Ok(parent_id) = guard.identity() else {
+            self.stats.errors += 1;
+            return true;
+        };
+        let children = match std::fs::read_dir(path) {
+            Ok(children) => children,
+            Err(err) => {
+                tracing::trace!(%err,path=%path.display(),"directory scan unavailable");
+                self.stats.errors += 1;
+                return true;
+            }
+        };
+        for child in children {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.stats.cancelled = true;
+                return false;
+            }
+            let Ok(child) = child else {
+                self.stats.errors += 1;
+                continue;
+            };
+            let path = child.path();
+            let Ok(child_guard) = guard.pin_child(&child.file_name()) else {
+                self.stats.examined = self.stats.examined.saturating_add(1);
+                if self.stats.examined > 500_000 {
+                    self.stats.limit_exceeded = true;
+                    return false;
+                }
+                self.stats.errors += 1;
+                continue;
+            };
+            if !child_guard
+                .parent_in_scope(parent_id, true)
+                .unwrap_or(false)
+            {
+                self.stats.errors += 1;
+                continue;
+            }
+            if !self.walk(&path, &child_guard, depth + 1) {
+                return false;
+            }
+        }
+        true
     }
-
-    true
 }
 
 fn is_older_than(modified: Option<SystemTime>, days: u32) -> bool {
