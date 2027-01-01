@@ -41,7 +41,7 @@ fn guide_html(lang: Lang) -> String {
                 ),
                 (
                     "Реестр",
-                    "Безопасная проверка, редактор с поиском и заменой, импорт .reg с предпросмотром, снимки и откат.",
+                    "Проверка, редактор с поиском и заменой, импорт .reg с предпросмотром, снимки и откат.",
                 ),
                 (
                     "Автозагрузка",
@@ -55,10 +55,7 @@ fn guide_html(lang: Lang) -> String {
                     "Чистка сообществом",
                     "Правила winapp2.ini с обновлением базы из интернета.",
                 ),
-                (
-                    "Твики",
-                    "Скрытые настройки Windows по образцу Reg Organizer; перед изменением — резервная копия .reg.",
-                ),
+                ("Твики", "Настройки Windows и резервные копии .reg."),
                 (
                     "Фоновая очистка",
                     "Ежедневная задача и проверка при входе через Планировщик заданий.",
@@ -67,10 +64,10 @@ fn guide_html(lang: Lang) -> String {
                 ("Анализ диска", "Крупнейшие файлы и занятость тома."),
             ],
             vec![
-                "Все изменения реестра и файлов пишутся в журнал операций.",
-                "Перед изменением значений твиков создаётся резервная копия .reg.",
-                "Удаление только после предпросмотра и подтверждения.",
-                "Программа не отправляет данные наружу; база правил скачивается только по явной команде.",
+                "Проверяйте журнал операций после изменений реестра и файлов.",
+                "Перед применением твиков проверьте, что резервная копия доступна.",
+                "Перед ручной очисткой проверяйте предпросмотр и подтверждение. Фоновая очистка выполняется без участия пользователя.",
+                "База правил скачивается при обновлении. Проверьте происхождение правил перед использованием.",
             ],
             vec![
                 "ChipClean — свободная программа (Apache-2.0).",
@@ -88,7 +85,7 @@ fn guide_html(lang: Lang) -> String {
                 ),
                 (
                     "Registry",
-                    "Safe check, editor with search and replace, .reg import with preview, snapshots and rollback.",
+                    "Check, editor with search and replace, .reg import with preview, snapshots and rollback.",
                 ),
                 (
                     "Startup",
@@ -102,22 +99,22 @@ fn guide_html(lang: Lang) -> String {
                     "Community Cleanup",
                     "winapp2.ini rules with online database updates.",
                 ),
-                (
-                    "Tweaks",
-                    "Hidden Windows settings following Reg Organizer; .reg backup before each change.",
-                ),
+                ("Tweaks", "Windows settings and .reg backups."),
                 (
                     "Background Cleanup",
                     "Daily task and logon check via Task Scheduler.",
                 ),
                 ("Express Check", "Run all scans with one button."),
-                ("Disk Analysis", "Largest files and volume usage."),
+                (
+                    "Disk Analysis",
+                    "Largest accessible files and estimated size.",
+                ),
             ],
             vec![
-                "All registry and file changes are written to the operations journal.",
-                "A .reg backup is created before applying tweak values.",
-                "Deletion only after preview and confirmation.",
-                "The program does not send data anywhere; the rules database is downloaded only on explicit command.",
+                "Review the operations journal after registry and file changes.",
+                "Check that a backup is available before applying tweaks.",
+                "Review the preview and confirmation before manual cleanup. Background cleanup is unattended.",
+                "Rule updates download the database. Review the source of the rules before using them.",
             ],
             vec![
                 "ChipClean is free software (Apache-2.0).",
@@ -162,9 +159,9 @@ code{background:#f0f0f0;padding:1px 5px;border-radius:4px}",
 
     html.push_str("<h2>");
     html.push_str(if lang == Lang::Ru {
-        "Гарантии безопасности"
+        "Меры безопасности"
     } else {
-        "Safety guarantees"
+        "Safety controls"
     });
     html.push_str("</h2><ul>");
     for line in safety {

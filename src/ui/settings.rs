@@ -4,7 +4,7 @@ use egui_phosphor::regular as ph;
 use crate::{
     app::Page,
     config::{self, Settings},
-    i18n,
+    i18n::{self, tr},
     theme::*,
     ui::{common, widgets},
 };
@@ -19,22 +19,22 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
         ui.columns(2, |columns| {
         card(
             &mut columns[0],
-            "Правила «Загрузок»",
+            tr("Правила «Загрузок»", "Downloads rules"),
             |ui| {
                 ui.label(
-                    RichText::new("Удалять только файлы старше")
+                    RichText::new(tr("Удалять только файлы старше", "Delete only files older than"))
                         .font(font(10.5))
                         .color(TEXT_MUTED),
                 );
                 ui.add_space(6.0);
                 ui.add(
                     egui::Slider::new(&mut settings.downloads_older_than_days, 1..=365)
-                        .suffix(" дн."),
+                        .suffix(tr(" дн.", " d")),
                 );
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Файлы моложе выбранного срока не попадают в скан и не могут быть удалены.",
+                        tr("Файлы моложе выбранного срока исключаются из сканирования загрузок.", "Files newer than the selected age are excluded from the Downloads scan."),
                     )
                     .font(font(9.5))
                     .color(TEXT_DIM),
@@ -44,13 +44,13 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
 
         card(
             &mut columns[0],
-            "Гарантии безопасности",
+            tr("Меры безопасности", "Safety controls"),
             |ui| {
-                rule_row(ui, "Удаление: только после предпросмотра");
-                rule_row(ui, "Загрузки: отдельный шаг подтверждения");
-                rule_row(ui, "Корзина и карантин: отдельный шаг");
-                rule_row(ui, "Задачи и службы: подтверждение перед изменением");
-                rule_row(ui, "Все операции пишутся в журнал");
+                rule_row(ui, tr("Ручная очистка: проверьте выбор", "Manual cleanup: review the selection before deleting"));
+                rule_row(ui, tr("Загрузки: отдельный шаг подтверждения", "Downloads: separate confirmation"));
+                rule_row(ui, tr("Корзина и карантин: отдельный шаг", "Recycle Bin and quarantine: separate confirmation"));
+                rule_row(ui, tr("Задачи и службы: подтверждение перед изменением", "Tasks and services: confirm changes"));
+                rule_row(ui, tr("Проверяйте журнал операций", "Review the operations journal"));
             },
         );
 
@@ -69,10 +69,10 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             );
         });
 
-        card(&mut columns[1], "Профиль очистки", |ui| {
+        card(&mut columns[1], tr("Профиль очистки", "Cleanup profile"), |ui| {
             let profile = crate::win::profile::current();
             ui.label(
-                RichText::new("Пользователь")
+                RichText::new(tr("Пользователь", "User"))
                     .font(font(9.5))
                     .color(TEXT_DIM),
             );
@@ -82,7 +82,7 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
                     .color(TEXT_MUTED),
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("Профиль").font(font(9.5)).color(TEXT_DIM));
+            ui.label(RichText::new(tr("Профиль", "Profile")).font(font(9.5)).color(TEXT_DIM));
             ui.label(
                 RichText::new(&profile.path)
                     .font(font(9.0))
@@ -91,23 +91,23 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Личные данные, «Загрузки» и корзина чистятся для этого профиля. \
-                     При запуске под другой учётной записью (UAC) это профиль администратора.",
+                    tr("Личные данные, «Загрузки» и корзина чистятся для этого профиля. \
+                     При запуске под другой учётной записью (UAC) это профиль администратора.", "Privacy, Downloads and Recycle Bin cleanup target this profile. If UAC selects a different account, this is the administrator's profile."),
                 )
                 .font(font(9.0))
                 .color(TEXT_DIM),
             );
         });
 
-        card(&mut columns[1], "Данные приложения", |ui| {
-            ui.label(RichText::new("Настройки").font(font(9.5)).color(TEXT_DIM));
+        card(&mut columns[1], tr("Данные приложения", "Application data"), |ui| {
+            ui.label(RichText::new(tr("Настройки", "Settings")).font(font(9.5)).color(TEXT_DIM));
             ui.label(
                 RichText::new(config::settings_path().display().to_string())
                     .font(font(9.0))
                     .color(TEXT_MUTED),
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("Журналы").font(font(9.5)).color(TEXT_DIM));
+            ui.label(RichText::new(tr("Журналы", "Logs")).font(font(9.5)).color(TEXT_DIM));
             ui.label(
                 RichText::new(config::log_dir().display().to_string())
                     .font(font(9.0))
@@ -115,7 +115,7 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Журнал операций")
+                RichText::new(tr("Журнал операций", "Operations journal"))
                     .font(font(9.5))
                     .color(TEXT_DIM),
             );
@@ -126,7 +126,7 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Бэкапы реестра")
+                RichText::new(tr("Бэкапы реестра", "Registry backups"))
                     .font(font(9.5))
                     .color(TEXT_DIM),
             );
@@ -137,7 +137,7 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Состояние служб")
+                RichText::new(tr("Состояние служб", "Service state"))
                     .font(font(9.5))
                     .color(TEXT_DIM),
             );
@@ -148,7 +148,7 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Карантин автозагрузки")
+                RichText::new(tr("Карантин автозагрузки", "Startup quarantine"))
                     .font(font(9.5))
                     .color(TEXT_DIM),
             );
@@ -159,7 +159,7 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             );
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Карантин следов")
+                RichText::new(tr("Карантин следов", "Trace quarantine"))
                     .font(font(9.5))
                     .color(TEXT_DIM),
             );
@@ -170,29 +170,29 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             );
             ui.add_space(10.0);
 
-            if widgets::secondary_button(ui, "Открыть настройки").clicked() {
+            if ui.button(tr("Открыть настройки", "Open settings folder")).clicked() {
                 open_dir(&config::config_dir());
             }
             ui.add_space(6.0);
-            if widgets::secondary_button(ui, "Открыть логи").clicked() {
+            if ui.button(tr("Открыть логи", "Open logs")).clicked() {
                 open_dir(&config::log_dir());
             }
             ui.add_space(6.0);
-            if widgets::secondary_button(ui, "Открыть бэкапы").clicked() {
+            if ui.button(tr("Открыть бэкапы", "Open backups")).clicked() {
                 open_dir(&config::backups_dir());
             }
             ui.add_space(6.0);
-            if widgets::secondary_button(ui, "Карантин автозагрузки").clicked()
+            if ui.button(tr("Карантин автозагрузки", "Startup quarantine")).clicked()
             {
                 open_dir(&config::startup_quarantine_dir());
             }
             ui.add_space(6.0);
-            if widgets::secondary_button(ui, "Карантин следов").clicked() {
+            if ui.button(tr("Карантин следов", "Trace quarantine")).clicked() {
                 open_dir(&config::traces_quarantine_dir());
             }
         });
 
-        card(&mut columns[1], "О программе", |ui| {
+        card(&mut columns[1], tr("О программе", "About"), |ui| {
             ui.label(
                 RichText::new(format!("ChipClean {}", env!("CARGO_PKG_VERSION")))
                     .font(font_semibold(14.0))
@@ -200,21 +200,21 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
             );
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Сканер и безопасная очистка")
+                RichText::new(tr("Очистка и анализ Windows", "Windows cleanup and analysis"))
                     .font(font(10.0))
                     .color(TEXT_MUTED),
             );
             ui.add_space(12.0);
             about_line(ui, "Rust 2024 · eframe/egui");
             about_line(ui, "Windows 10/11 x64 · UAC");
-            about_line(ui, "Репозиторий приватный");
+            about_line(ui, "Apache-2.0");
         });
     });
 
-    card(ui, "Фоновая очистка", |ui| {
+    card(ui, tr("Фоновая очистка", "Background cleanup"), |ui| {
         ui.label(
             RichText::new(
-                "Ежедневный запуск безопасных правил очистки через Планировщик заданий Windows.",
+                tr("Ежедневная очистка через Планировщик заданий Windows.", "Daily cleanup through Windows Task Scheduler."),
             )
             .font(font(10.0))
             .color(TEXT_MUTED),
@@ -222,32 +222,26 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
         ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Включить").font(font(11.0)).color(TEXT));
-            ui.checkbox(&mut settings.background_cleanup_enabled, "");
+            ui.checkbox(&mut settings.background_cleanup_enabled, tr("Включить ежедневную очистку", "Enable daily cleanup"));
         });
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("При входе в систему")
-                    .font(font(11.0))
-                    .color(TEXT),
-            );
-            ui.checkbox(&mut settings.startup_check_enabled, "");
+            ui.checkbox(&mut settings.startup_check_enabled, tr("При входе в систему", "At logon"));
         });
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Время запуска").font(font(11.0)).color(TEXT));
+            ui.label(RichText::new(tr("Время запуска", "Start time")).font(font(11.0)).color(TEXT));
             ui.add(
                 egui::Slider::new(&mut settings.background_cleanup_hour, 0..=23)
                     .fixed_decimals(0)
-                    .suffix(" ч."),
+                    .suffix(tr(" ч.", " h")),
             );
             ui.add(
                 egui::Slider::new(&mut settings.background_cleanup_minute, 0..=59)
                     .fixed_decimals(0)
-                    .suffix(" мин."),
+                    .suffix(tr(" мин.", " min")),
             );
         });
 
@@ -257,9 +251,9 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(if registered {
-                    "Задача создана"
+                    tr("Задача найдена", "Daily task found")
                 } else {
-                    "Задача не создана"
+                    tr("Задача не найдена", "Daily task not found")
                 })
                 .font(font(9.5))
                 .color(TEXT_DIM),
@@ -268,9 +262,9 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
                 widgets::badge(
                     ui,
                     if registered {
-                        "Активна"
+                        tr("Найдена", "Found")
                     } else {
-                        "Выключена"
+                        tr("Не найдена", "Not found")
                     },
                     if registered { SUCCESS } else { TEXT_DIM },
                 );
@@ -280,9 +274,9 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(if startup_registered {
-                    "Задача проверки при входе создана"
+                    tr("Задача при входе найдена", "Logon task found")
                 } else {
-                    "Задача проверки при входе не создана"
+                    tr("Задача при входе не найдена", "Logon task not found")
                 })
                 .font(font(9.5))
                 .color(TEXT_DIM),
@@ -291,9 +285,9 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
                 widgets::badge(
                     ui,
                     if startup_registered {
-                        "Активна"
+                        tr("Найдена", "Found")
                     } else {
-                        "Выключена"
+                        tr("Не найдена", "Not found")
                     },
                     if startup_registered {
                         SUCCESS
@@ -306,18 +300,18 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
         ui.add_space(6.0);
         ui.label(
             RichText::new(
-                "Изменения применяются автоматически при сохранении настроек. Чистка проходит по безопасным правилам с записью в журнал.",
+                tr("Задачи обновляются при сохранении настроек. Фоновая очистка проходит без участия пользователя; проверяйте правила и журнал.", "The app updates the tasks when saving settings. Background cleanup is unattended; check your configured rules and the journal."),
             )
             .font(font(9.0))
             .color(TEXT_DIM),
         );
     });
 
-    card(ui, "Интеграция с Проводником", |ui| {
+    card(ui, tr("Интеграция с Проводником", "File Explorer integration"), |ui| {
         let registered = crate::core::shell::is_reg_preview_registered();
         ui.label(
             RichText::new(
-                "Добавляет пункт «Предпросмотр в ChipClean» в контекстное меню файлов .reg — открывает предпросмотр импорта разделов.",
+                tr("Добавляет пункт «Предпросмотр в ChipClean» в контекстное меню файлов .reg — открывает предпросмотр импорта разделов.", "Adds a ChipClean preview entry to the .reg context menu. It opens an import preview."),
             )
             .font(font(10.0))
             .color(TEXT_MUTED),
@@ -325,11 +319,11 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let action = if registered {
-                "Убрать пункт меню"
+                tr("Убрать пункт меню", "Remove menu entry")
             } else {
-                "Установить пункт меню"
+                tr("Установить пункт меню", "Add menu entry")
             };
-            if widgets::secondary_button(ui, action).clicked() {
+            if ui.button(action).clicked() {
                 let result = if registered {
                     crate::core::shell::unregister_reg_preview()
                 } else {
@@ -343,9 +337,9 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
                 widgets::badge(
                     ui,
                     if registered {
-                        "Установлено"
+                        tr("Установлено", "Installed")
                     } else {
-                        "Не установлено"
+                        tr("Не установлено", "Not installed")
                     },
                     if registered { SUCCESS } else { TEXT_DIM },
                 );
@@ -377,9 +371,6 @@ fn rule_row(ui: &mut Ui, text: &str) {
                 .color(SUCCESS),
         );
         ui.label(RichText::new(text).font(font(9.5)).color(TEXT_MUTED));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            widgets::badge(ui, "Всегда", SUCCESS);
-        });
     });
     ui.add_space(4.0);
 }

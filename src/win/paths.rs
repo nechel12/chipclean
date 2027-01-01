@@ -1,13 +1,11 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Storage::FileSystem::GetTempPath2W;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
-    FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_ProgramData,
-    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_RoamingAppData, FOLDERID_Windows,
+    FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Downloads, FOLDERID_LocalAppData,
+    FOLDERID_Profile, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+    FOLDERID_Programs, FOLDERID_PublicDesktop, FOLDERID_RoamingAppData, FOLDERID_Windows,
     KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows::core::{GUID, PWSTR};
@@ -60,6 +58,22 @@ pub fn system_drive() -> Option<PathBuf> {
     })
 }
 
+pub fn desktop() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Desktop)
+}
+
+pub fn public_desktop() -> Option<PathBuf> {
+    known_folder(&FOLDERID_PublicDesktop)
+}
+
+pub fn programs() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Programs)
+}
+
+pub fn common_programs() -> Option<PathBuf> {
+    known_folder(&FOLDERID_CommonPrograms)
+}
+
 pub fn downloads() -> Option<PathBuf> {
     known_folder(&FOLDERID_Downloads)
 }
@@ -75,10 +89,12 @@ pub fn user_temp() -> Option<PathBuf> {
         return None;
     }
     let temp = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
-    let temp = fs::canonicalize(&temp).ok()?;
+    let temp = crate::core::path_guard::canonical_existing(&temp).ok()?;
 
-    let local_temp = local_app_data().and_then(|path| fs::canonicalize(path.join("Temp")).ok());
-    let windows_temp = windows_dir().and_then(|path| fs::canonicalize(path.join("Temp")).ok());
+    let local_temp = local_app_data()
+        .and_then(|path| crate::core::path_guard::canonical_existing(&path.join("Temp")).ok());
+    let windows_temp = windows_dir()
+        .and_then(|path| crate::core::path_guard::canonical_existing(&path.join("Temp")).ok());
 
     let allowed = local_temp
         .as_ref()
@@ -107,8 +123,12 @@ mod tests {
     #[test]
     fn temp_is_only_accepted_from_the_known_temp_roots() {
         if let Some(temp) = user_temp() {
-            let local = local_app_data().and_then(|path| fs::canonicalize(path.join("Temp")).ok());
-            let windows = windows_dir().and_then(|path| fs::canonicalize(path.join("Temp")).ok());
+            let local = local_app_data().and_then(|path| {
+                crate::core::path_guard::canonical_existing(&path.join("Temp")).ok()
+            });
+            let windows = windows_dir().and_then(|path| {
+                crate::core::path_guard::canonical_existing(&path.join("Temp")).ok()
+            });
             assert!(
                 local
                     .as_ref()
