@@ -36,14 +36,60 @@ class RunnerTests(unittest.TestCase):
         name = "core::tests::decision"
         header = f"\nrunning 1 test\ntest {name} ... "
         ok = header + "ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured;"
-        bad = header + "FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured;"
+        prefix = header + f"FAILED\n\nfailures:\n\n---- {name} stdout ----\n\n"
+        panic = f"thread '{name}' (123) panicked at src/core.rs:10:9:\n"
+        suffix = f"\n\nfailures:\n    {name}\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured;"
         self.assertEqual(mt.test_status(mt.Process(0, ok, "", 1), name), "PASS")
-        self.assertEqual(mt.test_status(mt.Process(101, bad + "\nassertion failed: x", "", 1), name), "KILLED")
-        self.assertEqual(mt.test_status(mt.Process(101, bad + "\nassertion `left == right` failed", "", 1), name), "KILLED")
-        for out, code in [(bad, 101), (bad + "\nassertion failed: x", -1),
-                          (ok.replace(name, "different"), 0), ("running 0 tests", 0)]:
-            self.assertEqual(mt.test_status(mt.Process(code, out, "", 1), name), "ERROR")
+        for assertion in ("assertion failed: x", "assertion `left == right` failed"):
+            out = prefix + panic + assertion + suffix
+            self.assertEqual(mt.test_status(mt.Process(101, out, "", 1), name), "KILLED")
+            self.assertEqual(mt.test_status(mt.Process(101, out.replace("\n", "\r\n"), "", 1), name),
+                             "KILLED")
+        for out, err, code in [
+            (prefix + "assertion failed: x" + suffix, "", 101),
+            (prefix + panic + "arbitrary panic" + suffix + "\nassertion failed: x", "", 101),
+            (prefix + panic + "arbitrary panic" + suffix, "assertion failed: x", 101),
+            (prefix + panic.replace(name, "unrelated-worker") + "assertion failed: x" + suffix, "", 101),
+            (prefix + panic + "assertion failed: x" + suffix, "", -1),
+            (prefix.replace(f"---- {name} stdout ----", "---- other stdout ----")
+             + panic + "assertion failed: x" + suffix, "", 101),
+            (prefix + panic + "assertion failed: x\n"
+             + "thread 'unrelated-worker' panicked at fixture.rs:3:4:\n"
+             + "assertion failed: other" + suffix, "", 101),
+            (ok.replace(name, "different"), "", 0),
+            ("running 0 tests", "", 0),
+        ]:
+            with self.subTest(out=out, code=code):
+                self.assertEqual(mt.test_status(mt.Process(code, out, err, 1), name), "ERROR")
         self.assertEqual(mt.test_status(mt.Process(0, ok, "", 1, True), name), "TIMEOUT")
+
+    def test_deadline_clamps_and_prevents_starting_new_children(self):
+        budget = mt.Budget(120)
+        with patch.object(mt.time, "monotonic", return_value=100):
+            self.assertEqual(budget.clamp(60), 20)
+            self.assertEqual(budget.clamp(8), 8)
+        with patch.object(mt.time, "monotonic", return_value=119), patch.object(mt.subprocess, "Popen") as popen:
+            with self.assertRaises(mt.DeadlineExceeded):
+                mt.run(["never", "run"], Path("."), {}, 60, budget)
+            popen.assert_not_called()
+
+    def test_partial_evidence_records_unstarted_baselines_and_mutants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            chosen = mt.CASES[0]
+            report = {"baseline_status": "PASS", "baseline_tests": {chosen.test: "PASS"},
+                      "cases": [{"id": chosen.id, "status": "KILLED"}]}
+            counts = mt.checkpoint(directory, report, False)
+            self.assertEqual(counts, {"KILLED": 1, "NOT_TESTED": len(mt.CASES) - 1})
+            data = json.loads((directory / "mutation-report.json").read_text())
+            self.assertFalse(data["final"])
+            self.assertEqual(data["baseline_tests"][mt.CASES[1].test], "NOT_TESTED")
+            self.assertEqual(len(report["cases"]), 1)  # Checkpoint cannot alter control flow.
+            report["cases"].append({"id": mt.CASES[1].id})
+            mt.checkpoint(directory, report, True)
+            data = json.loads((directory / "mutation-report.json").read_text())
+            self.assertTrue(data["final"])
+            self.assertEqual(data["counts"]["ERROR"], 1)
 
     def test_compile_failure_is_not_a_kill_and_must_be_fresh(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -73,7 +119,8 @@ class RunnerTests(unittest.TestCase):
             root = Path(tmp)
             archive = root / "files.zip"
             out = root / "unpacked"
-            for name in ("../outside", "/absolute", "C:/outside", r"..\outside", "link"):
+            for name in ("../outside", "/absolute", "C:/outside", r"..\outside", "link",
+                         "file.", "folder /child", "NUL.txt", "a//b", "a//", "note?.txt"):
                 with self.subTest(name=name):
                     with zipfile.ZipFile(archive, "w") as f:
                         entry = zipfile.ZipInfo(name)
@@ -81,6 +128,15 @@ class RunnerTests(unittest.TestCase):
                             entry.create_system = 3
                             entry.external_attr = (stat.S_IFLNK | 0o777) << 16
                         f.writestr(entry, "fixture")
+                    with self.assertRaises(ValueError):
+                        mt.extract_archive(archive, out)
+                    self.assertFalse(out.exists())
+            for names in [("A/one", "a/two"), ("A/one", "A/ONE"), ("file/child", "file"),
+                          ("folder", "folder/child")]:
+                with self.subTest(aliases=names):
+                    with zipfile.ZipFile(archive, "w") as f:
+                        for name in names:
+                            f.writestr(name, "fixture")
                     with self.assertRaises(ValueError):
                         mt.extract_archive(archive, out)
                     self.assertFalse(out.exists())

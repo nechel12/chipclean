@@ -10,7 +10,7 @@ Use the **Mutation tests** workflow in GitHub Actions on the commit to inspect. 
 python -I .github/scripts/mutation_tests.py --disposable-windows --report-dir mutation-results
 ```
 
-The runner reads committed tracked files with Git archive, downloads the locked dependencies once and compiles mutants offline. Its temporary source and build products are removed by the temporary-directory owner. The artifact contains only logs and the report, never a compiled mutant. Do not install or upload mutant executables. All selected tests are pure decisions or use invented fixture files in a temporary directory; do not extend the allowlist with a fixture touching the actual registry, services, tasks, user files, or a network endpoint.
+The runner reads committed tracked files with Git archive, rejects aliased or unsupported archive paths, downloads the locked dependencies once and compiles mutants offline. Its work budget is 60 minutes across all subprocesses; partial results are checkpointed before cleanup so an unfinished run does not erase the evidence already collected. Its temporary source and build products are removed by the temporary-directory owner. The artifact contains only logs and the report, never a compiled mutant. Do not install or upload mutant executables. All selected tests are pure decisions or use invented fixture files in a temporary directory; do not extend the allowlist with a fixture touching the actual registry, services, tasks, user files, or a network endpoint.
 
 ## Read the report
 
@@ -21,4 +21,4 @@ The runner reads committed tracked files with Git archive, downloads the locked 
 - **SKIPPED:** the recorded replacement is no longer unique or does not match; review the refactor and the selected test.
 - **NOT_TESTED:** execution stopped before the case was reached.
 
-The check succeeds only when the unmodified baseline and all recorded mutation detections succeed. The JSON report records the source commit, exact test names, source hashes and counts; per-case logs include the compiler and test output. The cases cover selected file scope and consent, stale approval, bounded plans, strict registry data formats and read-only policies, community rule constraints, and disk-result state. They do not measure comprehensive behavioral coverage. The separate Coverage workflow measures executed Rust lines without injecting faults.
+The check succeeds only when the unmodified baseline and all recorded mutation detections succeed. The JSON report records the source commit, exact test names, source hashes, counts and whether the report is final; per-case logs include the compiler and test output. The cases cover selected file scope and consent, stale approval, bounded plans, strict registry data formats and read-only policies, community rule constraints, and disk-result state. They do not measure comprehensive behavioral coverage. The separate Coverage workflow measures executed Rust lines without injecting faults.
