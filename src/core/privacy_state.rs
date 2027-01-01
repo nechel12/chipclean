@@ -68,7 +68,7 @@ impl PrivacyState {
         let targets = privacy::personal_targets();
         let selected = targets
             .iter()
-            .filter(|target| target.default_enabled)
+            .filter(|target| target.default_enabled && target.supports_cleanup())
             .map(|target| target.id.clone())
             .collect();
         Self {

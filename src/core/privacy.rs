@@ -2,7 +2,7 @@
 mod firefox;
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -12,15 +12,11 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
 use walkdir::WalkDir;
-use windows_registry::Key;
 
-use crate::{
-    config,
-    core::{
-        journal::Journal,
-        registry_editor::{self, EditorHive, full_path, join_path},
-        safety::{self, Risk, expand_env},
-    },
+use crate::core::{
+    journal::Journal,
+    registry_editor::{EditorHive, full_path},
+    safety::{self, Risk, expand_env},
 };
 
 #[derive(Debug, Clone)]
@@ -60,9 +56,20 @@ pub struct DataTarget {
 
 pub(crate) const FIREFOX_MANUAL: &str = "История Firefox не изменяется. В Firefox нажмите Ctrl+Shift+Delete и выберите историю посещений; проверьте остальные флажки перед подтверждением.";
 
+pub(crate) const REGISTRY_READ_ONLY: &str = "Сейчас здесь можно только посмотреть историю реестра. ChipClean не удаляет эти записи или разделы.";
 impl DataTarget {
+    pub(crate) fn read_only_reason(&self) -> Option<&'static str> {
+        if !self.registry.is_empty() {
+            Some(REGISTRY_READ_ONLY)
+        } else if !self.history.is_empty() {
+            Some(FIREFOX_MANUAL)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn supports_cleanup(&self) -> bool {
-        self.history.is_empty()
+        self.read_only_reason().is_none()
     }
 }
 
@@ -382,7 +389,8 @@ pub fn scan_target(target: &DataTarget) -> TargetScan {
         scan.errors += errors;
     }
     for spec in &target.registry {
-        let risk = safety::classify_registry(spec.hive, &spec.path, spec.remove_self);
+        let risk =
+            safety::privacy_registry_scope(spec.hive, &spec.path, spec.recurse, spec.remove_self);
         if risk == Risk::Blocked {
             record_blocked(
                 &mut scan,
@@ -410,9 +418,9 @@ pub fn scan_target(target: &DataTarget) -> TargetScan {
 }
 
 pub fn clean_target(target: &DataTarget) -> CleanReport {
-    if !target.supports_cleanup() {
+    if let Some(reason) = target.read_only_reason() {
         return CleanReport {
-            errors: vec![FIREFOX_MANUAL.into()],
+            errors: vec![reason.into()],
             ..Default::default()
         };
     }
@@ -457,19 +465,6 @@ pub fn clean_target(target: &DataTarget) -> CleanReport {
             }
             Err(err) => report.errors.push(err.to_string()),
         }
-    }
-
-    for spec in &target.registry {
-        if safety::classify_registry(spec.hive, &spec.path, spec.remove_self) == Risk::Blocked {
-            report.errors.push(format!(
-                "{}: защищённый раздел пропущен",
-                full_path(spec.hive, &spec.path)
-            ));
-            continue;
-        }
-        let (deleted, errors) = clean_registry(spec, &target.exclude_registry);
-        report.registry += deleted;
-        report.errors.extend(errors);
     }
 
     if let Some(err) = journal(json!({
@@ -724,179 +719,8 @@ const MAX_REGISTRY_KEYS: usize = 20_000;
 const MAX_REGISTRY_OBJECTS: usize = 50_000;
 const REGISTRY_PREVIEW_LIMIT: usize = 200;
 
-#[derive(Default)]
-struct RegistryPreview {
-    count: u64,
-    items: Vec<String>,
-}
-
-impl RegistryPreview {
-    fn add(&mut self, item: String) {
-        if self.is_full() {
-            return;
-        }
-        self.count += 1;
-        if self.items.len() < REGISTRY_PREVIEW_LIMIT {
-            self.items.push(item);
-        }
-    }
-
-    fn is_full(&self) -> bool {
-        self.count >= MAX_REGISTRY_OBJECTS as u64
-    }
-}
-
-fn scan_registry(spec: &RegSpec, excludes: &[String]) -> Result<(u64, Vec<String>)> {
-    if is_excluded_registry(spec, excludes) {
-        return Ok((0, Vec::new()));
-    }
-    let mut preview = RegistryPreview::default();
-    if spec.remove_self {
-        if has_excluded_descendant(spec.hive, &spec.path, excludes) {
-            return Ok((0, Vec::new()));
-        }
-        for (path, key) in collect_registry_keys(spec.hive, &spec.path, true, excludes) {
-            if preview.is_full() {
-                break;
-            }
-            preview.add(format!("{} (раздел)", full_path(spec.hive, &path)));
-            add_key_values(&mut preview, spec.hive, &path, &key);
-        }
-    } else {
-        for (path, key) in collect_registry_keys(spec.hive, &spec.path, spec.recurse, excludes) {
-            if preview.is_full() {
-                break;
-            }
-            if let Some(value) = &spec.value {
-                if key.get_value(value).is_ok() {
-                    preview.add(registry_value_path(spec.hive, &path, value));
-                }
-            } else {
-                add_key_values(&mut preview, spec.hive, &path, &key);
-            }
-        }
-    }
-    Ok((preview.count, preview.items))
-}
-
-fn clean_registry(spec: &RegSpec, excludes: &[String]) -> (u64, Vec<String>) {
-    if !matches!(spec.hive, EditorHive::Hkcu | EditorHive::Hklm) {
-        return (
-            0,
-            vec!["очистка поддерживается только для HKCU и HKLM".to_owned()],
-        );
-    }
-    if is_excluded_registry(spec, excludes) {
-        return (0, Vec::new());
-    }
-    if spec.remove_self {
-        if has_excluded_descendant(spec.hive, &spec.path, excludes) {
-            return (
-                0,
-                vec![format!(
-                    "{}: раздел не удалён, потому что содержит исключённые подключи",
-                    full_path(spec.hive, &spec.path)
-                )],
-            );
-        }
-        let count = scan_registry(spec, excludes)
-            .map(|(count, _)| count)
-            .unwrap_or(0);
-        if registry_editor::open_key(spec.hive, &spec.path).is_err() {
-            return (0, Vec::new());
-        }
-        return match registry_editor::delete_key(spec.hive, &spec.path, &config::backups_dir()) {
-            Ok(_) => (count, Vec::new()),
-            Err(err) => (0, vec![format!("{}: {err}", spec.path)]),
-        };
-    }
-
-    let items = collect_value_deletions(spec, excludes);
-    if items.is_empty() {
-        return (0, Vec::new());
-    }
-    if let Err(err) =
-        registry_editor::backup_key_to(spec.hive, &spec.path, &config::backups_dir(), false)
-    {
-        return (0, vec![format!("{}: {err}", spec.path)]);
-    }
-
-    let mut deleted = 0;
-    let mut errors = Vec::new();
-    for (path, name) in items {
-        match registry_editor::remove_value_raw(spec.hive, &path, &name) {
-            Ok(()) => deleted += 1,
-            Err(err) => errors.push(format!(
-                "{}: {err}",
-                registry_value_path(spec.hive, &path, &name)
-            )),
-        }
-    }
-    (deleted, errors)
-}
-
-fn collect_value_deletions(spec: &RegSpec, excludes: &[String]) -> Vec<(String, String)> {
-    let mut items = Vec::new();
-    for (path, key) in collect_registry_keys(spec.hive, &spec.path, spec.recurse, excludes) {
-        if items.len() >= MAX_REGISTRY_OBJECTS {
-            break;
-        }
-        if let Some(value) = &spec.value {
-            if key.get_value(value).is_ok() {
-                items.push((path, value.clone()));
-            }
-        } else if let Ok(values) = key.values() {
-            for (name, _) in values {
-                if items.len() >= MAX_REGISTRY_OBJECTS {
-                    break;
-                }
-                items.push((path.clone(), name));
-            }
-        }
-    }
-    items
-}
-
-fn collect_registry_keys(
-    hive: EditorHive,
-    root: &str,
-    recurse: bool,
-    excludes: &[String],
-) -> Vec<(String, Key)> {
-    let mut keys = Vec::new();
-    let mut queue = VecDeque::from([root.to_owned()]);
-    let mut visited = HashSet::new();
-    while let Some(path) = queue.pop_front() {
-        if keys.len() >= MAX_REGISTRY_KEYS || !visited.insert(path.clone()) {
-            break;
-        }
-        if is_excluded_registry_path(hive, &path, excludes) {
-            continue;
-        }
-        let Ok(key) = registry_editor::open_key(hive, &path) else {
-            continue;
-        };
-        if recurse && let Ok(children) = key.keys() {
-            for child in children {
-                queue.push_back(join_path(&path, &child));
-            }
-        }
-        keys.push((path, key));
-    }
-    keys
-}
-
-fn add_key_values(preview: &mut RegistryPreview, hive: EditorHive, path: &str, key: &Key) {
-    let Ok(values) = key.values() else {
-        return;
-    };
-    for (name, _) in values {
-        if preview.is_full() {
-            break;
-        }
-        preview.add(registry_value_path(hive, path, &name));
-    }
-}
+mod registry_preview;
+use registry_preview::scan_registry;
 
 fn registry_value_path(hive: EditorHive, path: &str, name: &str) -> String {
     let label = if name.is_empty() {
@@ -905,15 +729,6 @@ fn registry_value_path(hive: EditorHive, path: &str, name: &str) -> String {
         name
     };
     format!("{}\\{label}", full_path(hive, path))
-}
-
-fn has_excluded_descendant(hive: EditorHive, root: &str, excludes: &[String]) -> bool {
-    let root = full_path(hive, root).trim_end_matches('\\').to_lowercase();
-    let prefix = format!("{root}\\");
-    excludes.iter().any(|exclude| {
-        let exclude = exclude.trim().trim_end_matches('\\').to_lowercase();
-        exclude.starts_with(&prefix)
-    })
 }
 
 fn is_excluded(path: &Path, excludes: &[String]) -> bool {
@@ -991,7 +806,7 @@ fn reg_key(path: &str) -> RegSpec {
         path: path.to_owned(),
         value: None,
         recurse: true,
-        remove_self: true,
+        remove_self: false,
     }
 }
 
@@ -1147,183 +962,53 @@ mod tests {
     }
 
     #[test]
-    fn cleans_a_file_and_registry_value() {
-        use windows_registry::CURRENT_USER;
-
-        let _guard = crate::core::registry_test_guard();
+    fn registry_specs_never_authorize_mutation_even_for_a_mixed_target() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("personal.dat");
-        fs::write(&path, b"personal").unwrap();
-        let unique = format!(
-            "ChipCleanPrivacy-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_micros()
-        );
-        let key_path = format!(r"Software\{unique}");
-        let key = CURRENT_USER.create(&key_path).unwrap();
-        key.set_string("Value", "test").unwrap();
-        let target = target(
-            "test",
-            "Test",
-            "Test",
-            "Test",
-            true,
-            None,
-            vec![file(&path.display().to_string(), false)],
-            vec![RegSpec {
+        let path = dir.path().join("keep.me");
+        fs::write(&path, b"unchanged").unwrap();
+        for (remove_self, recurse, value) in [
+            (true, true, None),
+            (false, true, Some("Value")),
+            (false, false, None),
+        ] {
+            let rule = RegSpec {
                 hive: EditorHive::Hkcu,
-                path: key_path.clone(),
-                value: Some("Value".to_owned()),
-                recurse: false,
-                remove_self: false,
-            }],
-        );
-
-        let report = clean_target(&target);
-        assert_eq!(report.files, 1);
-        assert_eq!(report.registry, 1);
-        assert!(!path.exists());
-        assert!(key.get_value("Value").is_err());
-
-        drop(key);
-        let _ = CURRENT_USER.remove_tree(&key_path);
+                path: r"Software\ChipCleanTestNotOpened".into(),
+                value: value.map(str::to_owned),
+                recurse,
+                remove_self,
+            };
+            let t = target(
+                "mixed",
+                "Mixed",
+                "Mixed",
+                "Test",
+                true,
+                None,
+                vec![file(path.to_str().unwrap(), false)],
+                vec![rule],
+            );
+            assert!(!t.supports_cleanup());
+            let report = clean_target(&t);
+            assert_eq!(report.registry, 0);
+            assert_eq!(report.files, 0);
+            assert_eq!(report.errors, [REGISTRY_READ_ONLY]);
+            assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        }
     }
 
     #[test]
-    fn deletes_all_values_without_removing_the_key() {
-        use windows_registry::CURRENT_USER;
-
-        let _guard = crate::core::registry_test_guard();
-        let unique = format!(
-            "ChipCleanPrivacyAll-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_micros()
-        );
-        let key_path = format!(r"Software\{unique}");
-        let key = CURRENT_USER.create(&key_path).unwrap();
-        key.set_string("One", "1").unwrap();
-        key.set_string("Two", "2").unwrap();
-        let target = target(
-            "test",
-            "Test",
-            "Test",
-            "Test",
-            true,
-            None,
-            vec![],
-            vec![RegSpec {
-                hive: EditorHive::Hkcu,
-                path: key_path.clone(),
-                value: None,
-                recurse: false,
-                remove_self: false,
-            }],
-        );
-
-        let scan = scan_target(&target);
-        assert_eq!(scan.registry, 2);
-        assert_eq!(scan.registry_items.len(), 2);
-
-        let report = clean_target(&target);
-        assert_eq!(report.registry, 2);
-        assert!(report.errors.is_empty());
-        assert!(key.get_value("One").is_err());
-        assert!(key.get_value("Two").is_err());
-        assert!(CURRENT_USER.open(&key_path).is_ok());
-
-        drop(key);
-        let _ = CURRENT_USER.remove_tree(&key_path);
-    }
-
-    #[test]
-    fn recurses_into_subkeys_for_a_specific_value() {
-        use windows_registry::CURRENT_USER;
-
-        let _guard = crate::core::registry_test_guard();
-        let unique = format!(
-            "ChipCleanPrivacyRecurse-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_micros()
-        );
-        let key_path = format!(r"Software\{unique}");
-        let key = CURRENT_USER.create(&key_path).unwrap();
-        key.set_string("Target", "root").unwrap();
-        let child = key.create("Child").unwrap();
-        child.set_string("Target", "child").unwrap();
-        child.set_string("Keep", "1").unwrap();
-        let target = target(
-            "test",
-            "Test",
-            "Test",
-            "Test",
-            true,
-            None,
-            vec![],
-            vec![RegSpec {
-                hive: EditorHive::Hkcu,
-                path: key_path.clone(),
-                value: Some("Target".to_owned()),
-                recurse: true,
-                remove_self: false,
-            }],
-        );
-
-        let scan = scan_target(&target);
-        assert_eq!(scan.registry, 2);
-
-        let report = clean_target(&target);
-        assert_eq!(report.registry, 2);
-        assert!(key.get_value("Target").is_err());
-        assert!(child.get_value("Target").is_err());
-        assert!(child.get_value("Keep").is_ok());
-
-        drop(child);
-        drop(key);
-        let _ = CURRENT_USER.remove_tree(&key_path);
-    }
-
-    #[test]
-    fn remove_self_deletes_the_key_tree() {
-        use windows_registry::CURRENT_USER;
-
-        let _guard = crate::core::registry_test_guard();
-        let unique = format!(
-            "ChipCleanPrivacyTree-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_micros()
-        );
-        let key_path = format!(r"Software\{unique}");
-        let key = CURRENT_USER.create(&key_path).unwrap();
-        key.set_string("One", "1").unwrap();
-        let child = key.create("Child").unwrap();
-        child.set_string("Keep", "1").unwrap();
-        drop(child);
-        drop(key);
-
-        let target = target(
-            "test",
-            "Test",
-            "Test",
-            "Test",
-            true,
-            None,
-            vec![],
-            vec![RegSpec {
-                hive: EditorHive::Hkcu,
-                path: key_path.clone(),
-                value: None,
-                recurse: true,
-                remove_self: true,
-            }],
-        );
-
-        let scan = scan_target(&target);
-        assert_eq!(scan.registry, 4);
-
-        let report = clean_target(&target);
-        assert_eq!(report.registry, 4);
-        assert!(report.errors.is_empty());
-        assert!(CURRENT_USER.open(&key_path).is_err());
+    fn explorer_history_entries_are_visible_but_have_no_delete_action() {
+        let t = personal_targets();
+        let entries = t
+            .iter()
+            .filter(|t| !t.registry.is_empty())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 4);
+        for entry in entries {
+            assert_eq!(entry.read_only_reason(), Some(REGISTRY_READ_ONLY));
+            assert!(entry.registry.iter().all(|r| !r.remove_self));
+        }
     }
 
     #[test]
