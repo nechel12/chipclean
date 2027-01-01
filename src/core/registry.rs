@@ -686,6 +686,9 @@ fn scan_com_servers(cancel: &AtomicBool) -> Vec<RegistryFinding> {
                 let Ok(server_key) = clsid_key.open(server) else {
                     continue;
                 };
+                if server == "LocalServer32" && !local_server_can_remove(&clsid_key, &server_key) {
+                    continue;
+                }
                 let Ok(command) = server_key.get_string("") else {
                     continue;
                 };
@@ -1170,6 +1173,16 @@ fn optional_registry_string(key: &Key, name: &str) -> Result<Option<String>> {
         Err(err) if err.code().0 == 0x8007_0002_u32 as i32 => Ok(None),
         Err(err) => Err(err.into()),
     }
+}
+
+/// LocalServer32's default command is not authoritative when COM has an
+/// explicit application name or AppID/service activation configuration.
+fn local_server_can_remove(clsid: &Key, server: &Key) -> bool {
+    matches!(
+        optional_registry_string(server, "ServerExecutable"),
+        Ok(None)
+    ) && matches!(optional_registry_string(clsid, "AppID"), Ok(None))
+        && matches!(optional_registry_string(clsid, "LocalService"), Ok(None))
 }
 
 fn protected_uninstall_flag(key: &Key, name: &str) -> Result<bool> {
@@ -1787,6 +1800,22 @@ fn verify_finding(finding: &RegistryFinding, key_for_recheck: &Key) -> Result<()
         );
     }
 
+    if finding.category == RegistryCategoryId::ComServers
+        && let RegistryAction::DeleteKey {
+            parent_path,
+            subkey_name,
+        } = &finding.action
+        && subkey_name == "LocalServer32"
+    {
+        let clsid = finding.hive.root().open(parent_path)?;
+        if !local_server_can_remove(&clsid, key_for_recheck) {
+            bail!(
+                "{}: COM использует отдельный исполняемый файл или AppID; удаление отменено",
+                finding.key_display
+            );
+        }
+    }
+
     if let Some(expected) = recheck.expected_dword {
         let current = key_for_recheck
             .get_u32(&recheck.value_name)
@@ -2019,6 +2048,59 @@ mod tests {
         assert!(only_missing);
         assert!(has_unknown);
         assert!(is_msi);
+    }
+
+    #[test]
+    fn com_local_server_abstains_when_an_explicit_activation_path_appears() {
+        let _guard = crate::core::registry_test_guard();
+        let parent = format!(r"Software\ChipCleanTests\{}", crate::core::unique_stamp());
+        let clsid = CURRENT_USER.create(&parent).unwrap();
+        let server = clsid.create("LocalServer32").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("missing.exe");
+        let command = format!("\"{}\"", executable.display());
+        server.set_string("", &command).unwrap();
+        let finding = RegistryFinding {
+            category: RegistryCategoryId::ComServers,
+            hive: RegistryHive::CurrentUser,
+            title: "LocalServer32".to_owned(),
+            detail: "test".to_owned(),
+            key_display: format!("HKCU\\{parent}\\LocalServer32"),
+            action: RegistryAction::DeleteKey {
+                parent_path: parent.clone(),
+                subkey_name: "LocalServer32".to_owned(),
+            },
+            recheck: Some(FindingRecheck {
+                executable,
+                value_name: String::new(),
+                expected: command,
+                expected_dword: None,
+                is_directory: false,
+            }),
+            selected: true,
+            ignored: false,
+        };
+
+        let initially_allowed = local_server_can_remove(&clsid, &server);
+        let initially_verified = verify_finding(&finding, &server).is_ok();
+        server
+            .set_string("ServerExecutable", r"C:\test\present.exe")
+            .unwrap();
+        let explicit_blocks_scan = !local_server_can_remove(&clsid, &server);
+        let explicit_blocks_delete = verify_finding(&finding, &server).is_err();
+        server.remove_value("ServerExecutable").unwrap();
+        clsid
+            .set_string("AppID", "{00000000-0000-0000-0000-000000000001}")
+            .unwrap();
+        let app_id_blocks_scan = !local_server_can_remove(&clsid, &server);
+        let app_id_blocks_delete = verify_finding(&finding, &server).is_err();
+        drop(server);
+        drop(clsid);
+        CURRENT_USER.remove_tree(&parent).unwrap();
+
+        assert!(initially_allowed && initially_verified);
+        assert!(explicit_blocks_scan && explicit_blocks_delete);
+        assert!(app_id_blocks_scan && app_id_blocks_delete);
     }
 
     #[test]
