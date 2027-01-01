@@ -23,17 +23,16 @@ wa = module("windows_audit")
 
 
 class AuditTests(unittest.TestCase):
-    def test_dependency_reachable_via_target_filtered_edges(self):
-        meta = {"workspace_members": ["app"], "packages": [
-            {"id": x, "name": x, "version": "1"} for x in ["app", "build", "win", "linux"]
-        ], "resolve": {"nodes": [
-            {"id": "app", "deps": [{"pkg": "build"}]},
-            {"id": "build", "deps": [{"pkg": "win"}]}, {"id": "win", "deps": []},
-        ]}}
-        self.assertEqual(wa.windows_packages(meta), {("app", "1"), ("build", "1"), ("win", "1")})
-        meta["resolve"]["nodes"].pop()
-        with self.assertRaises(KeyError):
-            wa.windows_packages(meta)
+    def test_windows_build_tree_is_flat_deduplicated_and_keeps_versions(self):
+        tree = ("chipclean v0.1.0 (C:\\work\\chipclean)\n"
+                "syn v2.0.35 (proc-macro)\n[build-dependencies]\n"
+                "cmake v0.1.58\nsyn v2.0.35 (*)\nwin-types v1.0.0-rc.2+meta\n")
+        self.assertEqual(wa.windows_packages(tree), {("chipclean", "0.1.0"), ("cmake", "0.1.58"),
+                                                    ("syn", "2.0.35"), ("win-types", "1.0.0-rc.2+meta")})
+        with self.assertRaises(ValueError):
+            wa.windows_packages("serde v1.0.0\n")
+        with self.assertRaises(ValueError):
+            wa.windows_packages("chipclean v0.1.0\nunexpected output\n")
 
     def test_vulnerabilities_and_warnings_are_distinct(self):
         def row(name):

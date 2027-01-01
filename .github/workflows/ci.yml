@@ -27,6 +27,16 @@ jobs:
         with:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
+      # Cache crate archives, not unpacked sources, build scripts, toolchains or target/.
+      # The release workflow supplies source_sha and never restores or saves a cache.
+      - name: Restore dependency downloads
+        id: crate-cache
+        if: inputs.source_sha == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: windows-crate-archives-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-crate-archives-v1-
       - name: Install lint components
         run: rustup component add rustfmt clippy
       - name: Format
@@ -53,6 +63,30 @@ jobs:
             artifacts/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
+
+      - name: Save dependency downloads from trusted main only
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.source_sha == '' && steps.crate-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: windows-crate-archives-v1-${{ hashFiles('Cargo.lock') }}
+
+  msrv:
+    name: MSRV 1.95 (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Check that the CI toolchain matches the manifest
+        run: >-
+          python -c "import sys,tomllib; v=tomllib.load(open('Cargo.toml','rb'))['package']['rust-version']; sys.exit(0 if v in ('1.95','1.95.0') else f'Update the MSRV job for Cargo.toml rust-version={v}')"
+      - name: Install Rust 1.95.0
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Check all Windows targets at the minimum Rust version
+        run: cargo +1.95.0 check --locked --all-targets --target x86_64-pc-windows-msvc
 
   automation:
     name: Workflow and release checks

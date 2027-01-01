@@ -34,7 +34,7 @@ A valid historical signature is not proof of version consistency: v0.1.1 was sig
 
 ## Publish and check
 
-In **Actions → Release → Run workflow**, select **main** and enter the signed tag. The verification job checks the annotation, trusted signer, target ancestry and Cargo versions before building; it does not execute code from the tag. The signed commit is then tested and built on Windows x64, and its committed dependency graph is audited. Only the final publishing job receives write permission. It rechecks the tag object and checksum before creating the release. A prerelease tag produces a GitHub **Pre-release**.
+In **Actions → Release → Run workflow**, select **main** and enter the signed tag. The verification job checks the annotation, trusted signer, target ancestry and Cargo versions before building; it does not execute code from the tag. The signed commit is then tested and built on Windows x64, checked on the declared minimum Rust toolchain (1.95.0), and the normal and build dependencies for its Windows x64 target are audited. The complete lockfile, including other targets and test-only dependencies, remains visible in the report. Only the final publishing job receives write permission. It rechecks the tag object and checksum before creating the release. A prerelease tag produces a GitHub **Pre-release**.
 
 The release contains `chipclean-x64.exe` and `SHA256SUMS.txt`. A regular CI run also provides a short-lived Windows build as an Actions artifact; it is **not** a published release. Download the assets from the new release and compare the entire SHA-256 from PowerShell:
 

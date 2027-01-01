@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,21 +12,21 @@ from pathlib import Path
 TARGET = "x86_64-pc-windows-msvc"
 
 
-def windows_packages(metadata: dict) -> set[tuple[str, str]]:
-    """Use resolve edges, not metadata.packages: it can include other targets."""
-    by_id = {p["id"]: p for p in metadata["packages"]}
-    edges = {node["id"]: node["deps"] for node in metadata["resolve"]["nodes"]}
-    todo = list(metadata["workspace_members"])
-    if not todo:
-        raise ValueError("Cargo metadata contains no workspace members")
-    seen: set[str] = set()
-    while todo:
-        node = todo.pop()
-        if node not in seen:
-            seen.add(node)
-            todo.extend(dep["pkg"] for dep in edges[node])
-    # Treat a same-name/same-version package from a second source conservatively.
-    return {(by_id[node]["name"], by_id[node]["version"]) for node in seen}
+def windows_packages(tree: str) -> set[tuple[str, str]]:
+    """Parse Cargo's flat, feature-resolved normal/build graph, without dev edges."""
+    packages = set()
+    form = re.compile(r"([A-Za-z0-9][A-Za-z0-9_-]*) v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s+.*)?")
+    for raw in tree.splitlines():
+        line = raw.strip()
+        if not line or line == "[build-dependencies]" or line.startswith("(*) "):
+            continue
+        row = form.fullmatch(line)
+        if not row:
+            raise ValueError(f"unrecognized cargo tree output: {line!r}")
+        packages.add((row[1], row[2]))
+    if sum(name == "chipclean" for name, _ in packages) != 1:
+        raise ValueError("the Windows dependency tree must include the ChipClean package")
+    return packages
 
 
 def entries(report: dict):
@@ -54,7 +55,7 @@ def classify(report: dict, packages: set[tuple[str, str]]) -> list[tuple[str, bo
 
 
 def blocks(kind: str, reachable: bool) -> bool:
-    # RustSec marks unsoundness informational; treat it as a failure when shipped.
+    # RustSec marks unsoundness informational; treat it as a failure within the release build graph.
     return reachable and kind in {"vulnerability", "unsound"}
 
 
@@ -74,10 +75,11 @@ def audit(exe: Path, lock: Path, cwd: Path, *extra: str) -> dict:
 def main(executable: str) -> int:
     root = Path.cwd()
     lock = (root / "Cargo.lock").resolve(strict=True)
-    metadata = json.loads(subprocess.check_output([
-        "cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", TARGET
-    ], cwd=root))
-    included = windows_packages(metadata)
+    tree = subprocess.check_output([
+        "cargo", "tree", "--locked", "--color", "never", "--target", TARGET, "--edges", "normal,build",
+        "--prefix", "none", "--format", "{p}",
+    ], cwd=root).decode("utf-8")
+    included = windows_packages(tree)
     exe = Path(executable).resolve(strict=True)
     # A PR's .cargo/audit.toml must not silently waive advisories. Keep Cargo's
     # home DB between runs, but run the audit outside the source checkout.
@@ -87,10 +89,10 @@ def main(executable: str) -> int:
     print(f"Full Cargo.lock ({full['database']['advisory-count']} advisories in database):")
     full_rows = classify(full, included)
     for kind, reachable, label in full_rows:
-        print(f"  {kind} | {'in Windows graph' if reachable else 'other target'} | {label}")
+        print(f"  {kind} | {'normal/build graph' if reachable else 'outside Windows build graph'} | {label}")
     if not full_rows:
         print("  no findings")
-    print(f"Windows x64: {len(included)} reachable package versions; OS/architecture applicability checked.")
+    print(f"Windows x64: {len(included)} package versions in the Windows normal/build graph; OS/architecture applicability checked.")
     problems = []
     for kind, reachable, label in classify(target, included):
         if reachable:
