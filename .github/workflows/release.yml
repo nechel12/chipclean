@@ -27,14 +27,15 @@ jobs:
         run: test "$REF" = refs/heads/main
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - id: source
         name: Verify source, signer and versions
         env:
           RELEASE_TAG: ${{ inputs.tag }}
-        run: python3 .github/scripts/release_tag.py "$RELEASE_TAG"
+          POLICY_SHA: ${{ github.sha }}
+        run: python3 -I .github/scripts/release_tag.py "$RELEASE_TAG" "$POLICY_SHA"
 
   build:
     name: Build and test signed commit

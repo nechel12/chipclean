@@ -75,7 +75,8 @@ class TagTests(unittest.TestCase):
         (self.root / release.KEY_PATH).write_bytes(self.trusted.with_suffix(".pub").read_bytes())
         self.versions("1.2.3", "1.2.3")
         self.commit()
-        self.git("update-ref", release.MAIN, "HEAD")
+        self.anchor = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", self.anchor)
 
     def git(self, *args):
         return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.PIPE).decode().strip()
@@ -90,16 +91,16 @@ class TagTests(unittest.TestCase):
 
     def test_signed_matching_tag(self):
         self.git("tag", "-s", "v1.2.3", "-m", "fixture")
-        self.assertEqual(release.validate("v1.2.3", self.root),
+        self.assertEqual(release.validate("v1.2.3", self.root, self.anchor),
                          (self.git("rev-parse", "HEAD"), self.git("rev-parse", "refs/tags/v1.2.3")))
 
     def test_lightweight_and_unsigned_tags(self):
         self.git("tag", "v1.2.3")
         with self.assertRaises(ValueError):
-            release.validate("v1.2.3", self.root)
+            release.validate("v1.2.3", self.root, self.anchor)
         self.git("tag", "-a", "v1.2.4", "-m", "fixture")
         with self.assertRaises(ValueError):
-            release.validate("v1.2.4", self.root)
+            release.validate("v1.2.4", self.root, self.anchor)
 
     def test_wrong_signer_and_key_from_untrusted_commit(self):
         self.git("checkout", "-qb", "candidate")
@@ -107,24 +108,78 @@ class TagTests(unittest.TestCase):
         (self.root / release.KEY_PATH).write_bytes(self.other.with_suffix(".pub").read_bytes())
         self.commit()
         self.git("tag", "-s", "v1.2.3", "-m", "fixture")
+        self.git("checkout", "--detach", self.anchor)
         with self.assertRaises(subprocess.CalledProcessError):
-            release.validate("v1.2.3", self.root)
+            release.validate("v1.2.3", self.root, self.anchor)
 
-    def test_valid_signature_outside_main(self):
+    def test_valid_signature_outside_policy_commit(self):
         self.git("checkout", "-qb", "candidate")
         self.versions("1.2.4", "1.2.4")
         self.commit()
         self.git("tag", "-s", "v1.2.4", "-m", "fixture")
+        self.git("checkout", "--detach", self.anchor)
         with self.assertRaises(subprocess.CalledProcessError):
-            release.validate("v1.2.4", self.root)
+            release.validate("v1.2.4", self.root, self.anchor)
 
     def test_lock_version_mismatch_and_tag_alias(self):
         self.versions("1.2.3", "1.2.2")
         self.commit()
-        self.git("update-ref", release.MAIN, "HEAD")
+        self.anchor = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/main", self.anchor)
         self.git("tag", "-s", "v1.2.3", "-m", "fixture")
         with self.assertRaisesRegex(ValueError, "must agree"):
-            release.validate("v1.2.3", self.root)
+            release.validate("v1.2.3", self.root, self.anchor)
         self.git("update-ref", "refs/tags/v1.2.4", "refs/tags/v1.2.3")
         with self.assertRaisesRegex(ValueError, "tag name"):
-            release.validate("v1.2.4", self.root)
+            release.validate("v1.2.4", self.root, self.anchor)
+
+    def test_moving_main_does_not_change_dispatch_trust(self):
+        # The branch may advance after a workflow has been dispatched.
+        self.git("tag", "-s", "v1.2.3", "-m", "first version")
+        self.versions("1.2.4", "1.2.4")
+        self.commit()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("tag", "-s", "v1.2.4", "-m", "later version")
+        self.git("checkout", "--detach", self.anchor)
+        self.assertEqual(release.validate("v1.2.3", self.root, self.anchor)[0], self.anchor)
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.validate("v1.2.4", self.root, self.anchor)
+
+    def test_wrong_policy_checkout_refused(self):
+        self.git("tag", "-s", "v1.2.3", "-m", "first version")
+        self.versions("1.2.4", "1.2.4")
+        self.commit()
+        with self.assertRaisesRegex(ValueError, "policy checkout"):
+            release.validate("v1.2.3", self.root, self.anchor)
+
+    def test_signed_ancestor_of_policy_commit_still_allowed(self):
+        previous = self.anchor
+        self.git("tag", "-s", "v1.2.3", "-m", "first version")
+        self.versions("1.2.4", "1.2.4")
+        self.commit()
+        self.anchor = self.git("rev-parse", "HEAD")
+        self.assertEqual(release.validate("v1.2.3", self.root, self.anchor)[0], previous)
+
+
+class WorkflowCheckoutTests(unittest.TestCase):
+    def test_release_checks_policy_at_dispatch_commit(self):
+        workflow = (SCRIPTS.parent / "workflows/release.yml").read_text(encoding="utf-8")
+        verify = workflow.split("\n  build:", 1)[0]
+        self.assertIn("ref: ${{ github.sha }}", verify)
+        self.assertNotIn("ref: main", verify)
+        self.assertIn("POLICY_SHA: ${{ github.sha }}", verify)
+        self.assertIn('python3 -I .github/scripts/release_tag.py "$RELEASE_TAG" "$POLICY_SHA"', verify)
+
+    def test_audit_policy_and_signed_source_checkout_separate(self):
+        workflow = (SCRIPTS.parent / "workflows/security.yml").read_text(encoding="utf-8")
+        policy = workflow.split("name: Check out the invoking audit policy", 1)[1].split(
+            "name: Check out the source to audit", 1)[0]
+        source = workflow.split("name: Check out the source to audit", 1)[1].split(
+            "name: Fetch verified cargo-audit", 1)[0]
+        self.assertIn("ref: ${{ github.sha }}", policy)
+        self.assertNotIn("inputs.source_sha", policy)
+        self.assertIn("path: policy", policy)
+        self.assertIn("ref: ${{ inputs.source_sha || github.sha }}", source)
+        self.assertIn("path: source", source)
+        self.assertIn("working-directory: source", workflow)
+        self.assertIn("python -I (Join-Path $env:GITHUB_WORKSPACE 'policy/.github/scripts/windows_audit.py')", workflow)
