@@ -15,6 +15,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
+    let was_open = state.pending_clean;
     state.ensure_loaded();
     common::page_header(ui, Page::Privacy);
 
@@ -42,7 +43,7 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
             }
         });
 
-    if state.pending_clean {
+    if widgets::modal_ready(ui.ctx(), "privacy", was_open, state.pending_clean) {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -314,15 +315,14 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut PrivacyState) {
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::secondary_button(ui, "Отмена").clicked() {
+                        action = ModalAction::Cancel;
+                    }
                     if widgets::danger_button(ui, "Удалить личные данные", state.confirm_ack)
                         .clicked()
                     {
                         action = ModalAction::Confirm;
-                    }
-                    ui.add_space(8.0);
-                    if widgets::secondary_button(ui, "Отмена").clicked() {
-                        action = ModalAction::Cancel;
                     }
                 });
             });

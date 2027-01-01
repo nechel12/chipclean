@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut RollbackState) {
+    let was_open = state.pending.is_some();
     state.ensure_loaded();
     common::page_header(ui, Page::Rollback);
 
@@ -45,7 +46,7 @@ pub fn show(ui: &mut Ui, state: &mut RollbackState) {
             journal_section(ui, state);
         });
 
-    if state.pending.is_some() {
+    if widgets::modal_ready(ui.ctx(), "rollback", was_open, state.pending.is_some()) {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -732,19 +733,18 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
 
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ready = !request.needs_ack() || state.confirm_ack;
+            ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Отмена").clicked() {
+                    action = Action::Cancel;
+                }
+let ready = !request.needs_ack() || state.confirm_ack;
                 if widgets::primary_button(ui, "Восстановить", ph::CLOCK_COUNTER_CLOCKWISE, ready)
                     .clicked()
                     && ready
                 {
                     action = Action::Start;
                 }
-                ui.add_space(8.0);
-                if widgets::secondary_button(ui, "Отмена").clicked() {
-                    action = Action::Cancel;
-                }
-            });
+});
         });
     });
 

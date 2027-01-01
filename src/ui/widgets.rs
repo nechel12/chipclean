@@ -13,6 +13,32 @@ use crate::{
     ui::format,
 };
 
+/// A button or keyboard event that opens a review must not be reused to
+/// activate its confirmation. Render the new dialog on the next frame, then
+/// allow its own focused controls to process input.
+pub fn modal_ready(ctx: &egui::Context, id: &'static str, was_open: bool, is_open: bool) -> bool {
+    let key = egui::Id::new(("maintenance-review-opening-frame", id));
+    let frame = ctx.cumulative_frame_nr();
+    let initiating = ctx.data_mut(|data| {
+        if !is_open {
+            data.remove::<u64>(key);
+            return false;
+        }
+        if !was_open {
+            data.insert_temp(key, frame);
+        }
+        // egui may render multiple passes in one frame. A second pass must
+        // still not process the same event that requested this review.
+        data.get_temp::<u64>(key) == Some(frame)
+    });
+    if is_open && initiating {
+        ctx.request_repaint();
+        false
+    } else {
+        is_open
+    }
+}
+
 /// Visible keyboard focus for hand-painted controls, plus scrolling the
 /// focused row into view when focus arrives via Tab.
 pub fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: u8) {
@@ -338,6 +364,23 @@ mod layout_tests {
             .insert(egui::FontFamily::Name("semibold".into()), proportional);
         ctx.set_fonts(fonts);
         ctx
+    }
+
+    #[test]
+    fn opening_event_cannot_confirm_even_in_a_second_pass_of_same_frame() {
+        let ctx = test_context();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(!modal_ready(ui.ctx(), "a", false, true));
+            assert!(!modal_ready(ui.ctx(), "a", true, true));
+            assert!(modal_ready(ui.ctx(), "other", true, true));
+        });
+        out.drop_without_applying_deltas();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(modal_ready(ui.ctx(), "a", true, true));
+            assert!(!modal_ready(ui.ctx(), "a", true, false));
+            assert!(!modal_ready(ui.ctx(), "a", false, true));
+        });
+        out.drop_without_applying_deltas();
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut CommunityState) {
+    let was_open = CAN_APPLY_RULES && state.pending_clean;
     state.ensure_loaded();
     common::page_header(ui, Page::Community);
 
@@ -33,7 +34,12 @@ pub fn show(ui: &mut Ui, state: &mut CommunityState) {
             }
         });
 
-    if CAN_APPLY_RULES && state.pending_clean {
+    if widgets::modal_ready(
+        ui.ctx(),
+        "community",
+        was_open,
+        CAN_APPLY_RULES && state.pending_clean,
+    ) {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -104,13 +110,15 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add(
+                let editable=!state.busy();
+                let changed=ui.add_enabled(editable,
                     egui::TextEdit::singleline(&mut state.db_path)
                         .desired_width(520.0)
                         .font(FontId::new(9.0, FontFamily::Monospace)),
-                );
+                ).changed();
+                if changed {state.source_edited();}
                 ui.add_space(8.0);
-                if widgets::primary_button(ui, "Загрузить базу", ph::UPLOAD_SIMPLE, true).clicked()
+                if widgets::primary_button(ui, "Загрузить базу", ph::UPLOAD_SIMPLE, editable).clicked()
                 {
                     state.load();
                 }
@@ -517,15 +525,14 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut CommunityState) {
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::secondary_button(ui, "Отмена").clicked() {
+                        action = ModalAction::Cancel;
+                    }
                     let can_clean = state.confirm_ack && (risky == 0 || state.risk_ack);
                     if widgets::danger_button(ui, "Очистить по базе", can_clean).clicked()
                     {
                         action = ModalAction::Confirm;
-                    }
-                    ui.add_space(8.0);
-                    if widgets::secondary_button(ui, "Отмена").clicked() {
-                        action = ModalAction::Cancel;
                     }
                 });
             });

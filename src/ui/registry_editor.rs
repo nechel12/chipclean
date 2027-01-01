@@ -18,6 +18,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut EditorState) {
+    let was_open = state.dialog.is_some();
     state.ensure_loaded();
     common::page_header(ui, Page::RegistryEditor);
 
@@ -45,7 +46,14 @@ pub fn show(ui: &mut Ui, state: &mut EditorState) {
 
     search_window(ui.ctx(), state);
     replace_window(ui.ctx(), state);
-    dialog_window(ui.ctx(), state);
+    if widgets::modal_ready(
+        ui.ctx(),
+        "registry_editor",
+        was_open,
+        state.dialog.is_some(),
+    ) {
+        dialog_window(ui.ctx(), state);
+    }
 }
 
 fn info_card(ui: &mut Ui) {
@@ -876,19 +884,13 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     dialog_footer(ui, "Сохранить", true, &mut action);
                 }
                 EditorDialog::DeleteValue { name } => {
-                    dialog_header(
-                        ui,
-                        ph::TRASH,
-                        "Удалить значение?",
-                        "Перед удалением раздела будет создан .reg-бэкап.",
-                    );
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(registry_editor::display_value_name(name))
-                            .font(FontId::new(11.0, FontFamily::Monospace))
-                            .color(TEXT),
-                    );
-                    dialog_footer(ui, "Удалить значение", true, &mut action);
+                    dialog_header(ui,ph::TRASH,crate::i18n::tr("Удалить значение?","Delete value?"),crate::i18n::tr("Перед удалением проверьте точный раздел и имя значения.","Review the exact key and value name before deleting."));
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical().id_salt("registry-delete-value-target").max_height((ctx.content_rect().height()-230.0).clamp(100.0,180.0)).show(ui,|ui|{
+                        ui.add(egui::Label::new(RichText::new(registry_editor::full_path(state.hive,&state.selected)).monospace().color(TEXT)).wrap().selectable(true));
+                        ui.add(egui::Label::new(RichText::new(registry_editor::display_value_name(name)).monospace().color(TEXT)).wrap().selectable(true));
+                    });
+                    dialog_footer(ui,crate::i18n::tr("Удалить значение","Delete value"),true,&mut action);
                 }
                 EditorDialog::DeleteKey {
                     path,
@@ -902,11 +904,9 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                         "Будет удалён раздел со всеми вложенными ключами. Создаётся .reg-бэкап.",
                     );
                     ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(registry_editor::full_path(state.hive, path))
-                            .font(FontId::new(10.0, FontFamily::Monospace))
-                            .color(TEXT),
-                    );
+                    egui::ScrollArea::vertical().id_salt("registry-delete-key-target").max_height((ctx.content_rect().height()-250.0).clamp(100.0,180.0)).show(ui,|ui|{
+                        ui.add(egui::Label::new(RichText::new(registry_editor::full_path(state.hive,path)).monospace().color(TEXT)).wrap().selectable(true));
+                    });
                     ui.add_space(6.0);
                     let scope = match stats {
                         Some(stats) if stats.truncated => format!(
@@ -1240,13 +1240,12 @@ fn dialog_error(ui: &mut Ui, error: &Option<String>) {
 fn dialog_footer(ui: &mut Ui, label: &str, enabled: bool, action: &mut DialogAction) {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::primary_button(ui, label, ph::FLOPPY_DISK, enabled).clicked() {
-                *action = DialogAction::Save;
-            }
-            ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
             if widgets::secondary_button(ui, "Отмена").clicked() {
                 *action = DialogAction::Cancel;
+            }
+            if widgets::primary_button(ui, label, ph::FLOPPY_DISK, enabled).clicked() {
+                *action = DialogAction::Save;
             }
         });
     });

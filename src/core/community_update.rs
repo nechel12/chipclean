@@ -5,7 +5,10 @@
 //! Скачанный файл — это только данные правил; он никогда не выполняется.
 //! Никакие локальные данные наружу не отправляются.
 
-use std::io::Read;
+use std::{
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -25,6 +28,8 @@ use crate::core::community::{MAX_BYTES, validate_download};
 pub struct UpdateOutcome {
     /// Размер сохранённой базы в байтах.
     pub bytes: u64,
+    pub path: PathBuf,
+    pub journal_warning: Option<String>,
 }
 
 /// Скачивает свежую базу winapp2.ini и атомарно заменяет локальный файл.
@@ -59,21 +64,51 @@ pub fn download_winapp2() -> Result<UpdateOutcome> {
     }
     validate_download(&body)?;
 
-    let path = config::community_db_path();
-    fs_atomic::write_bytes_atomic(&path, &body)
-        .with_context(|| format!("не удалось сохранить базу в {}", path.display()))?;
-
-    let mut journal = Journal::open()?;
-    journal.record(json!({
-        "ts": Utc::now().to_rfc3339(),
-        "event": "community_db_updated",
-        "source": WINAPP2_URL,
-        "bytes": body.len(),
-        "path": path.display().to_string(),
-    }))?;
-    journal.flush()?;
-
-    Ok(UpdateOutcome {
-        bytes: body.len() as u64,
+    install(&config::community_db_path(), &body, |path, bytes| {
+        let mut journal = Journal::open()?;
+        journal.record(json!({"ts":Utc::now().to_rfc3339(),"event":"community_db_updated","source":WINAPP2_URL,"bytes":bytes,"path":path.display().to_string()}))?;
+        journal.flush()
     })
+}
+
+/// The atomic rename is the commit point. A journal error afterwards is not a
+/// failed install: the UI must drop previews of the previous database.
+fn install(
+    path: &Path,
+    body: &[u8],
+    record: impl FnOnce(&Path, usize) -> Result<()>,
+) -> Result<UpdateOutcome> {
+    fs_atomic::write_bytes_atomic(path, body)
+        .with_context(|| format!("не удалось сохранить базу в {}", path.display()))?;
+    let journal_warning = record(path, body.len()).err().map(|e| format!("{e:#}"));
+    Ok(UpdateOutcome {
+        path: path.to_owned(),
+        bytes: body.len() as u64,
+        journal_warning,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_error_after_replacement_is_a_committed_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("rules.ini");
+        std::fs::write(&target, b"old fixture").unwrap();
+        let result = install(&target, b"new fixture", |_, _| {
+            anyhow::bail!("fixture journal closed")
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new fixture");
+        assert_eq!(result.path, target);
+        assert_eq!(result.bytes, 11);
+        assert!(
+            result
+                .journal_warning
+                .unwrap()
+                .contains("fixture journal closed")
+        );
+    }
 }

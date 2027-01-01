@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
+    let was_open = cleanup.pending_cleanup.is_some();
     common::page_header(ui, Page::Cleanup);
 
     summary(ui, cleanup, settings);
@@ -78,7 +79,12 @@ pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
             });
     }
 
-    if cleanup.pending_cleanup.is_some() {
+    if widgets::modal_ready(
+        ui.ctx(),
+        "cleanup",
+        was_open,
+        cleanup.pending_cleanup.is_some(),
+    ) {
         confirmation_modal(ui.ctx(), cleanup, settings.downloads_older_than_days);
     }
 }
@@ -610,10 +616,11 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let needs_ack = has_sensitive || has_advanced;
+                    ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Отмена").clicked() {
+                                action = Action::Cancel;
+                            }
+let needs_ack = has_sensitive || has_advanced;
                             let label = if needs_ack { "Продолжить" } else { "Очистить" };
                             if widgets::primary_button(ui, label, ph::TRASH, true).clicked() {
                                 action = if needs_ack {
@@ -622,12 +629,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                                     Action::Start
                                 };
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Отмена").clicked() {
-                                action = Action::Cancel;
-                            }
-                        },
-                    );
+});
                 });
             }
             ConfirmStage::Sensitive => {
@@ -703,10 +705,11 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let label = if has_advanced {
+                    ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Назад").clicked() {
+                                action = Action::Back;
+                            }
+let label = if has_advanced {
                                 "Продолжить"
                             } else {
                                 "Удалить"
@@ -726,12 +729,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                                     Action::Start
                                 };
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Назад").clicked() {
-                                action = Action::Back;
-                            }
-                        },
-                    );
+});
                 });
             }
             ConfirmStage::Advanced => {
@@ -802,10 +800,11 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if widgets::primary_button(
+                    ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Назад").clicked() {
+                                action = Action::Back;
+                            }
+if widgets::primary_button(
                                 ui,
                                 "Удалить",
                                 ph::TRASH,
@@ -816,12 +815,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                             {
                                 action = Action::Start;
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Назад").clicked() {
-                                action = Action::Back;
-                            }
-                        },
-                    );
+});
                 });
             }
         }

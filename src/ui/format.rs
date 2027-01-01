@@ -48,10 +48,6 @@ fn records_in(lang: Lang, count: u64) -> String {
     }
 }
 
-pub fn visits(count: u64) -> String {
-    visits_in(i18n::current(), count)
-}
-
 fn visits_in(lang: Lang, count: u64) -> String {
     match lang {
         Lang::Ru => plural(count, "посещение", "посещения", "посещений"),

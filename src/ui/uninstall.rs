@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut UninstallState) {
+    let was_open = state.pending_uninstall.is_some();
     state.ensure_loaded();
     common::page_header(ui, Page::Programs);
 
@@ -35,7 +36,12 @@ pub fn show(ui: &mut Ui, state: &mut UninstallState) {
     ui.add_space(8.0);
     list(ui, state);
 
-    if state.pending_uninstall.is_some() {
+    if widgets::modal_ready(
+        ui.ctx(),
+        "uninstall",
+        was_open,
+        state.pending_uninstall.is_some(),
+    ) {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -222,14 +228,10 @@ fn tracked_results_card(ui: &mut Ui, state: &mut UninstallState) {
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
                             if state.tracked_pending_clean {
-                                if widgets::primary_button(ui, "Подтвердить удаление", ph::CHECK, true)
-                                    .clicked()
-                                {
-                                    state.confirm_clean_traces();
-                                }
-                                ui.add_space(8.0);
                                 if widgets::secondary_button(ui, "Отмена").clicked() {
                                     state.cancel_clean_traces();
+                                } else if widgets::primary_button(ui, "Подтвердить удаление", ph::CHECK, true).clicked() {
+                                    state.confirm_clean_traces();
                                 }
                             } else if widgets::danger_button(
                                 ui,
@@ -310,10 +312,10 @@ fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> bool {
             details.push(entry.source.label().to_owned());
             ui.add(egui::Label::new(RichText::new(details.join(" · ")).font(font(11.0)).color(TEXT_MUTED)).wrap());
             ui.horizontal_wrapped(|ui|{
-                if let Some(location)=entry.install_location.as_ref().filter(|path|path.is_dir()){
-                    if widgets::secondary_button_icon(ui,crate::i18n::tr("Открыть папку","Open install folder"),ph::FOLDER_OPEN).clicked()&&let Err(err)=config::open_dir(location){
-                        tracing::warn!(%err,path=%location.display(),"failed to open install location");
-                    }
+                if let Some(location)=entry.install_location.as_ref().filter(|path|path.is_dir())
+                    && widgets::secondary_button_icon(ui,crate::i18n::tr("Открыть папку","Open install folder"),ph::FOLDER_OPEN).clicked()
+                    && let Err(err)=config::open_dir(location){
+                    tracing::warn!(%err,path=%location.display(),"failed to open install location");
                 }
                 let enabled=entry.command.is_some();
                 widgets::danger_button(ui,if enabled{crate::i18n::tr("Запустить деинсталлятор","Run uninstaller")}else{crate::i18n::tr("Недоступно","Unavailable")},enabled).on_hover_text(if enabled{entry.command_display.as_str()}else{crate::i18n::tr("Штатный деинсталлятор не найден","Registered uninstaller unavailable")}).clicked()&&enabled
@@ -368,7 +370,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
                 .auto_shrink([false,true])
                 .show(ui, |ui| {
                     modal_stat(ui, crate::i18n::tr("Программа", "Program"), &entry.display_name, TEXT);
-                    modal_stat(ui, crate::i18n::tr("Размер", "Size"), &format::bytes(u64::from(entry.size_kb) * 1024), TEXT);
+                    modal_stat(ui, crate::i18n::tr("Размер", "Size"), &if entry.size_kb==0 {crate::i18n::tr("Не указан", "Not reported").to_owned()}else{format::bytes(u64::from(entry.size_kb)*1024)}, TEXT);
                     ui.add(egui::Label::new(RichText::new(format!("{} · {} · {}",entry.publisher,entry.version,entry.source.label())).font(font(11.0)).color(TEXT_MUTED)).wrap().selectable(true));
                     ui.add_space(8.0);
                     Frame::new().fill(SURFACE_2).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(10)).show(ui, |ui| {

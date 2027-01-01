@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut RegistryState) {
+    let was_open = state.pending_confirmation;
     common::page_header(ui, Page::Registry);
 
     egui::ScrollArea::vertical()
@@ -34,7 +35,7 @@ pub fn show(ui: &mut Ui, state: &mut RegistryState) {
             findings(ui, state);
         });
 
-    if state.pending_confirmation {
+    if widgets::modal_ready(ui.ctx(), "registry", was_open, state.pending_confirmation) {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -663,10 +664,11 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if widgets::primary_button(
+                ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Отмена").clicked() {
+                            action = Action::Cancel;
+                        }
+if widgets::primary_button(
                             ui,
                             "Удалить записи",
                             ph::TRASH,
@@ -677,12 +679,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
                         {
                             action = Action::Start;
                         }
-                        ui.add_space(8.0);
-                        if widgets::secondary_button(ui, "Отмена").clicked() {
-                            action = Action::Cancel;
-                        }
-                    },
-                );
+});
             });
         },
     );

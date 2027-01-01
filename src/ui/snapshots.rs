@@ -14,6 +14,8 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut SnapshotState) {
+    let was_delete_open = state.pending_delete.is_some();
+    let was_restore_open = state.pending_restore.is_some();
     state.ensure_loaded();
     common::page_header(ui, Page::Snapshots);
 
@@ -32,10 +34,20 @@ pub fn show(ui: &mut Ui, state: &mut SnapshotState) {
             }
         });
 
-    if state.pending_delete.is_some() {
+    if widgets::modal_ready(
+        ui.ctx(),
+        "snapshot-delete",
+        was_delete_open,
+        state.pending_delete.is_some(),
+    ) {
         delete_modal(ui.ctx(), state);
     }
-    if state.pending_restore.is_some() {
+    if widgets::modal_ready(
+        ui.ctx(),
+        "snapshot-restore",
+        was_restore_open,
+        state.pending_restore.is_some(),
+    ) {
         restore_modal(ui.ctx(), state);
     }
 }
@@ -492,6 +504,49 @@ fn format_date(value: &str) -> String {
         .unwrap_or_else(|_| value.to_owned())
 }
 
+/// A named snapshot is not a unique identifier. Show the exact metadata and
+/// root context, not merely a potentially duplicated user-provided title.
+fn snapshot_review_target(ui: &mut Ui, meta: &SnapshotMeta) {
+    ui.add(
+        egui::Label::new(
+            RichText::new(&meta.name)
+                .font(font_semibold(13.0))
+                .color(TEXT),
+        )
+        .wrap()
+        .selectable(true),
+    );
+    ui.label(crate::trf!("Создан: {}", "Created: {}", meta.created_at));
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!("ID: {}", meta.id))
+                .monospace()
+                .color(TEXT_MUTED),
+        )
+        .wrap()
+        .selectable(true),
+    );
+    ui.add(
+        egui::Label::new(
+            RichText::new(crate::trf!(
+                "Файл снимка: {}",
+                "Snapshot file: {}",
+                meta.file
+            ))
+            .monospace()
+            .color(TEXT_MUTED),
+        )
+        .wrap()
+        .selectable(true),
+    );
+    ui.label(crate::trf!(
+        "Разделов: {} · значений: {}",
+        "Keys: {} · values: {}",
+        meta.keys,
+        meta.values
+    ));
+}
+
 fn delete_modal(ctx: &egui::Context, state: &mut SnapshotState) {
     let Some(meta) = state.pending_delete.clone() else {
         return;
@@ -513,7 +568,10 @@ fn delete_modal(ctx: &egui::Context, state: &mut SnapshotState) {
                     .color(TEXT),
             );
             ui.add_space(6.0);
-            ui.label(RichText::new(&meta.name).font(font(11.0)).color(TEXT_MUTED));
+            egui::ScrollArea::vertical()
+                .id_salt("snapshot-delete-target")
+                .max_height((ctx.content_rect().height() - 230.0).clamp(100.0, 230.0))
+                .show(ui, |ui| snapshot_review_target(ui, &meta));
             ui.add_space(10.0);
             widgets::inline_hint(
                 ui,
@@ -523,13 +581,12 @@ fn delete_modal(ctx: &egui::Context, state: &mut SnapshotState) {
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::danger_button(ui, "Удалить снимок", true).clicked() {
-                        action = DeleteAction::Confirm;
-                    }
-                    ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
                     if widgets::secondary_button(ui, "Отмена").clicked() {
                         action = DeleteAction::Cancel;
+                    }
+                    if widgets::danger_button(ui, "Удалить снимок", true).clicked() {
+                        action = DeleteAction::Confirm;
                     }
                 });
             });
@@ -566,7 +623,8 @@ fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
                     .color(TEXT),
             );
             ui.add_space(6.0);
-            ui.label(RichText::new(&meta.name).font(font(11.0)).color(TEXT_MUTED));
+            egui::ScrollArea::vertical().id_salt("snapshot-restore-target").max_height((ctx.content_rect().height()-290.0).clamp(100.0,260.0)).show(ui,|ui|{
+                snapshot_review_target(ui,&meta);
             ui.add_space(8.0);
             if !meta.backup_error.as_deref().unwrap_or_default().is_empty() {
                 widgets::inline_hint(
@@ -580,17 +638,17 @@ fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
                 );
             } else {
                 for root in &meta.roots {
-                    ui.label(
+                    ui.add(egui::Label::new(
                         RichText::new(format!(
                             "{} · {}",
                             root.label,
                             root.display()
                         ))
-                        .font(FontId::new(9.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
-                    );
+                        .font(FontId::new(11.0, FontFamily::Monospace))
+                        .color(TEXT_MUTED)).wrap().selectable(true));
                 }
             }
+            });
             ui.add_space(8.0);
             widgets::inline_hint(
                 ui,
@@ -606,19 +664,18 @@ fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ready = state.restore_ack && !state.is_busy();
+                ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Отмена").clicked() {
+                        action = RestoreAction::Cancel;
+                    }
+let ready = state.restore_ack && !state.is_busy();
                     if widgets::primary_button(ui, "Восстановить", ph::CLOCK_COUNTER_CLOCKWISE, ready)
                         .clicked()
                         && ready
                     {
                         action = RestoreAction::Confirm;
                     }
-                    ui.add_space(8.0);
-                    if widgets::secondary_button(ui, "Отмена").clicked() {
-                        action = RestoreAction::Cancel;
-                    }
-                });
+});
             });
         });
 
