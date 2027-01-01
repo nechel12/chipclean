@@ -70,7 +70,7 @@ pub struct CommunityState {
     scan_progress: Option<Progress>,
     clean_job: Option<Job<CleanEvent>>,
     clean_progress: Option<Progress>,
-    update_job: Option<Job<Message>>,
+    update_job: Option<Job<Result<community_update::UpdateOutcome, String>>>,
 }
 
 impl CommunityState {
@@ -170,16 +170,7 @@ impl CommunityState {
         self.update_busy = true;
         self.update_result = None;
         self.update_job = Some(Job::spawn("chipclean-community-update", |_cancel, tx| {
-            let result = match community_update::download_winapp2() {
-                Ok(outcome) => Message {
-                    text: format!("База обновлена: {} байт.", outcome.bytes),
-                    is_error: false,
-                },
-                Err(err) => Message {
-                    text: format!("Не удалось обновить базу: {err:#}"),
-                    is_error: true,
-                },
-            };
+            let result = community_update::download_winapp2().map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
         }));
     }
@@ -195,28 +186,49 @@ impl CommunityState {
             job.finish();
         }
         self.update_busy = false;
-        self.apply_update(
-            result.unwrap_or_else(|| Message {
-                text: "Скачивание базы прервано: файл не был загружен.".into(),
-                is_error: true,
-            }),
-            &config::community_db_path(),
-        );
+        self.apply_update(result);
     }
 
-    fn apply_update(&mut self, mut result: Message, downloaded: &std::path::Path) {
-        if !result.is_error {
-            if std::path::Path::new(&self.db_path) == downloaded {
-                self.load();
-            } else {
-                result.text.push_str(&format!(
-                    " Файл: {}. Выбранная пользовательская база не менялась.",
-                    downloaded.display()
-                ));
+    fn apply_update(&mut self, result: Option<Result<community_update::UpdateOutcome, String>>) {
+        let message = match result {
+            None => {
+                // The worker may have disappeared on either side of the rename.
+                self.source_edited();
+                Message{text:"Скачивание прервано. Не удалось подтвердить, был ли заменён файл; повторно загрузите выбранную базу.".into(),is_error:true}
             }
-        }
-        // A failed download never reloads/erases the currently selected source.
-        self.update_result = Some(result);
+            Some(Err(e)) => Message {
+                text: format!("Не удалось обновить базу: {e}"),
+                is_error: true,
+            },
+            Some(Ok(installed)) => {
+                let mut text = format!(
+                    "Официальная база сохранена: {} байт. Файл: {}.",
+                    installed.bytes,
+                    installed.path.display()
+                );
+                let mut warn = false;
+                match same_file(std::path::Path::new(&self.db_path), &installed.path) {
+                    Some(true) => self.load(),
+                    Some(false) => text.push_str(" Выбранная пользовательская база не менялась."),
+                    None => {
+                        self.source_edited();
+                        warn = true;
+                        text.push_str(
+                            " Не удалось определить выбранный файл. Загрузите его заново.",
+                        );
+                    }
+                }
+                if let Some(e) = installed.journal_warning {
+                    warn = true;
+                    text.push_str(&format!(" Запись в журнал не удалась: {e}"));
+                }
+                Message {
+                    text,
+                    is_error: warn,
+                }
+            }
+        };
+        self.update_result = Some(message);
     }
 
     pub fn toggle(&mut self, id: &str) {
@@ -665,6 +677,40 @@ impl CommunityState {
     }
 }
 
+// Compare post-install identities, not paths. Different spellings of the same
+// file include mixed case, hard links and normalized parent components. If
+// identity isn't available, callers must invalidate rather than assume custom.
+fn same_file(left: &std::path::Path, right: &std::path::Path) -> Option<bool> {
+    use std::{fs::File, os::windows::io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx},
+    };
+    let identity = |path: &std::path::Path| {
+        let file = File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut id = FILE_ID_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileIdInfo,
+                (&mut id as *mut FILE_ID_INFO).cast(),
+                std::mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        }
+        .ok()?;
+        if id.FileId.Identifier == [0; 16] {
+            return None;
+        }
+        Some((file, id.VolumeSerialNumber, id.FileId.Identifier))
+    };
+    let (_left, volume_l, id_l) = identity(left)?;
+    let (_right, volume_r, id_r) = identity(right)?;
+    Some((volume_l, id_l) == (volume_r, id_r))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,24 +828,29 @@ mod tests {
         assert!(!state.pending_clean);
     }
 
+    fn installed(
+        path: &std::path::Path,
+        warn: bool,
+    ) -> Option<Result<community_update::UpdateOutcome, String>> {
+        Some(Ok(community_update::UpdateOutcome {
+            bytes: 12,
+            path: path.into(),
+            journal_warning: warn.then(|| "fixture journal closed".into()),
+        }))
+    }
+
     #[test]
-    fn download_result_does_not_replace_a_custom_source_or_erase_its_scan_on_error() {
+    fn distinct_custom_source_survives_update_and_precommit_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let official = tmp.path().join("official.ini");
-        let mut state = state_with(vec![target("custom", &tmp.path().join("sample"))]);
-        state.db_path = tmp.path().join("custom.ini").display().to_string();
+        let custom = tmp.path().join("custom.ini");
+        fs::write(&official, b"official fixture").unwrap();
+        fs::write(&custom, b"custom fixture").unwrap();
+        let mut state = state_with(vec![target("custom", &custom)]);
+        state.db_path = custom.display().to_string();
         state.selected.insert("custom".into());
         state.scans.insert("custom".into(), TargetScan::default());
-        state.apply_update(
-            Message {
-                text: "ok".into(),
-                is_error: false,
-            },
-            &official,
-        );
-        assert_eq!(state.targets[0].id, "custom");
-        assert!(state.selected.contains("custom"));
-        assert!(state.scans.contains_key("custom"));
+        state.apply_update(installed(&official, false));
         assert!(
             state
                 .update_result
@@ -808,16 +859,54 @@ mod tests {
                 .text
                 .contains("пользовательская база не менялась")
         );
-        state.db_path = official.display().to_string();
-        state.apply_update(
-            Message {
-                text: "failed".into(),
-                is_error: true,
-            },
-            &official,
-        );
-        assert!(state.update_result.as_ref().unwrap().is_error);
+        assert!(state.selected.contains("custom"));
         assert!(state.scans.contains_key("custom"));
+        state.apply_update(Some(Err("fixture offline".into())));
+        assert!(state.update_result.as_ref().unwrap().is_error);
+        assert_eq!(state.targets[0].id, "custom");
+        assert!(state.scans.contains_key("custom"));
+    }
+
+    #[test]
+    fn aliased_official_source_reloads_even_on_post_commit_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let official = tmp.path().join("official.ini");
+        let sub = tmp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(&official, b"[Fresh Fixture]\nFileKey1=C:\\Fixture|*.log\n").unwrap();
+        let alias = sub.join("..").join("official.ini");
+        assert_eq!(same_file(&alias, &official), Some(true));
+        let mut state = state_with(vec![target("stale", &official)]);
+        state.db_path = alias.display().to_string();
+        state.scans.insert("stale".into(), TargetScan::default());
+        state.apply_update(installed(&official, true));
+        assert!(state.scans.is_empty());
+        assert_eq!(state.targets[0].title, "Fresh Fixture");
+        assert!(
+            state
+                .update_result
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("журнал")
+        );
+    }
+
+    #[test]
+    fn unknown_file_identity_or_worker_outcome_invalidates_the_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("unavailable");
+        let mut state = state_with(vec![target("stale", &path)]);
+        state.db_path = path.display().to_string();
+        state.pending_clean = true;
+        state.apply_update(installed(&path, false));
+        assert!(state.targets.is_empty());
+        assert!(!state.pending_clean);
+        assert!(state.update_result.as_ref().unwrap().is_error);
+        state.scans.insert("stale".into(), TargetScan::default());
+        state.apply_update(None);
+        assert!(state.scans.is_empty());
+        assert!(state.update_result.as_ref().unwrap().is_error);
     }
 
     #[test]
