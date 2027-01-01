@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -160,7 +160,7 @@ pub fn list_snapshots() -> Result<Vec<SnapshotMeta>> {
 }
 
 fn snapshot_file_name(meta: &SnapshotMeta) -> Result<String> {
-    let id = meta.id.trim();
+    let id = meta.id.as_str();
     let valid_id = !id.is_empty()
         && id.len() <= 128
         && id.starts_with("snapshot-")
@@ -407,10 +407,10 @@ fn delete_snapshot_files_at(meta: &SnapshotMeta, dir: &Path) -> Result<usize> {
         if !metadata.is_file() || !guard.parent_in_scope(root_id, true)? {
             bail!("Файл не относится к каталогу снимков.");
         }
-        if let Some(expected) = digest {
-            if metadata.len() > 256 * 1024 * 1024 || hash::sha256_file(&path)? != expected {
-                bail!("Файл снимка изменился; удаление отменено.");
-            }
+        if let Some(expected) = digest
+            && (metadata.len() > 256 * 1024 * 1024 || hash::sha256_file(&path)? != expected)
+        {
+            bail!("Файл снимка изменился; удаление отменено.");
         }
         let identity = guard.identity()?;
         pending.push((path, guard, identity));
@@ -428,19 +428,46 @@ fn delete_snapshot_files_at(meta: &SnapshotMeta, dir: &Path) -> Result<usize> {
     Ok(removed)
 }
 
-pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
-    // Refuse stale or unindexed metadata. Load before any file is removed.
-    let mut index = load_index(&index_path())?;
-    if index
-        .entries
-        .iter()
-        .filter(|entry| entry.id == meta.id)
-        .count()
-        != 1
-        || !index.entries.iter().any(|entry| entry == meta)
-    {
+/// Windows filenames are normally case-insensitive. Validate the entire
+/// index (including legacy entries) before removing any file, so corrupt
+/// metadata cannot make two snapshots claim the same physical filename.
+fn validate_snapshot_delete_index(index: &SnapshotIndex, meta: &SnapshotMeta) -> Result<()> {
+    let mut ids = HashSet::new();
+    let mut files = HashSet::new();
+    for entry in &index.entries {
+        let data = snapshot_file_name(entry).with_context(|| {
+            crate::i18n::tr(
+                "Повреждён индекс снимков; удаление отменено, файлы сохранены.",
+                "Snapshot index is invalid; deletion canceled and files preserved.",
+            )
+        })?;
+        if !ids.insert(entry.id.to_ascii_lowercase()) || !files.insert(data.to_ascii_lowercase()) {
+            bail!(crate::i18n::tr(
+                "Индекс содержит совпадающие имена снимков; удаление отменено.",
+                "Snapshot index contains colliding names; deletion canceled."
+            ));
+        }
+        for (i, name) in entry.backups.iter().enumerate() {
+            if *name != format!("{}-{i:02}.reg", entry.id)
+                || !files.insert(name.to_ascii_lowercase())
+            {
+                bail!(crate::i18n::tr(
+                    "Индекс содержит неверные или совпадающие имена копий; удаление отменено.",
+                    "Snapshot index contains invalid or colliding backup names; deletion canceled."
+                ));
+            }
+        }
+    }
+    if !index.entries.iter().any(|entry| entry == meta) {
         bail!("Запись снимка изменилась; обновите список.");
     }
+    Ok(())
+}
+
+pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
+    // Refuse stale or ambiguous metadata. Validate before any file is removed.
+    let mut index = load_index(&index_path())?;
+    validate_snapshot_delete_index(&index, meta)?;
     let removed = delete_snapshot_files_at(meta, &config::snapshots_dir())?;
     index.entries.retain(|entry| entry.id != meta.id);
     save_index(&index)
@@ -819,6 +846,8 @@ mod tests {
 
         let invalid = [
             ("../snapshot-ok", "../snapshot-ok.json"),
+            (" snapshot-ok", "snapshot-ok.json"),
+            ("snapshot-ok ", "snapshot-ok.json"),
             ("snapshot-ok", r"C:\evil.json"),
             ("snapshot-ok", "other.json"),
             ("index", "index.json"),
@@ -832,6 +861,30 @@ mod tests {
                 "должно быть отклонено: id={id:?}, file={file:?}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_delete_rejects_case_collisions_and_invalid_legacy_names() {
+        let mut selected = meta_with("snapshot-test", "snapshot-test.json");
+        selected.backups = vec!["snapshot-test-00.reg".to_owned()];
+        let unrelated = meta_with("snapshot-other", "snapshot-other.json");
+        let mut index = SnapshotIndex {
+            entries: vec![selected.clone(), unrelated.clone()],
+        };
+        assert!(validate_snapshot_delete_index(&index, &selected).is_ok());
+
+        // Valid but colliding names on case-insensitive Windows volumes.
+        index.entries[1] = meta_with("snapshot-Test", "snapshot-Test.json");
+        assert!(validate_snapshot_delete_index(&index, &selected).is_err());
+        index.entries[1] = meta_with("snapshot-test ", "snapshot-test.json");
+        assert!(validate_snapshot_delete_index(&index, &selected).is_err());
+
+        // Malformed legacy index claims another entry's primary or backup.
+        index.entries[1] = meta_with("snapshot-other", "snapshot-TEST.json");
+        assert!(validate_snapshot_delete_index(&index, &selected).is_err());
+        index.entries[1] = unrelated;
+        index.entries[1].backups = vec!["snapshot-TEST-00.reg".to_owned()];
+        assert!(validate_snapshot_delete_index(&index, &selected).is_err());
     }
 
     #[test]
