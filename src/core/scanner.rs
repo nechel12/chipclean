@@ -400,45 +400,38 @@ where
             self.stats.errors += 1;
             return true;
         };
-        let children = match std::fs::read_dir(path) {
-            Ok(children) => children,
-            Err(err) => {
-                tracing::trace!(%err,path=%path.display(),"directory scan unavailable");
-                self.stats.errors += 1;
-                return true;
-            }
-        };
-        for child in children {
+        let result = guard.for_each_child_name(|name| {
             if self.cancel.load(Ordering::Relaxed) {
                 self.stats.cancelled = true;
-                return false;
+                return Ok(false);
             }
-            let Ok(child) = child else {
-                self.stats.errors += 1;
-                continue;
-            };
-            let path = child.path();
-            let Ok(child_guard) = guard.pin_child(&child.file_name()) else {
+            let child_path = path.join(&name);
+            let Ok(child_guard) = guard.pin_child(&name) else {
                 self.stats.examined = self.stats.examined.saturating_add(1);
                 if self.stats.examined > 500_000 {
                     self.stats.limit_exceeded = true;
-                    return false;
+                    return Ok(false);
                 }
                 self.stats.errors += 1;
-                continue;
+                return Ok(true);
             };
             if !child_guard
                 .parent_in_scope(parent_id, true)
                 .unwrap_or(false)
             {
                 self.stats.errors += 1;
-                continue;
+                return Ok(true);
             }
-            if !self.walk(&path, &child_guard, depth + 1) {
-                return false;
+            Ok(self.walk(&child_path, &child_guard, depth + 1))
+        });
+        match result {
+            Ok(complete) => complete,
+            Err(err) => {
+                tracing::trace!(%err,path=%path.display(),"directory scan unavailable");
+                self.stats.errors += 1;
+                true
             }
         }
-        true
     }
 }
 
