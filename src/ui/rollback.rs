@@ -289,6 +289,7 @@ fn traces_section(ui: &mut Ui, state: &mut RollbackState) {
         state.inventory.traces.len(),
     );
 
+    ui.label(RichText::new(crate::i18n::tr("В этом окне записи доступны только для просмотра. Данные восстановления сохранены; проверьте их перед ручным восстановлением.", "These records are read-only in this window. Recovery data is preserved; review it before manual restoration.")).font(font(9.5)).color(WARNING));
     let query = state.query.trim().to_lowercase();
     let mut restore = None;
     let mut shown = false;
@@ -325,6 +326,7 @@ fn startup_section(ui: &mut Ui, state: &mut RollbackState) {
         state.inventory.startup.len(),
     );
 
+    ui.label(RichText::new(crate::i18n::tr("В этом окне записи доступны только для просмотра. Данные восстановления сохранены; проверьте их перед ручным восстановлением.", "These records are read-only in this window. Recovery data is preserved; review it before manual restoration.")).font(font(9.5)).color(WARNING));
     let query = state.query.trim().to_lowercase();
     let mut restore = None;
     let mut shown = false;
@@ -456,7 +458,18 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                             .collect::<Vec<_>>()
                             .join("\n"),
                     );
-                    if backup.truncated {
+                    if backup.cleanup_only {
+                        ui.label(
+                            RichText::new(crate::i18n::tr(
+                                "Неясное происхождение · только просмотр",
+                                "Uncertain provenance · view only",
+                            ))
+                            .font(font(8.5))
+                            .color(WARNING),
+                        )
+                        .on_hover_text(crate::core::reg_file::cleanup_backup_notice());
+                    }
+                    if backup.truncated && !backup.cleanup_only {
                         ui.label(
                             RichText::new(
                                 "Предпросмотр сокращён; восстановление прочитает весь файл",
@@ -483,7 +496,7 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                         "Восстановить",
                         ph::CLOCK_COUNTER_CLOCKWISE,
                         ACCENT,
-                        true,
+                        !backup.cleanup_only,
                         ui.id().with(("rollback-restore", index)),
                     )
                     .clicked()
@@ -548,10 +561,10 @@ fn trace_row(ui: &mut Ui, entry: &QuarantinedTrace, index: usize) -> bool {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if compact_button(
                         ui,
-                        "Вернуть",
+                        crate::i18n::tr("Только просмотр", "Read-only"),
                         ph::ARROW_COUNTER_CLOCKWISE,
-                        ACCENT,
-                        true,
+                        TEXT_DIM,
+                        false,
                         ui.id().with(("rollback-trace", index)),
                     )
                     .clicked()
@@ -605,10 +618,10 @@ fn startup_row(ui: &mut Ui, entry: &StartupEntry, index: usize) -> bool {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if compact_button(
                         ui,
-                        "Включить",
+                        crate::i18n::tr("Только просмотр", "Read-only"),
                         ph::POWER,
-                        ACCENT,
-                        true,
+                        TEXT_DIM,
+                        false,
                         ui.id().with(("rollback-startup", index)),
                     )
                     .clicked()
@@ -707,7 +720,11 @@ fn compact_button(
         if enabled { color } else { TEXT_DIM },
     );
 
-    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let response = response.on_hover_cursor(if enabled {
+        CursorIcon::PointingHand
+    } else {
+        CursorIcon::Default
+    });
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     widgets::focus_ring(ui, &response, rect, 7);
     response

@@ -131,8 +131,8 @@ pub fn show(
             );
             ui.label(
                 RichText::new(tr(
-                    "Одной кнопкой: скан системы, личные данные, автозагрузка и твики.",
-                    "Scan system files, privacy data, startup and tweaks together.",
+                    "Одной кнопкой: скан системы, личные данные и автозагрузка.",
+                    "Scan system files, privacy data and startup together.",
                 ))
                 .font(font(10.0))
                 .color(TEXT_MUTED),
@@ -189,7 +189,9 @@ fn run_all(
     cleanup.start_scan(downloads_days);
     privacy.scan();
     startup.refresh();
-    tweaks.scan();
+    if crate::core::tweaks::legacy_edit_enabled() {
+        tweaks.scan();
+    }
 }
 
 fn card_cleanup(ui: &mut Ui, cleanup: &CleanupState) -> bool {
@@ -293,7 +295,12 @@ fn card_tweaks(ui: &mut Ui, tweaks: &TweaksState) -> bool {
         .filter(|entry| entry.current == Some(true))
         .count();
     let changed = tweaks.pending_count();
-    let status = if tweaks.error.is_some() {
+    let status = if !crate::core::tweaks::legacy_edit_enabled() {
+        tr(
+            "Старый каталог: только просмотр",
+            "Legacy catalogue: read-only",
+        )
+    } else if tweaks.error.is_some() {
         tr("Ошибка сканирования", "Scan error")
     } else if !tweaks.scanned {
         tr("Нет результатов сканирования", "No scan results")

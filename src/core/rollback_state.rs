@@ -214,6 +214,10 @@ impl RollbackState {
         if self.is_busy() {
             return;
         }
+        if backup.cleanup_only {
+            self.set_error(crate::core::reg_file::cleanup_backup_notice().to_owned());
+            return;
+        }
         let path = backup.path.clone();
         self.pending = None;
         self.confirm_ack = false;

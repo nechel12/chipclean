@@ -214,7 +214,7 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
     card(ui, tr("Фоновая очистка", "Background cleanup"), |ui| {
         ui.label(
             RichText::new(
-                tr("Ежедневная очистка через Планировщик заданий Windows.", "Daily cleanup through Windows Task Scheduler."),
+                tr("Фоновая очистка без повышения прав: только временные файлы профиля старше 7 дней и проверенные кэши браузеров/шейдеров. Системные файлы, дампы, загрузки, корзина, карантин и офлайн-данные приложений не затрагиваются.", "Background cleanup runs without elevation. It handles profile temporary files older than 7 days and reviewed browser/shader caches only. System files, dumps, downloads, the Recycle Bin, quarantine and offline app data are excluded."),
             )
             .font(font(10.0))
             .color(TEXT_MUTED),
@@ -246,61 +246,31 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
         });
 
         ui.add_space(8.0);
-        let registered = crate::core::schedule::is_registered();
-        let startup_registered = crate::core::schedule::is_startup_check_registered();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if registered {
-                    tr("Задача найдена", "Daily task found")
-                } else {
-                    tr("Задача не найдена", "Daily task not found")
-                })
-                .font(font(9.5))
-                .color(TEXT_DIM),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::badge(
-                    ui,
-                    if registered {
-                        tr("Найдена", "Found")
-                    } else {
-                        tr("Не найдена", "Not found")
-                    },
-                    if registered { SUCCESS } else { TEXT_DIM },
-                );
+        for (label, status) in [
+            (tr("Ежедневная задача", "Daily task"), crate::core::schedule::is_registered()),
+            (tr("Задача при входе", "Logon task"), crate::core::schedule::is_startup_check_registered()),
+        ] {
+            let (status, color) = match status {
+                Ok(Some(true)) => (tr("Активна", "Active"), SUCCESS),
+                Ok(Some(false)) => (tr("Выключена в планировщике", "Disabled in Task Scheduler"), TEXT_DIM),
+                Ok(None) => (tr("Не создана", "Not registered"), TEXT_DIM),
+                Err(err) => {
+                    tracing::debug!(%err, "could not read scheduled task");
+                    (tr("Неизвестно", "Unknown"), WARNING)
+                }
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).font(font(9.5)).color(TEXT_DIM));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    widgets::badge(ui, status, color);
+                });
             });
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(if startup_registered {
-                    tr("Задача при входе найдена", "Logon task found")
-                } else {
-                    tr("Задача при входе не найдена", "Logon task not found")
-                })
-                .font(font(9.5))
-                .color(TEXT_DIM),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::badge(
-                    ui,
-                    if startup_registered {
-                        tr("Найдена", "Found")
-                    } else {
-                        tr("Не найдена", "Not found")
-                    },
-                    if startup_registered {
-                        SUCCESS
-                    } else {
-                        TEXT_DIM
-                    },
-                );
-            });
-        });
+            ui.add_space(4.0);
+        }
         ui.add_space(6.0);
         ui.label(
             RichText::new(
-                tr("Задачи обновляются при сохранении настроек. Фоновая очистка проходит без участия пользователя; проверяйте правила и журнал.", "The app updates the tasks when saving settings. Background cleanup is unattended; check your configured rules and the journal."),
+                tr("Задачи обновляются при сохранении настроек. При неизвестном статусе проверьте владельца, действие и состояние задачи в Планировщике заданий: старая задача от другой установки могла сохраниться. ChipClean не удаляет задачи с неподтверждённым происхождением.", "Tasks are updated when settings are saved. If the status is unknown, check the task owner, action and state in Task Scheduler: a task from another installation may remain. ChipClean does not remove tasks it cannot identify."),
             )
             .font(font(9.0))
             .color(TEXT_DIM),
@@ -308,43 +278,13 @@ pub fn show(ui: &mut Ui, settings: &mut Settings) {
     });
 
     card(ui, tr("Интеграция с Проводником", "File Explorer integration"), |ui| {
-        let registered = crate::core::shell::is_reg_preview_registered();
+        widgets::badge(ui, tr("Только ручной импорт", "Manual import only"), WARNING);
+        ui.add_space(8.0);
         ui.label(
-            RichText::new(
-                tr("Добавляет пункт «Предпросмотр в ChipClean» в контекстное меню файлов .reg — открывает предпросмотр импорта разделов.", "Adds a ChipClean preview entry to the .reg context menu. It opens an import preview."),
-            )
-            .font(font(10.0))
-            .color(TEXT_MUTED),
+            RichText::new(crate::core::shell::unavailable_reason())
+                .font(font(10.0))
+                .color(TEXT_MUTED),
         );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let action = if registered {
-                tr("Убрать пункт меню", "Remove menu entry")
-            } else {
-                tr("Установить пункт меню", "Add menu entry")
-            };
-            if ui.button(action).clicked() {
-                let result = if registered {
-                    crate::core::shell::unregister_reg_preview()
-                } else {
-                    crate::core::shell::register_reg_preview()
-                };
-                if let Err(err) = result {
-                    tracing::warn!(%err, "failed to update shell integration");
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                widgets::badge(
-                    ui,
-                    if registered {
-                        tr("Установлено", "Installed")
-                    } else {
-                        tr("Не установлено", "Not installed")
-                    },
-                    if registered { SUCCESS } else { TEXT_DIM },
-                );
-            });
-        });
     });
     });
 }
