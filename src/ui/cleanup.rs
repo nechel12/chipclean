@@ -79,7 +79,15 @@ pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
     }
 
     if cleanup.pending_cleanup.is_some() {
-        confirmation_modal(ui.ctx(), cleanup, settings.downloads_older_than_days);
+        if cleanup.confirmation_matches(settings.downloads_older_than_days) {
+            confirmation_modal(ui.ctx(), cleanup, settings.downloads_older_than_days);
+        } else {
+            cleanup.cancel_cleanup_confirmation();
+            cleanup.clean = CleanState::Failed(
+                "Выбор или настройки изменились. Подтвердите новый план после сканирования."
+                    .to_owned(),
+            );
+        }
     }
 }
 
@@ -148,7 +156,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                             {
                                 cleanup.cancel_scan();
                             }
-                        } else if cleanup.can_clean() {
+                        } else if cleanup.can_clean_for(settings.downloads_older_than_days) {
                             if widgets::primary_button(
                                 ui,
                                 "Очистить",
@@ -157,7 +165,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                             )
                             .clicked()
                             {
-                                cleanup.request_cleanup();
+                                cleanup.request_cleanup(settings.downloads_older_than_days);
                             }
                             ui.add_space(8.0);
                             if widgets::secondary_button_icon(
@@ -297,15 +305,12 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                     );
                 }
 
-                if !cleanup.results.is_empty()
-                    && !cleanup.can_clean()
-                    && !cleanup.is_scanning()
-                    && !cleanup.selected.is_empty()
+                if cleanup.needs_rescan(settings.downloads_older_than_days) && !cleanup.is_scanning()
                 {
                     widgets::inline_hint(
                         ui,
                         ph::INFO,
-                        "Выбор изменился. Запустите сканирование заново, чтобы очистить новые разделы.",
+                        "Выбор или срок хранения изменились. Запустите сканирование заново.",
                         TEXT_MUTED,
                     );
                 }
@@ -349,6 +354,13 @@ fn status_line(ui: &mut Ui, cleanup: &CleanupState) {
                     format::files(*files),
                     format::elapsed(*elapsed)
                 )
+            } else if *errors > 0 {
+                format!(
+                    "Очистка частичная · удалено {} · {} · {}",
+                    format::bytes(*bytes),
+                    format::files(*files),
+                    format::elapsed(*elapsed)
+                )
             } else {
                 format!(
                     "Очищено {} · {} · {}",
@@ -358,14 +370,18 @@ fn status_line(ui: &mut Ui, cleanup: &CleanupState) {
                 )
             };
             if *errors > 0 {
-                text.push_str(&format!(" · ошибок: {errors}"));
+                text.push_str(&format!(" · не удалено / ошибки: {errors}"));
             }
 
-            ui.label(RichText::new(text).font(font(10.5)).color(if *cancelled {
-                WARNING
-            } else {
-                TEXT_MUTED
-            }));
+            ui.label(
+                RichText::new(text)
+                    .font(font(10.5))
+                    .color(if *cancelled || *errors > 0 {
+                        WARNING
+                    } else {
+                        TEXT_MUTED
+                    }),
+            );
         }
         CleanState::Failed(message) => {
             ui.label(RichText::new(message).font(font(10.5)).color(ACCENT));
@@ -513,6 +529,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
     let (total_bytes, total_files, total_errors) = cleanup.cleanable_totals();
     let has_sensitive = !sensitive_categories.is_empty();
     let has_advanced = !advanced_categories.is_empty();
+    let has_bulk = cleanup.cleanable_has_bulk();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Action {
@@ -603,7 +620,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Правила разделов применяются заново: новые временные файлы также могут попасть под очистку.",
+                        "Будут удалены только найденные при сканировании файлы, не изменённые после проверки. Для полной очистки текущей корзины потребуется отдельное подтверждение.",
                     )
                     .font(font(8.5))
                     .color(TEXT_DIM),
@@ -614,7 +631,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            let needs_ack = has_sensitive || has_advanced;
+                            let needs_ack = has_sensitive || has_advanced || has_bulk;
                             let label = if needs_ack { "Продолжить" } else { "Очистить" };
                             if widgets::primary_button(ui, label, ph::TRASH, true).clicked() {
                                 action = if needs_ack {
@@ -646,14 +663,14 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     .any(|category| category.id == CategoryId::Downloads)
                 {
                     notes.push(format!(
-                        "Из «Загрузок» будут удалены только файлы старше {downloads_days} дн. на верхнем уровне."
+                        "Из «Загрузок» будут удалены только проверенные файлы старше {downloads_days} дн. на верхнем уровне, если они не изменились."
                     ));
                 }
                 if sensitive_categories
                     .iter()
                     .any(|category| category.id == CategoryId::RecycleBin)
                 {
-                    notes.push("Корзина будет очищена полностью.".to_owned());
+                    notes.push("Отдельно подтвердите полную очистку текущей корзины на следующем шаге.".to_owned());
                 }
                 if sensitive_categories
                     .iter()
@@ -707,7 +724,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            let label = if has_advanced {
+                            let label = if has_advanced || has_bulk {
                                 "Продолжить"
                             } else {
                                 "Удалить"
@@ -721,7 +738,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                             .clicked()
                                 && cleanup.sensitive_ack
                             {
-                                action = if has_advanced {
+                                action = if has_advanced || has_bulk {
                                     Action::Next
                                 } else {
                                     Action::Start
@@ -808,14 +825,14 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                         |ui| {
                             if widgets::primary_button(
                                 ui,
-                                "Удалить",
+                                if has_bulk { "Продолжить" } else { "Удалить" },
                                 ph::TRASH,
                                 cleanup.advanced_ack,
                             )
                             .clicked()
                                 && cleanup.advanced_ack
                             {
-                                action = Action::Start;
+                                action = if has_bulk { Action::Next } else { Action::Start };
                             }
                             ui.add_space(8.0);
                             if widgets::secondary_button(ui, "Назад").clicked() {
@@ -823,6 +840,24 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                             }
                         },
                     );
+                });
+            }
+            ConfirmStage::Bulk => {
+                modal_header(ui, ph::TRASH, "Полная очистка корзины", "Отдельное действие Windows", ACCENT);
+                ui.add_space(12.0);
+                if let Some(outcome) = cleanup.results.get(&CategoryId::RecycleBin) {
+                    ui.label(format!("По сканированию: {} · {}", format::bytes(outcome.bytes), format::files(outcome.files)));
+                }
+                warning_box(ui, WARNING, "Windows очищает корзину целиком, а не утверждённые поимённо объекты. Перед вызовом проверим количество и размер. Если они изменились, очистка будет отменена. Содержимое может измениться между проверкой и системной операцией.");
+                ui.add_space(10.0);
+                widgets::confirmation_checkbox(ui, &mut cleanup.bulk_ack, "Я отдельно подтверждаю полное удаление текущего содержимого корзины");
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if widgets::primary_button(ui, "Очистить", ph::TRASH, cleanup.bulk_ack).clicked() && cleanup.bulk_ack { action = Action::Start; }
+                        ui.add_space(8.0);
+                        if widgets::secondary_button(ui, "Назад").clicked() { action = Action::Back; }
+                    });
                 });
             }
         }
@@ -842,6 +877,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 cleanup.pending_cleanup = Some(ConfirmStage::Review);
                 cleanup.sensitive_ack = false;
                 cleanup.advanced_ack = false;
+                cleanup.bulk_ack = false;
             }
             ConfirmStage::Advanced => {
                 cleanup.pending_cleanup = Some(if has_sensitive {
@@ -850,6 +886,23 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     ConfirmStage::Review
                 });
                 cleanup.advanced_ack = false;
+                cleanup.bulk_ack = false;
+                if !has_sensitive {
+                    cleanup.sensitive_ack = false;
+                }
+            }
+            ConfirmStage::Bulk => {
+                cleanup.pending_cleanup = Some(if has_advanced {
+                    ConfirmStage::Advanced
+                } else if has_sensitive {
+                    ConfirmStage::Sensitive
+                } else {
+                    ConfirmStage::Review
+                });
+                cleanup.bulk_ack = false;
+                if !has_advanced {
+                    cleanup.advanced_ack = false;
+                }
                 if !has_sensitive {
                     cleanup.sensitive_ack = false;
                 }
@@ -859,23 +912,35 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
             ConfirmStage::Review => {
                 cleanup.pending_cleanup = Some(if has_sensitive {
                     ConfirmStage::Sensitive
-                } else {
+                } else if has_advanced {
                     ConfirmStage::Advanced
+                } else {
+                    ConfirmStage::Bulk
                 });
                 cleanup.sensitive_ack = false;
                 cleanup.advanced_ack = false;
+                cleanup.bulk_ack = false;
             }
             ConfirmStage::Sensitive => {
-                cleanup.pending_cleanup = Some(ConfirmStage::Advanced);
+                cleanup.pending_cleanup = Some(if has_advanced {
+                    ConfirmStage::Advanced
+                } else {
+                    ConfirmStage::Bulk
+                });
                 cleanup.advanced_ack = false;
+                cleanup.bulk_ack = false;
             }
-            ConfirmStage::Advanced => {}
+            ConfirmStage::Advanced => {
+                cleanup.pending_cleanup = Some(ConfirmStage::Bulk);
+                cleanup.bulk_ack = false;
+            }
+            ConfirmStage::Bulk => {}
         },
         Action::Start => {
             if let Err(err) =
                 cleanup.start_clean(downloads_days, cleanup.sensitive_ack, cleanup.advanced_ack)
             {
-                cleanup.pending_cleanup = None;
+                cleanup.cancel_cleanup_confirmation();
                 cleanup.clean = CleanState::Failed(err);
             }
         }

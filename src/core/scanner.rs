@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -8,12 +8,13 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+use anyhow::{Result, bail};
 use crossbeam_channel::Sender;
 use walkdir::WalkDir;
 
 use super::{
     model::{CategoryId, CleanupCategory, ScanTarget},
-    path_guard::{FileStamp, GuardedPath},
+    path_guard::{FileIdentity, FileStamp, GuardedPath},
 };
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -21,6 +22,70 @@ pub struct ScanOutcome {
     pub bytes: u64,
     pub files: u64,
     pub errors: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct PlannedFile {
+    pub path: PathBuf,
+    pub stamp: FileStamp,
+    pub root: FileIdentity,
+}
+
+#[derive(Debug)]
+pub(crate) struct CategoryPlan {
+    pub id: CategoryId,
+    pub outcome: ScanOutcome,
+    pub files: Vec<PlannedFile>,
+    pub recycle_bin: Option<crate::win::recycle_bin::RecycleBinInfo>,
+}
+
+impl CategoryPlan {
+    pub(crate) fn empty(id: CategoryId) -> Self {
+        Self {
+            id,
+            outcome: ScanOutcome::default(),
+            files: Vec::new(),
+            recycle_bin: None,
+        }
+    }
+}
+
+/// One budget per scan, across all categories. Exceeding it invalidates the
+/// scan instead of silently constructing a partial deletion plan.
+pub(crate) struct PlanBudget {
+    records: usize,
+    bytes: usize,
+    max_records: usize,
+    max_bytes: usize,
+    exceeded: bool,
+}
+
+impl Default for PlanBudget {
+    fn default() -> Self {
+        Self::new(200_000, 64 * 1024 * 1024)
+    }
+}
+
+impl PlanBudget {
+    pub(crate) fn new(max_records: usize, max_bytes: usize) -> Self {
+        Self {
+            records: 0,
+            bytes: 0,
+            max_records,
+            max_bytes,
+            exceeded: false,
+        }
+    }
+
+    fn add(&mut self, path: &Path) -> bool {
+        self.records = self.records.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(path.as_os_str().len())
+            .saturating_add(std::mem::size_of::<PlannedFile>());
+        self.exceeded |= self.records > self.max_records || self.bytes > self.max_bytes;
+        !self.exceeded
+    }
 }
 
 #[derive(Debug)]
@@ -33,8 +98,9 @@ pub enum ScanEvent {
     },
     CategoryFinished {
         id: CategoryId,
-        outcome: ScanOutcome,
+        plan: CategoryPlan,
     },
+    Failed(String),
     Finished {
         total_bytes: u64,
         total_files: u64,
@@ -52,6 +118,7 @@ pub(crate) struct WalkStats {
 pub fn spawn(
     categories: Vec<CleanupCategory>,
     downloads_days: u32,
+    cutoff: SystemTime,
     cancel: Arc<AtomicBool>,
     tx: Sender<ScanEvent>,
 ) -> JoinHandle<()> {
@@ -66,6 +133,7 @@ pub fn spawn(
             let mut total_files = 0_u64;
             let mut total_errors = 0_u64;
             let mut cancelled = false;
+            let mut budget = PlanBudget::default();
 
             for category in &categories {
                 if cancel.load(Ordering::Relaxed) {
@@ -80,15 +148,27 @@ pub fn spawn(
                     return;
                 }
 
-                let outcome = scan_category(category, downloads_days, &cancel);
-                total_bytes += outcome.bytes;
-                total_files += outcome.files;
-                total_errors += outcome.errors;
-
+                let plan = match collect_plan(
+                    category,
+                    downloads_days,
+                    Some(cutoff),
+                    &cancel,
+                    &mut budget,
+                    true,
+                ) {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        let _ = tx.send(ScanEvent::Failed(err.to_string()));
+                        return;
+                    }
+                };
+                total_bytes = total_bytes.saturating_add(plan.outcome.bytes);
+                total_files = total_files.saturating_add(plan.outcome.files);
+                total_errors = total_errors.saturating_add(plan.outcome.errors);
                 if tx
                     .send(ScanEvent::CategoryFinished {
                         id: category.id,
-                        outcome,
+                        plan,
                     })
                     .is_err()
                 {
@@ -112,45 +192,68 @@ pub fn spawn(
         .expect("не удалось создать поток сканирования")
 }
 
-fn scan_category(
+pub(crate) fn collect_plan(
     category: &CleanupCategory,
     downloads_days: u32,
+    cutoff: Option<SystemTime>,
     cancel: &AtomicBool,
-) -> ScanOutcome {
-    let mut outcome = ScanOutcome::default();
-
+    budget: &mut PlanBudget,
+    allow_bulk: bool,
+) -> Result<CategoryPlan> {
+    let mut plan = CategoryPlan::empty(category.id);
     for target in &category.targets {
-        if let ScanTarget::RecycleBin = target {
-            match crate::win::recycle_bin::query() {
-                Ok(info) => {
-                    outcome.bytes += info.bytes;
-                    outcome.files += info.items;
+        if matches!(target, ScanTarget::RecycleBin) {
+            if allow_bulk {
+                match crate::win::recycle_bin::query() {
+                    Ok(info) => {
+                        plan.outcome.bytes = plan.outcome.bytes.saturating_add(info.bytes);
+                        plan.outcome.files = plan.outcome.files.saturating_add(info.items);
+                        plan.recycle_bin = Some(info);
+                    }
+                    Err(err) => {
+                        tracing::debug!(%err, "recycle bin query failed");
+                        plan.outcome.errors += 1;
+                    }
                 }
-                Err(err) => {
-                    tracing::debug!(%err, "recycle bin query failed");
-                    outcome.errors += 1;
-                }
+            } else {
+                plan.outcome.errors += 1;
             }
         }
-
-        if let ScanTarget::ChipCleanQuarantine = target {
+        if matches!(target, ScanTarget::ChipCleanQuarantine) {
             let stats = crate::core::quarantine::stats();
-            // Quarantine purge is temporarily unavailable until an indexed
-            // snapshot can be approved. Never mark its live contents as eligible.
-            outcome.errors = outcome
+            plan.outcome.errors = plan
+                .outcome
                 .errors
                 .saturating_add(stats.errors)
                 .saturating_add(u64::from(stats.files > 0 || stats.bytes > 0));
         }
     }
-
-    let stats = walk_category_files(category, downloads_days, cancel, None, |_, metadata, _| {
-        outcome.bytes = outcome.bytes.saturating_add(metadata.len());
-        outcome.files = outcome.files.saturating_add(1);
-    });
-    outcome.errors = outcome.errors.saturating_add(stats.errors);
-
-    outcome
+    let stats = walk_category_files(
+        category,
+        downloads_days,
+        cancel,
+        cutoff,
+        |path, metadata, stamp, root| {
+            if !budget.add(path) {
+                return false;
+            }
+            plan.outcome.bytes = plan.outcome.bytes.saturating_add(metadata.len());
+            plan.outcome.files = plan.outcome.files.saturating_add(1);
+            plan.files.push(PlannedFile {
+                path: path.to_path_buf(),
+                stamp,
+                root,
+            });
+            true
+        },
+    );
+    if budget.exceeded {
+        bail!(
+            "Превышен лимит плана очистки. Уменьшите число выбранных разделов и повторите сканирование."
+        );
+    }
+    plan.outcome.errors = plan.outcome.errors.saturating_add(stats.errors);
+    Ok(plan)
 }
 
 pub(crate) fn walk_category_files(
@@ -158,7 +261,7 @@ pub(crate) fn walk_category_files(
     downloads_days: u32,
     cancel: &AtomicBool,
     not_modified_after: Option<SystemTime>,
-    mut visit: impl FnMut(&Path, &std::fs::Metadata, FileStamp),
+    mut visit: impl FnMut(&Path, &std::fs::Metadata, FileStamp, FileIdentity) -> bool,
 ) -> WalkStats {
     let mut stats = WalkStats {
         errors: 0,
@@ -275,7 +378,10 @@ pub(crate) fn walk_category_files(
                 }
 
                 drop(guard);
-                visit(entry.path(), &metadata, stamp);
+                if !visit(entry.path(), &metadata, stamp, root_stamp.identity) {
+                    stats.cancelled = true;
+                    break 'targets;
+                }
             }
 
             if cancel.load(Ordering::Relaxed) {
@@ -372,10 +478,55 @@ mod tests {
             max_only: false,
             targets: vec![ScanTarget::path(PathSource::Literal(link.clone()))],
         };
-        let outcome = scan_category(&category, 7, &AtomicBool::new(false));
+        let outcome = collect_plan(
+            &category,
+            7,
+            None,
+            &AtomicBool::new(false),
+            &mut PlanBudget::default(),
+            false,
+        )
+        .unwrap()
+        .outcome;
         assert_eq!(outcome.files, 0);
         assert!(outcome.errors > 0);
         assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
         std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn manifest_budget_fails_instead_of_truncating_the_approved_list() {
+        use crate::core::model::{Group, PathSource, Risk};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        std::fs::write(dir.path().join("b"), b"b").unwrap();
+        let category = CleanupCategory {
+            id: CategoryId::TempUser,
+            title: "test",
+            summary: "test",
+            icon: "",
+            group: Group::System,
+            risk: Risk::Safe,
+            requires_admin: false,
+            extra_confirmation: false,
+            default_enabled: true,
+            max_only: false,
+            targets: vec![ScanTarget::path(PathSource::Literal(
+                dir.path().to_path_buf(),
+            ))],
+        };
+        assert!(
+            collect_plan(
+                &category,
+                7,
+                None,
+                &AtomicBool::new(false),
+                &mut PlanBudget::new(1, usize::MAX),
+                false
+            )
+            .is_err()
+        );
+        assert!(dir.path().join("a").exists());
+        assert!(dir.path().join("b").exists());
     }
 }

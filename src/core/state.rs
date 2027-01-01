@@ -16,7 +16,7 @@ use super::{
     catalog,
     cleaner::{self, CleanEvent},
     model::{CategoryId, CleanupCategory},
-    scanner::{self, ScanEvent, ScanOutcome},
+    scanner::{self, CategoryPlan, ScanEvent, ScanOutcome},
 };
 
 #[derive(Debug, Default)]
@@ -67,6 +67,13 @@ pub enum ConfirmStage {
     Review,
     Sensitive,
     Advanced,
+    Bulk,
+}
+
+#[derive(Debug)]
+struct ApprovalSnapshot {
+    selected: BTreeSet<CategoryId>,
+    downloads_days: u32,
 }
 
 pub struct CleanupState {
@@ -80,8 +87,11 @@ pub struct CleanupState {
     pub pending_cleanup: Option<ConfirmStage>,
     pub sensitive_ack: bool,
     pub advanced_ack: bool,
+    pub bulk_ack: bool,
     selection_before_max: Option<BTreeSet<CategoryId>>,
-    scan_cutoff: Option<SystemTime>,
+    plans: BTreeMap<CategoryId, Arc<CategoryPlan>>,
+    scanned_downloads_days: Option<u32>,
+    approval: Option<ApprovalSnapshot>,
     cancel: Arc<AtomicBool>,
     rx: Option<Receiver<ScanEvent>>,
     handle: Option<JoinHandle<()>>,
@@ -120,8 +130,11 @@ impl CleanupState {
             pending_cleanup: None,
             sensitive_ack: false,
             advanced_ack: false,
+            bulk_ack: false,
             selection_before_max,
-            scan_cutoff: None,
+            plans: BTreeMap::new(),
+            scanned_downloads_days: None,
+            approval: None,
             cancel: Arc::new(AtomicBool::new(false)),
             rx: None,
             handle: None,
@@ -166,11 +179,11 @@ impl CleanupState {
         }
 
         self.results.clear();
-        self.scan_cutoff = Some(SystemTime::now());
+        self.plans.clear();
+        self.scanned_downloads_days = Some(downloads_days);
+        let cutoff = SystemTime::now();
         self.clean = CleanState::Idle;
-        self.pending_cleanup = None;
-        self.sensitive_ack = false;
-        self.advanced_ack = false;
+        self.cancel_cleanup_confirmation();
         self.cancel_requested = false;
         self.clean_cancel_requested = false;
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -186,6 +199,7 @@ impl CleanupState {
         self.handle = Some(scanner::spawn(
             categories,
             downloads_days,
+            cutoff,
             Arc::clone(&self.cancel),
             tx,
         ));
@@ -259,7 +273,10 @@ impl CleanupState {
             return false;
         }
 
-        let all_scanned = self.selected.iter().all(|id| self.results.contains_key(id));
+        let all_scanned = self
+            .selected
+            .iter()
+            .all(|id| self.results.contains_key(id) && self.plans.contains_key(id));
         let any_data = self.selected.iter().any(|id| {
             self.results
                 .get(id)
@@ -267,6 +284,34 @@ impl CleanupState {
         });
 
         all_scanned && any_data
+    }
+
+    pub fn needs_rescan(&self, downloads_days: u32) -> bool {
+        !self.plans.is_empty()
+            && (self.selected.iter().any(|id| !self.plans.contains_key(id))
+                || (self.selected.contains(&CategoryId::Downloads)
+                    && self.scanned_downloads_days != Some(downloads_days)))
+    }
+
+    pub fn can_clean_for(&self, downloads_days: u32) -> bool {
+        self.can_clean() && !self.needs_rescan(downloads_days)
+    }
+
+    pub fn confirmation_matches(&self, downloads_days: u32) -> bool {
+        self.approval.as_ref().is_some_and(|approval| {
+            approval.selected == self.selected
+                && approval.downloads_days == downloads_days
+                && self.can_clean_for(downloads_days)
+        })
+    }
+
+    pub fn cleanable_has_bulk(&self) -> bool {
+        self.selected.iter().any(|id| {
+            self.plans.get(id).is_some_and(|plan| {
+                plan.recycle_bin
+                    .is_some_and(|bin| bin.items > 0 || bin.bytes > 0)
+            })
+        })
     }
 
     pub fn cleanable_categories(&self) -> Vec<CleanupCategory> {
@@ -316,21 +361,73 @@ impl CleanupState {
             .any(|category| category.max_only)
     }
 
-    pub fn request_cleanup(&mut self) -> bool {
-        if !self.can_clean() {
+    pub fn request_cleanup(&mut self, downloads_days: u32) -> bool {
+        if !self.can_clean_for(downloads_days) {
             return false;
         }
-
+        self.cancel_cleanup_confirmation();
+        self.approval = Some(ApprovalSnapshot {
+            selected: self.selected.clone(),
+            downloads_days,
+        });
         self.pending_cleanup = Some(ConfirmStage::Review);
-        self.sensitive_ack = false;
-        self.advanced_ack = false;
         true
     }
 
     pub fn cancel_cleanup_confirmation(&mut self) {
         self.pending_cleanup = None;
+        self.approval = None;
         self.sensitive_ack = false;
         self.advanced_ack = false;
+        self.bulk_ack = false;
+    }
+
+    fn validate_cleanup_confirmation(
+        &self,
+        downloads_days: u32,
+        allow_sensitive: bool,
+        allow_max_only: bool,
+    ) -> Result<bool, String> {
+        if !self.can_clean_for(downloads_days) || !self.confirmation_matches(downloads_days) {
+            return Err(
+                "План очистки или настройки изменились. Повторите сканирование и подтверждение."
+                    .to_owned(),
+            );
+        }
+
+        if self.cleanable_has_extra_confirmation() && (!allow_sensitive || !self.sensitive_ack) {
+            return Err(
+                "Для «Загрузок», корзины и карантина требуется дополнительное подтверждение."
+                    .to_owned(),
+            );
+        }
+
+        if self.cleanable_has_max_only() && (!allow_max_only || !self.advanced_ack) {
+            return Err(
+                "Для Windows.old и загруженных обновлений требуется отдельное подтверждение."
+                    .to_owned(),
+            );
+        }
+
+        let has_bulk = self.cleanable_has_bulk();
+        if has_bulk && !self.bulk_ack {
+            return Err(
+                "Требуется отдельное подтверждение полной очистки текущей корзины.".to_owned(),
+            );
+        }
+        let final_stage = if has_bulk {
+            ConfirmStage::Bulk
+        } else if self.cleanable_has_max_only() {
+            ConfirmStage::Advanced
+        } else if self.cleanable_has_extra_confirmation() {
+            ConfirmStage::Sensitive
+        } else {
+            ConfirmStage::Review
+        };
+        if self.pending_cleanup != Some(final_stage) {
+            return Err("Не завершено подтверждение очистки.".to_owned());
+        }
+        Ok(has_bulk && self.bulk_ack)
     }
 
     pub fn start_clean(
@@ -339,32 +436,33 @@ impl CleanupState {
         allow_sensitive: bool,
         allow_max_only: bool,
     ) -> Result<(), String> {
-        if !self.can_clean() {
-            return Err("Сначала завершите сканирование выбранных разделов.".to_owned());
-        }
-
-        if self.cleanable_has_extra_confirmation() && !allow_sensitive {
-            return Err(
-                "Для «Загрузок», корзины и карантина требуется дополнительное подтверждение."
-                    .to_owned(),
-            );
-        }
-
-        if self.cleanable_has_max_only() && !allow_max_only {
-            return Err(
-                "Для Windows.old и загруженных обновлений требуется отдельное подтверждение."
-                    .to_owned(),
-            );
-        }
-
-        let categories = self.cleanable_categories();
+        let bulk_confirmed = match self.validate_cleanup_confirmation(
+            downloads_days,
+            allow_sensitive,
+            allow_max_only,
+        ) {
+            Ok(confirmed) => confirmed,
+            Err(err) => {
+                self.cancel_cleanup_confirmation();
+                return Err(err);
+            }
+        };
+        let categories = self
+            .cleanable_categories()
+            .into_iter()
+            .map(|category| {
+                let plan = self
+                    .plans
+                    .get(&category.id)
+                    .ok_or_else(|| "План раздела отсутствует".to_owned())?;
+                Ok((category, Arc::clone(plan)))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         if categories.is_empty() {
             return Err("Нет файлов для очистки.".to_owned());
         }
 
-        self.pending_cleanup = None;
-        self.sensitive_ack = false;
-        self.advanced_ack = false;
+        self.cancel_cleanup_confirmation();
         self.clean_cancel_requested = false;
         self.clean_cancel = Arc::new(AtomicBool::new(false));
         self.clean = CleanState::Cleaning {
@@ -379,10 +477,10 @@ impl CleanupState {
 
         let (tx, rx) = unbounded();
         self.clean_rx = Some(rx);
-        self.clean_handle = Some(cleaner::spawn(
+        self.clean_handle = Some(cleaner::spawn_approved(
             categories,
             downloads_days,
-            self.scan_cutoff,
+            bulk_confirmed,
             Arc::clone(&self.clean_cancel),
             tx,
         ));
@@ -424,11 +522,19 @@ impl CleanupState {
                         *current = Some(id);
                     }
                 }
-                Ok(ScanEvent::CategoryFinished { id, outcome }) => {
-                    self.results.insert(id, outcome);
+                Ok(ScanEvent::CategoryFinished { id, plan }) => {
+                    self.results.insert(id, plan.outcome);
+                    self.plans.insert(id, Arc::new(plan));
                     if let ScanState::Scanning { done, .. } = &mut self.scan {
                         *done += 1;
                     }
+                }
+                Ok(ScanEvent::Failed(message)) => {
+                    self.scan = ScanState::Failed(message);
+                    self.plans.clear();
+                    self.results.clear();
+                    terminal = true;
+                    break;
                 }
                 Ok(ScanEvent::Finished {
                     total_bytes,
@@ -444,11 +550,15 @@ impl CleanupState {
                         elapsed,
                         cancelled,
                     };
+                    if cancelled {
+                        self.plans.clear();
+                    }
                     terminal = true;
                     break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    self.plans.clear();
                     self.scan =
                         ScanState::Failed("Поток сканирования завершился неожиданно".to_owned());
                     terminal = true;
@@ -532,6 +642,8 @@ impl CleanupState {
                     };
                     self.scan = ScanState::Idle;
                     self.results.clear();
+                    self.plans.clear();
+                    self.scanned_downloads_days = None;
                     terminal = true;
                     break;
                 }
@@ -539,6 +651,8 @@ impl CleanupState {
                     self.clean = CleanState::Failed(message);
                     self.scan = ScanState::Idle;
                     self.results.clear();
+                    self.plans.clear();
+                    self.scanned_downloads_days = None;
                     terminal = true;
                     break;
                 }
@@ -549,6 +663,8 @@ impl CleanupState {
                             CleanState::Failed("Поток очистки завершился неожиданно".to_owned());
                         self.scan = ScanState::Idle;
                         self.results.clear();
+                        self.plans.clear();
+                        self.scanned_downloads_days = None;
                     }
                     terminal = true;
                     break;
@@ -654,11 +770,85 @@ mod tests {
 
         assert!(state.cleanable_has_max_only());
 
+        let mut plan = CategoryPlan::empty(CategoryId::UpdateCache);
+        plan.outcome = *state.results.get(&CategoryId::UpdateCache).unwrap();
+        state.plans.insert(CategoryId::UpdateCache, Arc::new(plan));
+        state.scanned_downloads_days = Some(7);
         state.advanced_ack = true;
-        assert!(state.request_cleanup());
+        assert!(state.request_cleanup(7));
         assert!(!state.advanced_ack);
 
-        let err = state.start_clean(7, false, false).unwrap_err();
+        let err = state
+            .validate_cleanup_confirmation(7, false, false)
+            .unwrap_err();
         assert!(err.contains("Windows.old"));
+    }
+
+    fn simulated_scan(ids: &[CategoryId], days: u32) -> CleanupState {
+        let mut state = CleanupState::new(&Settings::default());
+        state.selected = ids.iter().copied().collect();
+        for id in ids {
+            let mut plan = CategoryPlan::empty(*id);
+            plan.outcome = ScanOutcome {
+                bytes: 42,
+                files: 1,
+                errors: 0,
+            };
+            state.results.insert(*id, plan.outcome);
+            state.plans.insert(*id, Arc::new(plan));
+        }
+        state.scanned_downloads_days = Some(days);
+        state.scan = ScanState::Done {
+            bytes: 42,
+            files: 1,
+            errors: 0,
+            elapsed: Duration::ZERO,
+            cancelled: false,
+        };
+        state
+    }
+
+    #[test]
+    fn changed_downloads_age_rejects_stale_confirmation() {
+        let mut state = simulated_scan(&[CategoryId::Downloads], 30);
+        assert!(state.request_cleanup(30));
+        assert!(state.needs_rescan(7));
+        assert!(state.validate_cleanup_confirmation(7, true, true).is_err());
+        assert!(!state.is_cleaning());
+        assert!(!state.confirmation_matches(7));
+    }
+
+    #[test]
+    fn selection_change_requires_a_new_confirmation_even_when_both_were_scanned() {
+        let mut state = simulated_scan(&[CategoryId::TempUser, CategoryId::EdgeCache], 7);
+        assert!(state.request_cleanup(7));
+        state.selected.remove(&CategoryId::EdgeCache);
+        assert!(state.can_clean_for(7));
+        assert!(!state.confirmation_matches(7));
+        assert!(
+            state
+                .validate_cleanup_confirmation(7, false, false)
+                .is_err()
+        );
+        assert!(!state.is_cleaning());
+    }
+
+    #[test]
+    fn recycle_bin_cannot_start_without_separate_bulk_stage_and_ack() {
+        let mut state = simulated_scan(&[CategoryId::RecycleBin], 7);
+        let mut plan = CategoryPlan::empty(CategoryId::RecycleBin);
+        plan.outcome = *state.results.get(&CategoryId::RecycleBin).unwrap();
+        plan.recycle_bin = Some(crate::win::recycle_bin::RecycleBinInfo {
+            items: 1,
+            bytes: 42,
+        });
+        state.plans.insert(CategoryId::RecycleBin, Arc::new(plan));
+        assert!(state.request_cleanup(7));
+        state.sensitive_ack = true;
+        assert!(state.validate_cleanup_confirmation(7, true, false).is_err());
+        assert!(!state.is_cleaning());
+        state.bulk_ack = true;
+        assert!(state.validate_cleanup_confirmation(7, true, false).is_err());
+        assert!(!state.is_cleaning());
     }
 }

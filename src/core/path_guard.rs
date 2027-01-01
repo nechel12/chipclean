@@ -233,6 +233,7 @@ fn open_plain(path: &Path, delete: bool, share_leaf: bool) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(test)]
 pub(crate) fn delete_regular_file(path: &Path, expected: FileStamp) -> io::Result<()> {
     delete_file_scoped(path, expected, None)
 }
