@@ -16,9 +16,12 @@ class CoverageSummaryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / "src/core").mkdir(parents=True)
+        (self.root / "Cargo.toml").write_text('[package]\\nname="fixture"\\n')
         for relative in ("src/main.rs", "src/core/example.rs"):
             (self.root / relative).write_text("// fixture\n")
-        self.report = {"type": "llvm.coverage.json.export", "version": "2.0.1", "data": [
+        self.report = {"type": "llvm.coverage.json.export", "version": "3.1.0",
+                       "cargo_llvm_cov": {"version": "0.9.4", "manifest_path": str(self.root / "Cargo.toml")},
+                       "data": [
             {"totals": {"lines": {"count": 10, "covered": 7},
                         "regions": {"count": 15, "covered": 9},
                         "functions": {"count": 4, "covered": 2}},
@@ -37,6 +40,24 @@ class CoverageSummaryTests(unittest.TestCase):
                     "| Functions | 2 / 4 | 50.00% |", "| `src/core/` | 1 | 4 / 5 | 80.00% |",
                     "Inline test code", "branch coverage are not measured"):
             self.assertIn(row, output)
+
+    def test_exact_pinned_export_schema_and_wrapper_required(self):
+        self.assertIn("LLVM 3.1.0 · cargo-llvm-cov 0.9.4", self.render())
+        for bad in ("2.0.1", "3.2.0", 3, None):
+            self.report["version"] = bad
+            with self.assertRaisesRegex(ValueError, "unsupported coverage export"):
+                self.render()
+        self.report["version"] = "3.1.0"
+        self.report["cargo_llvm_cov"]["version"] = "0.9.3"
+        with self.assertRaisesRegex(ValueError, "export metadata"):
+            self.render()
+        self.report["cargo_llvm_cov"]["version"] = "0.9.4"
+        self.report["cargo_llvm_cov"]["manifest_path"] = str(self.root / "other/Cargo.toml")
+        with self.assertRaisesRegex(ValueError, "manifest path"):
+            self.render()
+        self.report.pop("cargo_llvm_cov")
+        with self.assertRaisesRegex(ValueError, "export metadata"):
+            self.render()
 
     def test_empty_or_invalid_export_rejected(self):
         self.report["data"][0]["totals"]["lines"] = {"count": 0, "covered": 0}

@@ -9,6 +9,9 @@ import re
 import sys
 
 METRICS = ("lines", "regions", "functions")
+# Rust 1.95.0 ships LLVM 22.1.2. Its JSON exporter version is 3.1.0.
+EXPORT_VERSION = "3.1.0"
+CARGO_LLVM_COV_VERSION = "0.9.4"
 
 
 def counts(summary: dict, metric: str) -> tuple[int, int]:
@@ -29,8 +32,14 @@ def ratio(hit: int, total: int) -> str:
 def summarize(report: dict, root: Path, commit: str) -> str:
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("coverage commit must be an exact Git SHA")
-    if report.get("type") != "llvm.coverage.json.export" or not str(report.get("version", "")).startswith("2."):
-        raise ValueError("not a supported LLVM coverage export")
+    if report.get("type") != "llvm.coverage.json.export" or report.get("version") != EXPORT_VERSION:
+        raise ValueError(f"unsupported coverage export: type={report.get('type')!r}, version={report.get('version')!r}; expected LLVM {EXPORT_VERSION}")
+    wrapper = report.get("cargo_llvm_cov")
+    if not isinstance(wrapper, dict) or wrapper.get("version") != CARGO_LLVM_COV_VERSION:
+        raise ValueError(f"expected cargo-llvm-cov {CARGO_LLVM_COV_VERSION} export metadata")
+    manifest_path = wrapper.get("manifest_path")
+    if not isinstance(manifest_path, str) or Path(manifest_path).resolve() != (root / "Cargo.toml").resolve(strict=True):
+        raise ValueError("coverage manifest path does not match the checked-out project")
     data = report["data"]
     if not isinstance(data, list) or len(data) != 1:
         raise ValueError("expected one merged LLVM coverage export")
@@ -62,7 +71,7 @@ def summarize(report: dict, root: Path, commit: str) -> str:
     if not seen or sum(v[2] for v in by_area.values()) != totals[0][1] or sum(v[1] for v in by_area.values()) != totals[0][0]:
         raise ValueError("source rows do not match reported line totals")
     lines = ["## Rust coverage on Windows x64 (MSVC)", "",
-             f"Source commit: `{commit}` · report schema: LLVM {report['version']}",
+             f"Source commit: `{commit}` · report schema: LLVM {report['version']} · cargo-llvm-cov {wrapper['version']}",
              "", "| Metric | Covered / instrumented | Coverage |", "| --- | ---: | ---: |"]
     for metric, (hit, total) in zip(METRICS, totals, strict=True):
         lines.append(f"| {metric.capitalize()} | {hit:,} / {total:,} | {ratio(hit, total)} |")

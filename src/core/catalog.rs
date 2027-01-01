@@ -191,10 +191,6 @@ pub fn catalog() -> Vec<CleanupCategory> {
                     var: "LOCALAPPDATA",
                     sub: r"Microsoft\Edge\User Data\*\GPUCache",
                 }),
-                ScanTarget::path(PathSource::Env {
-                    var: "LOCALAPPDATA",
-                    sub: r"Microsoft\Edge\User Data\*\Service Worker\CacheStorage",
-                }),
             ],
         },
         CleanupCategory {
@@ -220,10 +216,6 @@ pub fn catalog() -> Vec<CleanupCategory> {
                 ScanTarget::path(PathSource::Env {
                     var: "LOCALAPPDATA",
                     sub: r"Google\Chrome\User Data\*\GPUCache",
-                }),
-                ScanTarget::path(PathSource::Env {
-                    var: "LOCALAPPDATA",
-                    sub: r"Google\Chrome\User Data\*\Service Worker\CacheStorage",
                 }),
             ],
         },
@@ -347,4 +339,28 @@ pub fn catalog() -> Vec<CleanupCategory> {
             targets: vec![ScanTarget::shallow(PathSource::DownloadFolder)],
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_cleanup_does_not_target_offline_application_data() {
+        for category in catalog().into_iter().filter(|category| {
+            matches!(category.id, CategoryId::EdgeCache | CategoryId::ChromeCache)
+        }) {
+            for target in category.targets {
+                let ScanTarget::Path {
+                    source: PathSource::Env { sub, .. },
+                    ..
+                } = target
+                else {
+                    panic!("unexpected browser target")
+                };
+                assert!(!sub.contains("Service Worker"));
+                assert!(!sub.contains("CacheStorage"));
+            }
+        }
+    }
 }

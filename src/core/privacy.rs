@@ -1188,10 +1188,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn expands_environment() {
-        let expanded = expand_env(r"%TEMP%\ChipCleanTest");
-        assert!(expanded.to_lowercase().contains("temp"));
-        assert!(!expanded.contains('%'));
+    fn expands_only_verified_user_temp() {
+        let pattern = r"%TEMP%\ChipCleanTest";
+        let expanded = expand_env(pattern);
+        if let Some(temp) = crate::win::paths::user_temp() {
+            assert_eq!(expanded, format!(r"{}\ChipCleanTest", temp.display()));
+        } else {
+            // CI can put TEMP outside the ordinary user Temp. An unresolved
+            // placeholder is the intended fail-closed result in that case.
+            assert_eq!(expanded, pattern);
+            assert_ne!(safety::classify_file_pattern(pattern), Risk::Safe);
+        }
     }
 
     #[test]

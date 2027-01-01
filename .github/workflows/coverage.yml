@@ -36,6 +36,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Check that the coverage toolchain matches the manifest
+        run: >-
+          python -c "import sys,tomllib; v=tomllib.load(open('Cargo.toml','rb'))['package']['rust-version']; sys.exit(0 if v in ('1.95','1.95.0') else f'Update the coverage toolchain for Cargo.toml rust-version={v}')"
       - name: Install minimum supported Rust and LLVM coverage tools
         run: rustup toolchain install 1.95.0 --profile minimal --component llvm-tools-preview
       - name: Fetch verified cargo-llvm-cov
@@ -69,15 +72,30 @@ jobs:
       - name: Summarize measured coverage
         shell: pwsh
         run: |
-          python -I .github/scripts/coverage_summary.py coverage/llvm-cov.json --root . --commit $env:GITHUB_SHA --output coverage/summary.md
+          python -I .github/scripts/coverage_summary.py coverage/llvm-cov.json --root . --commit $env:GITHUB_SHA --output coverage/summary.md 2>&1 | Tee-Object -FilePath coverage/report-diagnostic.txt
           if ($LASTEXITCODE -ne 0) { throw 'Unable to summarize native coverage' }
           Get-Content -LiteralPath coverage/summary.md -Raw | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+      - name: Record report availability even after failure
+        if: always()
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path coverage | Out-Null
+          @(
+            "commit=$env:GITHUB_SHA",
+            "raw_export_present=$(Test-Path -LiteralPath coverage/llvm-cov.json -PathType Leaf)",
+            "summary_present=$(Test-Path -LiteralPath coverage/summary.md -PathType Leaf)",
+            "expected_llvm_export=3.1.0",
+            "expected_cargo_llvm_cov=0.9.4"
+          ) | Set-Content -Encoding utf8 coverage/report-status.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
         with:
           name: windows-rust-coverage
           path: |
             coverage/toolchain.txt
             coverage/llvm-cov.json
             coverage/summary.md
+            coverage/report-diagnostic.txt
+            coverage/report-status.txt
           if-no-files-found: error
           retention-days: 7
