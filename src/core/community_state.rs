@@ -120,12 +120,23 @@ impl CommunityState {
         }
         self.cancel_clean();
         match community::parse_database(std::path::Path::new(&self.db_path)) {
-            Ok(targets) => {
-                self.targets = targets;
+            Ok(db) => {
+                self.targets = db.targets;
                 self.selected.clear();
                 self.scans.clear();
                 self.last_report = None;
-                self.set_message(format!("Загружено секций: {}", self.targets.len()), false);
+                let reason = db
+                    .first_skipped
+                    .map(|s| format!(" Первая: {s}."))
+                    .unwrap_or_default();
+                self.set_message(
+                    format!(
+                        "Доступно секций: {}. Отключено из-за неподдерживаемых правил: {}.{reason}",
+                        self.targets.len(),
+                        db.unsupported
+                    ),
+                    false,
+                );
             }
             Err(err) => {
                 self.targets.clear();
@@ -663,6 +674,7 @@ mod tests {
             warning: None,
             default_enabled: true,
             files: vec![FileSpec {
+                masks: None,
                 pattern: path.display().to_string(),
                 recurse: false,
             }],

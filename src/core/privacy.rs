@@ -14,6 +14,7 @@ use windows_registry::Key;
 use crate::{
     config,
     core::{
+        community::rules::{FileExclusion, Masks, glob_options},
         journal::Journal,
         registry_editor::{self, EditorHive, full_path, join_path},
         safety::{self, Risk, expand_env},
@@ -22,6 +23,7 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct FileSpec {
+    pub(crate) masks: Option<Masks>,
     pub pattern: String,
     pub recurse: bool,
 }
@@ -51,7 +53,7 @@ pub struct DataTarget {
     pub files: Vec<FileSpec>,
     pub history: Vec<HistorySpec>,
     pub registry: Vec<RegSpec>,
-    pub exclude_files: Vec<String>,
+    pub(crate) exclude_files: Vec<FileExclusion>,
     pub exclude_registry: Vec<String>,
 }
 
@@ -493,6 +495,9 @@ pub fn expand_pattern(pattern: &str) -> Vec<PathBuf> {
 }
 
 fn collect_files(target: &DataTarget, spec: &FileSpec) -> Result<Vec<(PathBuf, u64)>> {
+    if let Some(masks) = &spec.masks {
+        return collect_rule_files(&spec.pattern, masks, spec.recurse, &target.exclude_files);
+    }
     let mut files = Vec::new();
     let expanded = expand_env(&spec.pattern).replace('/', "\\");
     if let Some((base, mask)) = split_dir_mask(&expanded) {
@@ -552,6 +557,52 @@ fn collect_files(target: &DataTarget, spec: &FileSpec) -> Result<Vec<(PathBuf, u
         }
     }
     Ok(files)
+}
+
+// A Winapp2 FileKey always consists of a DIRECTORY followed by FILENAME masks.
+// A directory whose name matches a file mask is not another cleaning root.
+fn collect_rule_files(
+    directory: &str,
+    masks: &Masks,
+    recurse: bool,
+    excludes: &[FileExclusion],
+) -> Result<Vec<(PathBuf, u64)>> {
+    let mut out = Vec::new();
+    let pattern = directory.replace('\\', "/");
+    for root in glob::glob_with(&pattern, glob_options())? {
+        let root = root?;
+        let meta = fs::symlink_metadata(&root)?;
+        if !meta.is_dir() || reparse(&meta) || is_excluded(&root, excludes) {
+            continue;
+        }
+        let mut walk = WalkDir::new(&root)
+            .min_depth(1)
+            .follow_links(false)
+            .follow_root_links(false);
+        if !recurse {
+            walk = walk.max_depth(1);
+        }
+        let mut entries = walk.into_iter();
+        while let Some(entry) = entries.next() {
+            let entry = entry?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            if reparse(&meta) || is_excluded(entry.path(), excludes) {
+                if entry.file_type().is_dir() {
+                    entries.skip_current_dir();
+                }
+                continue;
+            }
+            if meta.is_file() && entry.file_name().to_str().is_some_and(|n| masks.matches(n)) {
+                out.push((entry.into_path(), meta.len()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn reparse(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
 }
 
 fn split_dir_mask(pattern: &str) -> Option<(String, String)> {
@@ -851,21 +902,12 @@ fn has_excluded_descendant(hive: EditorHive, root: &str, excludes: &[String]) ->
     })
 }
 
-fn is_excluded(path: &Path, excludes: &[String]) -> bool {
-    let normalized = path.to_string_lossy().replace('\\', "/").to_lowercase();
-    excludes.iter().any(|pattern| {
-        let pattern = expand_env(pattern).replace('\\', "/").to_lowercase();
-        let pattern = pattern.trim_end_matches('/');
-        if pattern.is_empty() {
-            return false;
-        }
-        if normalized == pattern || normalized.starts_with(&format!("{pattern}/")) {
-            return true;
-        }
-        glob::Pattern::new(pattern)
-            .map(|pattern| pattern.matches(&normalized))
-            .unwrap_or(false)
-    })
+fn is_excluded(path: &Path, excludes: &[FileExclusion]) -> bool {
+    // Never approximate a non-Unicode filename for destructive filter decisions.
+    let Some(path) = path.to_str() else {
+        return true;
+    };
+    excludes.iter().any(|rule| rule.protects(path))
 }
 
 fn is_excluded_registry(spec: &RegSpec, excludes: &[String]) -> bool {
@@ -885,6 +927,7 @@ fn is_excluded_registry_path(hive: EditorHive, path: &str, excludes: &[String]) 
 
 fn file(pattern: &str, recurse: bool) -> FileSpec {
     FileSpec {
+        masks: None,
         pattern: pattern.to_owned(),
         recurse,
     }
@@ -1337,6 +1380,41 @@ mod tests {
     }
 
     #[test]
+    fn community_scans_only_named_files_in_approved_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().join("profiles");
+        let profile = parent.join("one");
+        let protected = profile.join("prefs");
+        fs::create_dir_all(&protected).unwrap();
+        fs::create_dir(profile.join("folder.log")).unwrap();
+        for path in [
+            parent.join("not-in-profile.log"),
+            profile.join("one.log"),
+            profile.join("two.tmp"),
+            profile.join("keep.log"),
+            protected.join("private.log"),
+            profile.join("folder.log").join("not-a-match.txt"),
+        ] {
+            fs::write(path, b"fixture").unwrap();
+        }
+        let value = format!("{}\\*|*.log;*.tmp|RECURSE", parent.display());
+        let (dir, masks, recurse) =
+            crate::core::community::rules::file_rule(&value, &|_| None).unwrap();
+        let exclusions = [
+            FileExclusion::parse(&format!("PATH|{}\\|*", protected.display()), &|_| None).unwrap(),
+            FileExclusion::parse(&format!("FILE|{}\\|keep.log", profile.display()), &|_| None)
+                .unwrap(),
+        ];
+        let mut found: Vec<_> = collect_rule_files(&dir, &masks, recurse, &exclusions)
+            .unwrap()
+            .into_iter()
+            .map(|(p, _)| p.file_name().unwrap().to_os_string())
+            .collect();
+        found.sort();
+        assert_eq!(found, ["one.log", "two.tmp"]);
+    }
+
+    #[test]
     fn exclude_mask_protects_a_file() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("keep.log"), b"k").unwrap();
@@ -1352,7 +1430,12 @@ mod tests {
             vec![file(&format!("{}\\*.log", dir.path().display()), true)],
             vec![],
         );
-        target.exclude_files = vec![dir.path().join("keep.log").display().to_string()];
+        target.exclude_files = vec![
+            FileExclusion::parse(&format!("FILE|{}|keep.log", dir.path().display()), &|_| {
+                None
+            })
+            .unwrap(),
+        ];
         let files = collect_files(&target, &target.files[0]).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(

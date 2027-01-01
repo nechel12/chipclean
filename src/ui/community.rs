@@ -121,7 +121,7 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Поддерживаются FileKey и RegKey (только HKCU/HKLM), Detect, Default, Warning и ExcludeKey. FileKey с REGEX пропускается, RegKey других веток не применяется.",
+                    "Поддерживаются маски файлов, RECURSE, исключения FILE/PATH/REG и отдельные значения HKCU/HKLM. Секции с непонятным условием или удалением каталогов и разделов пропускаются целиком.",
                 )
                 .font(font(9.0))
                 .color(TEXT_DIM),
