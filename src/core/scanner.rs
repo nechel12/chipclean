@@ -180,6 +180,25 @@ pub(crate) fn walk_category_files(
         };
 
         for root in source.resolve() {
+            let root = match std::fs::canonicalize(&root) {
+                Ok(root) if root.is_dir() || root.is_file() => root,
+                _ => {
+                    stats.errors += 1;
+                    continue;
+                }
+            };
+            if root.is_dir()
+                && (root.parent().is_none()
+                    || root
+                        .components()
+                        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+                        .count()
+                        == 0)
+            {
+                stats.errors += 1;
+                continue;
+            }
+
             let mut walker = WalkDir::new(&root)
                 .follow_links(false)
                 .follow_root_links(false);
@@ -214,6 +233,17 @@ pub(crate) fn walk_category_files(
                     }
                 };
 
+                // Resolve the path before deleting or reporting it. This blocks
+                // a junction swapped into the middle of a previously trusted
+                // root between scan and delete.
+                let canonical = match std::fs::canonicalize(entry.path()) {
+                    Ok(path) if crate::core::path_guard::is_within(&path, &root) => path,
+                    _ => {
+                        stats.errors += 1;
+                        continue;
+                    }
+                };
+
                 if days > 0 && !is_older_than(metadata.modified().ok(), days) {
                     continue;
                 }
@@ -227,7 +257,7 @@ pub(crate) fn walk_category_files(
                     continue;
                 }
 
-                visit(entry.path(), &metadata);
+                visit(&canonical, &metadata);
             }
 
             if cancel.load(Ordering::Relaxed) {

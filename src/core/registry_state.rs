@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeSet,
+    fs,
     path::PathBuf,
     sync::{
         Arc,
@@ -11,9 +12,14 @@ use std::{
 
 use crossbeam_channel::{Receiver, TryRecvError, unbounded};
 
-use super::registry::{
-    self, RegistryCategory, RegistryCategoryId, RegistryCleanEvent, RegistryFinding,
-    RegistryScanEvent,
+use crate::config;
+
+use super::{
+    registry::{
+        self, RegistryCategory, RegistryCategoryId, RegistryCleanEvent, RegistryFinding,
+        RegistryScanEvent,
+    },
+    rollback,
 };
 
 #[derive(Debug, Default)]
@@ -62,10 +68,14 @@ pub struct RegistryState {
     pub selected: BTreeSet<RegistryCategoryId>,
     pub scanned_categories: BTreeSet<RegistryCategoryId>,
     pub findings: Vec<RegistryFinding>,
+    ignored: BTreeSet<String>,
     pub scan: RegistryScanState,
     pub clean: RegistryCleanState,
     pub pending_confirmation: bool,
     pub confirm_ack: bool,
+    pub undo_status: Option<String>,
+    undo_rx: Option<Receiver<Result<(usize, usize), String>>>,
+    undo_handle: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     rx: Option<Receiver<RegistryScanEvent>>,
     handle: Option<JoinHandle<()>>,
@@ -88,10 +98,14 @@ impl RegistryState {
             selected,
             scanned_categories: BTreeSet::new(),
             findings: Vec::new(),
+            ignored: load_ignored(),
             scan: RegistryScanState::Idle,
             clean: RegistryCleanState::Idle,
             pending_confirmation: false,
             confirm_ack: false,
+            undo_status: None,
+            undo_rx: None,
+            undo_handle: None,
             cancel: Arc::new(AtomicBool::new(false)),
             rx: None,
             handle: None,
@@ -102,12 +116,14 @@ impl RegistryState {
     }
 
     pub fn start_scan(&mut self) {
-        if self.is_scanning() || self.is_cleaning() || self.selected.is_empty() {
+        if self.is_scanning() || self.is_cleaning() || self.is_undoing() || self.selected.is_empty()
+        {
             return;
         }
 
         self.findings.clear();
         self.scanned_categories = self.selected.clone();
+        self.undo_status = None;
         self.pending_confirmation = false;
         self.confirm_ack = false;
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -153,7 +169,10 @@ impl RegistryState {
     pub fn can_clean(&self) -> bool {
         !self.is_scanning()
             && !self.is_cleaning()
-            && !self.findings.is_empty()
+            && self
+                .findings
+                .iter()
+                .any(|finding| finding.selected && !finding.ignored)
             && self.selected == self.scanned_categories
             && matches!(
                 self.scan,
@@ -164,8 +183,118 @@ impl RegistryState {
             )
     }
 
+    pub fn selected_count(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|finding| finding.selected && !finding.ignored)
+            .count()
+    }
+
+    pub fn ignored_count(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|finding| finding.ignored)
+            .count()
+    }
+
+    pub fn set_all_selected(&mut self, selected: bool) {
+        for finding in &mut self.findings {
+            if !finding.ignored {
+                finding.selected = selected;
+            }
+        }
+    }
+
+    pub fn toggle_ignore(&mut self, index: usize) {
+        let Some(finding) = self.findings.get_mut(index) else {
+            return;
+        };
+        finding.ignored = !finding.ignored;
+        finding.selected = !finding.ignored;
+        let identity = finding.identity();
+        if finding.ignored {
+            self.ignored.insert(identity);
+        } else {
+            self.ignored.remove(&identity);
+        }
+        if let Err(err) = save_ignored(&self.ignored) {
+            tracing::warn!(%err, "failed to save registry ignore list");
+        }
+    }
+
+    pub fn reset_ignored(&mut self) {
+        self.ignored.clear();
+        for finding in &mut self.findings {
+            finding.ignored = false;
+            finding.selected = true;
+        }
+        if let Err(err) = save_ignored(&self.ignored) {
+            tracing::warn!(%err, "failed to save registry ignore list");
+        }
+    }
+
     pub fn is_cleaning(&self) -> bool {
         matches!(self.clean, RegistryCleanState::Cleaning { .. })
+    }
+
+    pub fn is_undoing(&self) -> bool {
+        self.undo_rx.is_some()
+    }
+
+    pub fn start_undo(&mut self) {
+        if self.is_scanning() || self.is_cleaning() || self.is_undoing() {
+            return;
+        }
+        let Some(dir) = (match &self.clean {
+            RegistryCleanState::Done { backup_dir, .. } => Some(backup_dir.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        self.undo_status = Some("Откат очистки реестра…".to_owned());
+        let (tx, rx) = unbounded();
+        self.undo_rx = Some(rx);
+        self.undo_handle = Some(
+            std::thread::Builder::new()
+                .name("chipclean-registry-undo".to_owned())
+                .spawn(move || {
+                    let result =
+                        rollback::restore_backup_directory(&dir).map_err(|err| err.to_string());
+                    let _ = tx.send(result);
+                })
+                .expect("не удалось создать поток отката реестра"),
+        );
+    }
+
+    pub fn poll_undo(&mut self) {
+        let Some(rx) = self.undo_rx.take() else {
+            return;
+        };
+        let mut terminal = false;
+        match rx.try_recv() {
+            Ok(Ok((restored, errors))) => {
+                self.undo_status = Some(format!(
+                    "Откат завершён: восстановлено файлов {restored}, ошибок {errors}."
+                ));
+                terminal = true;
+            }
+            Ok(Err(err)) => {
+                self.undo_status = Some(format!("Откат не удался: {err}"));
+                terminal = true;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.undo_status = Some("Поток отката завершился неожиданно.".to_owned());
+                terminal = true;
+            }
+        }
+        if terminal {
+            if let Some(handle) = self.undo_handle.take() {
+                let _ = handle.join();
+            }
+        } else {
+            self.undo_rx = Some(rx);
+        }
     }
 
     pub fn request_cleanup(&mut self) -> bool {
@@ -184,6 +313,9 @@ impl RegistryState {
     }
 
     pub fn start_clean(&mut self) -> Result<(), String> {
+        if self.is_undoing() {
+            return Err("Дождитесь завершения отката.".to_owned());
+        }
         if !self.can_clean() {
             return Err("Сначала завершите проверку выбранных разделов.".to_owned());
         }
@@ -193,9 +325,19 @@ impl RegistryState {
 
         self.pending_confirmation = false;
         self.confirm_ack = false;
+        self.undo_status = None;
+        let selected: Vec<_> = self
+            .findings
+            .iter()
+            .filter(|finding| finding.selected && !finding.ignored)
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            return Err("Не выбрано ни одной записи для удаления.".to_owned());
+        }
         self.clean_cancel = Arc::new(AtomicBool::new(false));
         self.clean = RegistryCleanState::Cleaning {
-            total: self.findings.len(),
+            total: selected.len(),
             done: 0,
             deleted: 0,
             errors: 0,
@@ -204,7 +346,7 @@ impl RegistryState {
             started: Instant::now(),
         };
 
-        let findings = self.findings.clone();
+        let findings = selected;
         let (tx, rx) = unbounded();
         self.clean_rx = Some(rx);
         self.clean_handle = Some(registry::spawn_clean(
@@ -246,6 +388,11 @@ impl RegistryState {
                     }
                 }
                 Ok(RegistryScanEvent::CategoryFinished { findings }) => {
+                    let mut findings = findings;
+                    for finding in &mut findings {
+                        finding.ignored = self.ignored.contains(&finding.identity());
+                        finding.selected = !finding.ignored;
+                    }
                     self.findings.extend(findings);
                     if let RegistryScanState::Scanning { done, .. } = &mut self.scan {
                         *done += 1;
@@ -390,6 +537,21 @@ impl RegistryState {
     }
 }
 
+fn load_ignored() -> BTreeSet<String> {
+    let Ok(raw) = fs::read_to_string(config::registry_ignore_path()) else {
+        return BTreeSet::new();
+    };
+    serde_json::from_str::<Vec<String>>(raw.trim_start_matches('\u{feff}'))
+        .unwrap_or_default()
+        .into_iter()
+        .collect()
+}
+
+fn save_ignored(ignored: &BTreeSet<String>) -> anyhow::Result<()> {
+    let values: Vec<&String> = ignored.iter().collect();
+    crate::core::fs_atomic::write_json_atomic(&config::registry_ignore_path(), &values)
+}
+
 impl Drop for RegistryState {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -399,6 +561,9 @@ impl Drop for RegistryState {
             let _ = handle.join();
         }
         if let Some(handle) = self.clean_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.undo_handle.take() {
             let _ = handle.join();
         }
     }

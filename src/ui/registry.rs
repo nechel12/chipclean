@@ -21,20 +21,25 @@ use crate::{
 pub fn show(ui: &mut Ui, state: &mut RegistryState) {
     common::page_header(ui, Page::Registry);
 
-    info_card(ui);
-    ui.add_space(14.0);
-    summary(ui, state);
-    ui.add_space(14.0);
-    categories(ui, state);
-    ui.add_space(14.0);
-    findings(ui, state);
+    egui::ScrollArea::vertical()
+        .id_salt("registry-page")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            info_card(ui, state.categories.len());
+            ui.add_space(14.0);
+            summary(ui, state);
+            ui.add_space(14.0);
+            categories(ui, state);
+            ui.add_space(14.0);
+            findings(ui, state);
+        });
 
     if state.pending_confirmation {
         confirmation_modal(ui.ctx(), state);
     }
 }
 
-fn info_card(ui: &mut Ui) {
+fn info_card(ui: &mut Ui, category_count: usize) {
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
@@ -63,7 +68,7 @@ fn info_card(ui: &mut Ui) {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "Проверяются только записи деинсталляции, автозагрузка и App Paths. Перед удалением создаётся .reg-бэкап; изменённые ключи можно импортировать обратно.",
+                            "Проверяются безопасные категории реестра: деинсталляция, автозагрузка, App Paths, COM/ActiveX, SharedDLLs, ассоциации, Installer, шрифты, справка и звуки. Перед удалением создаётся .reg-бэкап.",
                         )
                         .font(font(10.5))
                         .color(TEXT_MUTED),
@@ -73,7 +78,7 @@ fn info_card(ui: &mut Ui) {
                 ui.with_layout(
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
-                        widgets::badge(ui, "3 проверки", SUCCESS);
+                        widgets::badge(ui, &format!("{category_count} проверок"), SUCCESS);
                     },
                 );
             });
@@ -245,7 +250,7 @@ fn summary(ui: &mut Ui, state: &mut RegistryState) {
 
             if let Some(dir) = backup_dir {
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!("Бэкап: {}", shorten(&dir.display().to_string(), 72)))
                             .font(font(9.0))
@@ -255,7 +260,25 @@ fn summary(ui: &mut Ui, state: &mut RegistryState) {
                     if widgets::secondary_button(ui, "Открыть папку").clicked() {
                         open_dir(&dir);
                     }
+                    if matches!(state.clean, RegistryCleanState::Done { .. })
+                        && !state.is_undoing()
+                        && widgets::secondary_button(ui, "Отменить очистку").clicked()
+                    {
+                        state.start_undo();
+                    }
                 });
+            }
+            if let Some(status) = &state.undo_status {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(status)
+                        .font(font(9.0))
+                        .color(if status.contains("не удался") {
+                            ACCENT
+                        } else {
+                            TEXT_MUTED
+                        }),
+                );
             }
         });
 }
@@ -414,13 +437,13 @@ fn categories(ui: &mut Ui, state: &mut RegistryState) {
 
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Глубокий поиск путей и неверные ярлыки — следующий этап.")
+        RichText::new("32/64-битные ветки (WOW6432Node) проверяются отдельными категориями; опасные категории выключены по умолчанию.")
             .font(font(9.0))
             .color(TEXT_DIM),
     );
 }
 
-fn findings(ui: &mut Ui, state: &RegistryState) {
+fn findings(ui: &mut Ui, state: &mut RegistryState) {
     if !matches!(state.scan, RegistryScanState::Done { .. }) {
         return;
     }
@@ -448,35 +471,79 @@ fn findings(ui: &mut Ui, state: &RegistryState) {
         return;
     }
 
-    ui.label(
-        RichText::new(format!("Найденные записи · {}", state.findings.len()))
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "Найденные записи · {} · выбрано {}",
+                state.findings.len(),
+                state.selected_count()
+            ))
             .font(font_semibold(12.0))
             .color(TEXT),
-    );
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Снять все").clicked() {
+                state.set_all_selected(false);
+            }
+            if ui.small_button("Выбрать все").clicked() {
+                state.set_all_selected(true);
+            }
+            if state.ignored_count() > 0 && ui.small_button("Сбросить игнор").clicked()
+            {
+                state.reset_ignored();
+            }
+        });
+    });
     ui.add_space(6.0);
 
+    let mut selection_changes = Vec::new();
+    let mut ignore_requests = Vec::new();
     egui::ScrollArea::vertical()
         .id_salt("registry-findings")
         .max_height(300.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            for finding in &state.findings {
-                finding_row(ui, finding);
+            for (index, finding) in state.findings.iter().enumerate() {
+                let mut selected = finding.selected;
+                let ignore = finding_row(ui, finding, &mut selected);
+                if selected != finding.selected {
+                    selection_changes.push((index, selected));
+                }
+                if ignore {
+                    ignore_requests.push(index);
+                }
                 ui.add_space(6.0);
             }
         });
+    for (index, selected) in selection_changes {
+        if let Some(finding) = state.findings.get_mut(index)
+            && !finding.ignored
+        {
+            finding.selected = selected;
+        }
+    }
+    for index in ignore_requests {
+        state.toggle_ignore(index);
+    }
 }
 
-fn finding_row(ui: &mut Ui, finding: &RegistryFinding) {
+fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> bool {
     let risk = category_risk(finding.category);
+    let mut ignore_clicked = false;
+    let text_color = if finding.ignored { TEXT_DIM } else { TEXT };
 
     Frame::new()
-        .fill(SURFACE)
+        .fill(if finding.ignored { SURFACE_2 } else { SURFACE })
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::same(11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.add_enabled_ui(!finding.ignored, |ui| {
+                    if ui.checkbox(selected, "").changed() {
+                        // The caller commits the change after the immutable loop.
+                    }
+                });
                 ui.label(
                     RichText::new(category_icon(finding.category))
                         .font(FontId::new(16.0, FontFamily::Proportional))
@@ -487,7 +554,7 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding) {
                         ui.label(
                             RichText::new(&finding.title)
                                 .font(font_semibold(11.0))
-                                .color(TEXT),
+                                .color(text_color),
                         );
                         widgets::badge(
                             ui,
@@ -495,6 +562,9 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding) {
                             widgets::risk_color(risk),
                         );
                         widgets::badge(ui, finding.hive.short(), TEXT_DIM);
+                        if finding.ignored {
+                            widgets::badge(ui, "игнорируется", TEXT_DIM);
+                        }
                     });
                     ui.label(
                         RichText::new(&finding.detail)
@@ -511,12 +581,30 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding) {
                     )
                     .on_hover_text(&finding.key_display);
                 });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(if finding.ignored {
+                            "Вернуть"
+                        } else {
+                            "Игнор."
+                        })
+                        .clicked()
+                    {
+                        ignore_clicked = true;
+                    }
+                });
             });
         });
+    ignore_clicked
 }
 
 fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
-    let findings = state.findings.clone();
+    let findings: Vec<_> = state
+        .findings
+        .iter()
+        .filter(|finding| finding.selected && !finding.ignored)
+        .cloned()
+        .collect();
     let finding_categories = findings
         .iter()
         .map(|finding| finding.category)
@@ -737,14 +825,27 @@ fn category_icon(id: RegistryCategoryId) -> &'static str {
         RegistryCategoryId::Uninstall => ph::PACKAGE,
         RegistryCategoryId::Startup => ph::ROCKET_LAUNCH,
         RegistryCategoryId::AppPaths => ph::APP_WINDOW,
+        RegistryCategoryId::ComServers => ph::PUZZLE_PIECE,
+        RegistryCategoryId::SharedDlls => ph::SHARE_NETWORK,
+        RegistryCategoryId::FileAssociations => ph::FILE,
+        RegistryCategoryId::InstallerFolders => ph::PACKAGE,
+        RegistryCategoryId::Fonts => ph::TEXT_T,
+        RegistryCategoryId::HelpFiles => ph::QUESTION,
+        RegistryCategoryId::AppEvents => ph::SPEAKER_HIGH,
     }
 }
 
 fn category_risk(id: RegistryCategoryId) -> Risk {
     match id {
+        RegistryCategoryId::ComServers | RegistryCategoryId::FileAssociations => Risk::Advanced,
         RegistryCategoryId::Uninstall
         | RegistryCategoryId::Startup
-        | RegistryCategoryId::AppPaths => Risk::Caution,
+        | RegistryCategoryId::AppPaths
+        | RegistryCategoryId::SharedDlls
+        | RegistryCategoryId::InstallerFolders
+        | RegistryCategoryId::Fonts
+        | RegistryCategoryId::HelpFiles
+        | RegistryCategoryId::AppEvents => Risk::Caution,
     }
 }
 
@@ -753,6 +854,13 @@ fn category_label(id: RegistryCategoryId) -> &'static str {
         RegistryCategoryId::Uninstall => "Uninstall",
         RegistryCategoryId::Startup => "Автозагрузка",
         RegistryCategoryId::AppPaths => "App Paths",
+        RegistryCategoryId::ComServers => "COM/ActiveX",
+        RegistryCategoryId::SharedDlls => "SharedDLLs",
+        RegistryCategoryId::FileAssociations => "Ассоциации",
+        RegistryCategoryId::InstallerFolders => "Installer",
+        RegistryCategoryId::Fonts => "Шрифты",
+        RegistryCategoryId::HelpFiles => "Справка",
+        RegistryCategoryId::AppEvents => "Звуки",
     }
 }
 

@@ -8,7 +8,7 @@ use crate::{
     app::Page,
     config,
     core::{
-        uninstall::ProgramEntry,
+        uninstall::{ProgramEntry, ProgramSource},
         uninstall_state::{ProgramSort, UninstallState},
     },
     theme::*,
@@ -575,6 +575,15 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
                 .color(TEXT_MUTED),
             );
 
+            if entry.source == ProgramSource::CurrentUser {
+                ui.add_space(8.0);
+                widgets::inline_hint(
+                    ui,
+                    ph::SHIELD_CHECK,
+                    "Пользовательский деинсталлятор будет запущен с обычными правами (без elevation).",
+                    TEXT_DIM,
+                );
+            }
             if entry.quiet {
                 ui.add_space(8.0);
                 warning_box(

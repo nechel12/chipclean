@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::core::registry_editor::EditorHive;
 
@@ -216,7 +219,18 @@ fn safe_file_roots() -> Vec<String> {
 }
 
 fn env_path(name: &str) -> Option<String> {
-    std::env::var_os(name).map(|value| normalize(&value.to_string_lossy()))
+    let path = match name.to_ascii_uppercase().as_str() {
+        "WINDIR" | "SYSTEMROOT" => crate::win::paths::windows_dir(),
+        "USERPROFILE" => crate::win::paths::profile(),
+        "APPDATA" => crate::win::paths::roaming_app_data(),
+        "LOCALAPPDATA" => crate::win::paths::local_app_data(),
+        "PROGRAMDATA" => crate::win::paths::program_data(),
+        "PROGRAMFILES" | "PROGRAMW6432" => crate::win::paths::program_files(),
+        "PROGRAMFILES(X86)" => crate::win::paths::program_files_x86(),
+        "TEMP" | "TMP" => crate::win::paths::user_temp(),
+        _ => std::env::var_os(name).map(PathBuf::from),
+    }?;
+    Some(normalize(&path.to_string_lossy()))
 }
 
 fn normalize(input: &str) -> String {
@@ -289,8 +303,8 @@ pub(crate) fn expand_env(input: &str) -> String {
         let after = &after[1..];
         if let Some(end) = after.find('%') {
             let name = &after[..end];
-            if let Some(value) = std::env::var_os(name) {
-                result.push_str(&value.to_string_lossy());
+            if let Some(value) = known_env_value(name) {
+                result.push_str(&value);
             } else {
                 result.push('%');
                 result.push_str(name);
@@ -305,6 +319,23 @@ pub(crate) fn expand_env(input: &str) -> String {
     }
     result.push_str(rest);
     result
+}
+
+/// Known folders come from the shell API, not from a user-controlled
+/// environment block. This matters for an elevated process that classifies or
+/// cleans paths: a `%TEMP%` pointing at `C:\Windows` must not be trusted.
+fn known_env_value(name: &str) -> Option<String> {
+    let path = match name.to_ascii_uppercase().as_str() {
+        "LOCALAPPDATA" => crate::win::paths::local_app_data(),
+        "APPDATA" => crate::win::paths::roaming_app_data(),
+        "PROGRAMDATA" => crate::win::paths::program_data(),
+        "USERPROFILE" => crate::win::paths::profile(),
+        "WINDIR" | "SYSTEMROOT" => crate::win::paths::windows_dir(),
+        "SYSTEMDRIVE" => crate::win::paths::system_drive(),
+        "TEMP" | "TMP" => crate::win::paths::user_temp(),
+        _ => std::env::var_os(name).map(PathBuf::from),
+    }?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

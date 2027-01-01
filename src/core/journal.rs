@@ -20,6 +20,10 @@ const MAX_JOURNAL_BYTES: u64 = 10 * 1024 * 1024;
 // cannot destroy the freshly rotated archive. Single-instance rules out a
 // second process, so a process-wide lock is sufficient.
 static JOURNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// Several worker threads (cleanup, registry mutations, tweaks) keep their own
+// `Journal` handles. Serialize the actual buffer flushes so JSON lines cannot
+// interleave when more than one handle writes at the same time.
+static JOURNAL_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub struct Journal {
     writer: BufWriter<File>,
@@ -128,12 +132,18 @@ impl Journal {
     }
 
     pub fn flush(&mut self) -> Result<()> {
+        let _guard = JOURNAL_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.writer
             .flush()
             .with_context(|| format!("не удалось записать {}", self.path.display()))
     }
 
     fn write(&mut self, value: serde_json::Value) -> Result<()> {
+        let _guard = JOURNAL_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         serde_json::to_writer(&mut self.writer, &value)
             .with_context(|| format!("не удалось записать {}", self.path.display()))?;
         self.writer
@@ -231,6 +241,43 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("after_rotation"));
         assert!(!text.contains("stale"));
+    }
+
+    #[test]
+    fn concurrent_writers_keep_json_lines_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.jsonl");
+        let mut handles = Vec::new();
+
+        for worker in 0..4 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut journal = Journal::open_at(path).unwrap();
+                for index in 0..50 {
+                    journal
+                        .record(json!({
+                            "worker": worker,
+                            "index": index,
+                            "message": "x".repeat(64),
+                        }))
+                        .unwrap();
+                    journal.flush().unwrap();
+                }
+            }));
+        }
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let text = fs::read_to_string(&path).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 200);
+        for line in lines {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(value.get("worker").is_some());
+            assert!(value.get("index").is_some());
+        }
     }
 
     #[test]

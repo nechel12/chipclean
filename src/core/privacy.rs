@@ -750,7 +750,8 @@ fn clean_registry(spec: &RegSpec, excludes: &[String]) -> (u64, Vec<String>) {
     if items.is_empty() {
         return (0, Vec::new());
     }
-    if let Err(err) = registry_editor::backup_key_to(spec.hive, &spec.path, &config::backups_dir())
+    if let Err(err) =
+        registry_editor::backup_key_to(spec.hive, &spec.path, &config::backups_dir(), false)
     {
         return (0, vec![format!("{}: {err}", spec.path)]);
     }

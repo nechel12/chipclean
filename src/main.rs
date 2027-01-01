@@ -32,6 +32,16 @@ fn main() -> Result<()> {
     };
 
     if !instance.is_single() {
+        // The context-menu entry starts a second process. Hand the file to the
+        // already running instance instead of silently exiting.
+        if let Some(path) = preview_reg_argument(&args)
+            && let Err(err) = config::queue_preview(std::path::Path::new(&path))
+        {
+            win::dialog::error(
+                "ChipClean",
+                &format!("Не удалось передать файл открытому экземпляру ChipClean:\n{err}"),
+            );
+        }
         return Ok(());
     }
 
@@ -83,6 +93,14 @@ fn main() -> Result<()> {
 
 fn dev_elevation_bypass() -> bool {
     cfg!(debug_assertions) && std::env::var_os("CHIPCLEAN_SKIP_ELEVATION").is_some()
+}
+
+fn preview_reg_argument(args: &[String]) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == "--preview-reg")
+        .and_then(|position| args.get(position + 1))
+        .cloned()
+        .filter(|path| !path.is_empty())
 }
 
 fn init_logging() -> Result<tracing_appender::non_blocking::WorkerGuard> {

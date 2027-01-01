@@ -14,7 +14,10 @@ use crate::{
     config,
     core::{
         fs_atomic, reg_file,
-        registry_editor::{EditorHive, full_path, join_path, list_values, open_key},
+        registry_editor::{
+            self, EditorHive, RegistryView, full_path, join_path, list_values, open_key,
+        },
+        registry_export::{self, ExportView},
     },
 };
 
@@ -48,6 +51,15 @@ pub struct SnapshotMeta {
     pub keys: usize,
     pub values: usize,
     pub truncated: bool,
+    #[serde(default)]
+    pub incomplete: bool,
+    #[serde(default)]
+    pub errors: usize,
+    /// UTF-16 `.reg` snapshots used for restoration, one per root.
+    #[serde(default)]
+    pub backups: Vec<String>,
+    #[serde(default)]
+    pub backup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,6 +86,10 @@ struct SnapshotIndex {
 struct SnapshotData {
     entries: Vec<SnapshotKey>,
     truncated: bool,
+    #[serde(default)]
+    incomplete: bool,
+    #[serde(default)]
+    errors: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -163,11 +179,35 @@ fn snapshot_path(meta: &SnapshotMeta) -> Result<PathBuf> {
             .with_context(|| format!("не удалось проверить {}", dir.display()))?;
         let canonical_path = fs::canonicalize(&path)
             .with_context(|| format!("не удалось проверить {}", path.display()))?;
-        if !canonical_path.starts_with(&canonical_dir) {
+        if !crate::core::path_guard::is_within(&canonical_path, &canonical_dir) {
             bail!("файл снимка находится вне каталога снимков");
         }
     }
 
+    Ok(path)
+}
+
+fn snapshot_backup_path(name: &str) -> Result<PathBuf> {
+    let valid = name.starts_with("snapshot-")
+        && name.ends_with(".reg")
+        && name.len() <= 160
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    if !valid {
+        bail!("некорректное имя файла снимка");
+    }
+    let dir = config::snapshots_dir();
+    let path = dir.join(name);
+    if path.exists() {
+        let canonical_dir = fs::canonicalize(&dir)
+            .with_context(|| format!("не удалось проверить {}", dir.display()))?;
+        let canonical_path = fs::canonicalize(&path)
+            .with_context(|| format!("не удалось проверить {}", path.display()))?;
+        if !crate::core::path_guard::is_within(&canonical_path, &canonical_dir) {
+            bail!("файл снимка находится вне каталога снимков");
+        }
+    }
     Ok(path)
 }
 
@@ -186,13 +226,46 @@ pub fn create_snapshot(
         name.to_owned()
     };
 
-    let data = capture(roots, cancel)?;
+    let data = capture_native(roots, cancel)?;
     let id = format!("snapshot-{}", crate::core::unique_stamp());
     let file = format!("{id}.json");
     let dir = config::snapshots_dir();
     fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
     let path = dir.join(&file);
     fs_atomic::write_json_atomic_compact(&path, &data)?;
+
+    let mut backups = Vec::new();
+    let mut backup_error = None;
+    for (index, root) in roots.iter().enumerate() {
+        let Some(hive) = reg_file::parse_hive(&root.hive) else {
+            backup_error = Some(format!("неизвестная ветка {}", root.hive));
+            break;
+        };
+        let backup_name = format!("{id}-{index:02}.reg");
+        let backup_path = dir.join(&backup_name);
+        let result = (|| -> Result<()> {
+            let text = registry_export::export_key_text_view(
+                hive.root(),
+                hive.reg_name(),
+                root.path.trim_matches('\\'),
+                true,
+                ExportView::Native,
+            )?;
+            let encoded = registry_export::encode_reg_file(&text);
+            fs_atomic::write_bytes_atomic(&backup_path, &encoded)
+        })();
+        if let Err(err) = result {
+            backup_error = Some(err.to_string());
+            break;
+        }
+        backups.push(backup_name);
+    }
+    if backup_error.is_some() {
+        for name in &backups {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        backups.clear();
+    }
 
     let meta = SnapshotMeta {
         id,
@@ -203,12 +276,19 @@ pub fn create_snapshot(
         keys: data.entries.len(),
         values: data.entries.iter().map(|key| key.values.len()).sum(),
         truncated: data.truncated,
+        incomplete: data.incomplete,
+        errors: data.errors,
+        backups,
+        backup_error,
     };
 
     let mut index = load_index(&index_path())?;
     index.entries.push(meta.clone());
     if let Err(err) = save_index(&index) {
         let _ = fs::remove_file(&path);
+        for name in &meta.backups {
+            let _ = fs::remove_file(dir.join(name));
+        }
         return Err(err);
     }
     Ok(meta)
@@ -219,9 +299,83 @@ pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
     if path.exists() {
         fs::remove_file(&path).with_context(|| format!("не удалось удалить {}", path.display()))?;
     }
+    for name in &meta.backups {
+        let backup = snapshot_backup_path(name)?;
+        if backup.exists() {
+            fs::remove_file(&backup)
+                .with_context(|| format!("не удалось удалить {}", backup.display()))?;
+        }
+    }
     let mut index = load_index(&index_path())?;
     index.entries.retain(|entry| entry.id != meta.id);
     save_index(&index)
+}
+
+pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
+    if meta.backups.is_empty() {
+        bail!(
+            "Для этого снимка полные данные не сохранены{}",
+            meta.backup_error
+                .as_deref()
+                .map(|err| format!(": {err}"))
+                .unwrap_or_default()
+        );
+    }
+    if meta.backups.len() != meta.roots.len() {
+        bail!("Снимок неполный: число .reg-копий не совпадает с числом разделов");
+    }
+
+    let previous = registry_editor::current_view();
+    registry_editor::set_view(RegistryView::Native);
+    let result = (|| {
+        let backups_root = config::backups_dir();
+        fs::create_dir_all(&backups_root)
+            .with_context(|| format!("не удалось создать {}", backups_root.display()))?;
+        let mut restored = 0_usize;
+        let mut errors = 0_usize;
+
+        for (root, name) in meta.roots.iter().zip(&meta.backups) {
+            let Some(hive) = reg_file::parse_hive(&root.hive) else {
+                errors += 1;
+                continue;
+            };
+            let path = match snapshot_backup_path(name) {
+                Ok(path) => path,
+                Err(err) => {
+                    tracing::warn!(%err, "invalid snapshot backup");
+                    errors += 1;
+                    continue;
+                }
+            };
+            if registry_editor::open_key(hive, &root.path).is_ok()
+                && registry_editor::backup_key_to_view(
+                    hive,
+                    &root.path,
+                    &backups_root,
+                    true,
+                    RegistryView::Native,
+                )
+                .is_err()
+            {
+                errors += 1;
+                continue;
+            }
+            match registry_editor::import_reg_file_checked(&path, None) {
+                Ok(()) => restored += 1,
+                Err(err) => {
+                    tracing::warn!(%err, path = %path.display(), "failed to restore snapshot root");
+                    errors += 1;
+                }
+            }
+        }
+
+        if restored == 0 && errors > 0 {
+            bail!("Не удалось восстановить ни одного раздела из снимка");
+        }
+        Ok((restored, errors))
+    })();
+    registry_editor::set_view(previous);
+    result
 }
 
 pub fn compare(meta: &SnapshotMeta, cancel: &AtomicBool) -> Result<SnapshotDiff> {
@@ -230,13 +384,14 @@ pub fn compare(meta: &SnapshotMeta, cancel: &AtomicBool) -> Result<SnapshotDiff>
         fs::read(&path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
     let before: SnapshotData = serde_json::from_slice(&raw)
         .with_context(|| format!("не удалось разобрать {}", path.display()))?;
-    let after_data = capture(&meta.roots, cancel)?;
+    let after_data = capture_native(&meta.roots, cancel)?;
     let after_truncated = after_data.truncated;
+    let incomplete = meta.incomplete || before.incomplete || after_data.incomplete;
 
     let before = key_map(before.entries);
     let after = key_map(after_data.entries);
     let mut diff = SnapshotDiff {
-        truncated: meta.truncated || after_truncated,
+        truncated: meta.truncated || after_truncated || incomplete,
         ..SnapshotDiff::default()
     };
 
@@ -301,10 +456,19 @@ pub fn compare(meta: &SnapshotMeta, cancel: &AtomicBool) -> Result<SnapshotDiff>
     Ok(diff)
 }
 
+fn capture_native(roots: &[SnapshotRoot], cancel: &AtomicBool) -> Result<SnapshotData> {
+    let previous = registry_editor::current_view();
+    registry_editor::set_view(RegistryView::Native);
+    let result = capture(roots, cancel);
+    registry_editor::set_view(previous);
+    result
+}
+
 fn capture(roots: &[SnapshotRoot], cancel: &AtomicBool) -> Result<SnapshotData> {
     let mut entries = Vec::new();
     let mut total = 0_usize;
     let mut truncated = false;
+    let mut errors = 0_usize;
 
     for root in roots {
         let hive = parse_hive(&root.hive)?;
@@ -320,22 +484,27 @@ fn capture(roots: &[SnapshotRoot], cancel: &AtomicBool) -> Result<SnapshotData> 
                 break;
             }
             let Ok(key) = open_key(hive, &path) else {
+                errors += 1;
                 continue;
             };
             let mut values = Vec::new();
-            if let Ok(rows) = list_values(hive, &path) {
-                for row in rows {
-                    let Ok(value) = key.get_value(&row.name) else {
-                        continue;
-                    };
-                    values.push(SnapshotValue {
-                        name: row.name,
-                        ty: row.ty,
-                        hash: hash_bytes(row.ty, value.as_ref()),
-                        size: value.len(),
-                        preview: row.preview,
-                    });
+            match list_values(hive, &path) {
+                Ok(rows) => {
+                    for row in rows {
+                        let Ok(value) = key.get_value(&row.name) else {
+                            errors += 1;
+                            continue;
+                        };
+                        values.push(SnapshotValue {
+                            name: row.name,
+                            ty: row.ty,
+                            hash: hash_bytes(row.ty, value.as_ref()),
+                            size: value.len(),
+                            preview: row.preview,
+                        });
+                    }
                 }
+                Err(_) => errors += 1,
             }
             values.sort_by(|left, right| left.name.cmp(&right.name));
             entries.push(SnapshotKey {
@@ -344,10 +513,13 @@ fn capture(roots: &[SnapshotRoot], cancel: &AtomicBool) -> Result<SnapshotData> 
             });
             total += 1;
 
-            if let Ok(keys) = key.keys() {
-                for child in keys {
-                    queue.push_back(join_path(&path, &child));
+            match key.keys() {
+                Ok(keys) => {
+                    for child in keys {
+                        queue.push_back(join_path(&path, &child));
+                    }
                 }
+                Err(_) => errors += 1,
             }
         }
         if truncated {
@@ -357,7 +529,12 @@ fn capture(roots: &[SnapshotRoot], cancel: &AtomicBool) -> Result<SnapshotData> 
 
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     entries.dedup_by(|left, right| left.path == right.path);
-    Ok(SnapshotData { entries, truncated })
+    Ok(SnapshotData {
+        entries,
+        truncated,
+        incomplete: errors > 0,
+        errors,
+    })
 }
 
 fn key_map(entries: Vec<SnapshotKey>) -> HashMap<String, BTreeMap<String, SnapshotValue>> {
@@ -459,6 +636,10 @@ mod tests {
             keys: 0,
             values: 0,
             truncated: false,
+            incomplete: false,
+            errors: 0,
+            backups: Vec::new(),
+            backup_error: None,
         }
     }
 
@@ -482,6 +663,49 @@ mod tests {
                 "должно быть отклонено: id={id:?}, file={file:?}"
             );
         }
+    }
+
+    #[test]
+    fn restores_values_from_a_snapshot() {
+        let _guard = crate::core::registry_test_guard();
+        use windows_registry::CURRENT_USER;
+
+        let unique = format!(
+            "ChipCleanSnapshotRestore-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let path = format!(r"Software\{unique}");
+        let key = CURRENT_USER.create(&path).unwrap();
+        key.set_string("Value", "before").unwrap();
+        drop(key);
+
+        let root = SnapshotRoot {
+            hive: "HKCU".to_owned(),
+            path: path.clone(),
+            label: "test".to_owned(),
+        };
+        let meta = create_snapshot(
+            "restore-test",
+            std::slice::from_ref(&root),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!meta.backups.is_empty());
+
+        let key = CURRENT_USER.options().read().write().open(&path).unwrap();
+        key.set_string("Value", "after").unwrap();
+        drop(key);
+
+        let (restored, errors) = restore_snapshot(&meta).unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(errors, 0);
+        let key = CURRENT_USER.open(&path).unwrap();
+        assert_eq!(key.get_string("Value").unwrap(), "before");
+        drop(key);
+
+        delete_snapshot(&meta).unwrap();
+        let _ = CURRENT_USER.remove_tree(&path);
     }
 
     #[test]

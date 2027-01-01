@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use crossbeam_channel::Sender;
 use egui_phosphor::regular as ph;
@@ -24,6 +24,13 @@ pub enum RegistryCategoryId {
     Uninstall,
     Startup,
     AppPaths,
+    ComServers,
+    SharedDlls,
+    FileAssociations,
+    InstallerFolders,
+    Fonts,
+    HelpFiles,
+    AppEvents,
 }
 
 impl RegistryCategoryId {
@@ -32,6 +39,13 @@ impl RegistryCategoryId {
             Self::Uninstall => "registry_uninstall",
             Self::Startup => "registry_startup",
             Self::AppPaths => "registry_app_paths",
+            Self::ComServers => "registry_com_servers",
+            Self::SharedDlls => "registry_shared_dlls",
+            Self::FileAssociations => "registry_file_associations",
+            Self::InstallerFolders => "registry_installer_folders",
+            Self::Fonts => "registry_fonts",
+            Self::HelpFiles => "registry_help_files",
+            Self::AppEvents => "registry_app_events",
         }
     }
 }
@@ -71,6 +85,62 @@ pub fn catalog() -> Vec<RegistryCategory> {
             icon: ph::APP_WINDOW,
             risk: Risk::Caution,
             default_enabled: true,
+        },
+        RegistryCategory {
+            id: RegistryCategoryId::ComServers,
+            title: "Неверные COM/ActiveX",
+            summary: "CLSID с отсутствующим InprocServer32/LocalServer32",
+            icon: ph::PLUG,
+            risk: Risk::Advanced,
+            default_enabled: false,
+        },
+        RegistryCategory {
+            id: RegistryCategoryId::SharedDlls,
+            title: "SharedDLLs",
+            summary: "Счётчики ссылок на отсутствующие DLL",
+            icon: ph::SHARE_NETWORK,
+            risk: Risk::Caution,
+            default_enabled: true,
+        },
+        RegistryCategory {
+            id: RegistryCategoryId::FileAssociations,
+            title: "Ассоциации файлов",
+            summary: "Команды открытия с отсутствующим exe",
+            icon: ph::FILE,
+            risk: Risk::Advanced,
+            default_enabled: false,
+        },
+        RegistryCategory {
+            id: RegistryCategoryId::InstallerFolders,
+            title: "Installer/MUI",
+            summary: "Записи Installer Folders с отсутствующими путями",
+            icon: ph::PACKAGE,
+            risk: Risk::Caution,
+            default_enabled: false,
+        },
+        RegistryCategory {
+            id: RegistryCategoryId::Fonts,
+            title: "Шрифты",
+            summary: "Записи шрифтов с отсутствующим файлом",
+            icon: ph::TEXT_T,
+            risk: Risk::Caution,
+            default_enabled: false,
+        },
+        RegistryCategory {
+            id: RegistryCategoryId::HelpFiles,
+            title: "Файлы справки",
+            summary: "Ссылки на отсутствующие .hlp/.chm",
+            icon: ph::QUESTION,
+            risk: Risk::Caution,
+            default_enabled: false,
+        },
+        RegistryCategory {
+            id: RegistryCategoryId::AppEvents,
+            title: "Звуковые события",
+            summary: "Схемы звуков с отсутствующими .wav",
+            icon: ph::SPEAKER_HIGH,
+            risk: Risk::Caution,
+            default_enabled: false,
         },
     ]
 }
@@ -117,6 +187,20 @@ pub enum RegistryAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct FindingRecheck {
+    pub executable: PathBuf,
+    /// Registry value to read again immediately before deletion.
+    pub value_name: String,
+    /// The command/data that was observed during the scan.
+    pub expected: String,
+    /// SharedDLLs and similar reference counts are DWORD, not strings.
+    pub expected_dword: Option<u32>,
+    /// Installer Folders store directory paths; `file_is_missing` treats any
+    /// existing directory as missing, so use an existence check instead.
+    pub is_directory: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct RegistryFinding {
     pub category: RegistryCategoryId,
     pub hive: RegistryHive,
@@ -124,6 +208,23 @@ pub struct RegistryFinding {
     pub detail: String,
     pub key_display: String,
     pub action: RegistryAction,
+    /// A scan is only a snapshot. Re-check the executable and the command right
+    /// before deleting so a program reinstalled in the meantime is not damaged.
+    pub recheck: Option<FindingRecheck>,
+    pub selected: bool,
+    pub ignored: bool,
+}
+
+impl RegistryFinding {
+    pub fn identity(&self) -> String {
+        format!(
+            "{}\\{}\\{}\\{}",
+            self.category.key(),
+            self.hive.short(),
+            self.key_display.to_ascii_lowercase(),
+            self.value_name().unwrap_or("").to_ascii_lowercase()
+        )
+    }
 }
 
 impl RegistryFinding {
@@ -218,6 +319,13 @@ fn scan_category(id: RegistryCategoryId, cancel: &AtomicBool) -> Result<Vec<Regi
         RegistryCategoryId::Uninstall => Ok(scan_uninstall(cancel)),
         RegistryCategoryId::Startup => Ok(scan_startup(cancel)),
         RegistryCategoryId::AppPaths => Ok(scan_app_paths(cancel)),
+        RegistryCategoryId::ComServers => Ok(scan_com_servers(cancel)),
+        RegistryCategoryId::SharedDlls => Ok(scan_shared_dlls(cancel)),
+        RegistryCategoryId::FileAssociations => Ok(scan_file_associations(cancel)),
+        RegistryCategoryId::InstallerFolders => Ok(scan_installer_folders(cancel)),
+        RegistryCategoryId::Fonts => Ok(scan_fonts(cancel)),
+        RegistryCategoryId::HelpFiles => Ok(scan_help_files(cancel)),
+        RegistryCategoryId::AppEvents => Ok(scan_app_events(cancel)),
     }
 }
 
@@ -316,8 +424,17 @@ fn scan_startup(cancel: &AtomicBool) -> Vec<RegistryFinding> {
                 key_display: format!("{}\\{}", hive.short(), key_path),
                 action: RegistryAction::DeleteValue {
                     key_path: (*key_path).to_owned(),
-                    value_name: name,
+                    value_name: name.clone(),
                 },
+                recheck: Some(FindingRecheck {
+                    executable: executable.clone(),
+                    value_name: name,
+                    expected: command,
+                    expected_dword: None,
+                    is_directory: false,
+                }),
+                selected: true,
+                ignored: false,
             });
         }
     }
@@ -354,7 +471,10 @@ fn scan_uninstall(cancel: &AtomicBool) -> Vec<RegistryFinding> {
             if display_name.trim().is_empty() {
                 continue;
             }
-            if subkey.get_u32("SystemComponent").unwrap_or(0) == 1 {
+            if is_one(&subkey, "SystemComponent") {
+                continue;
+            }
+            if is_one(&subkey, "NoRemove") {
                 continue;
             }
             if subkey.get_string("ParentKeyName").is_ok() {
@@ -370,22 +490,44 @@ fn scan_uninstall(cancel: &AtomicBool) -> Vec<RegistryFinding> {
                 }
             }
 
-            let command = subkey
-                .get_string("UninstallString")
-                .ok()
-                .or_else(|| subkey.get_string("QuietUninstallString").ok());
-            let Some(command) = command else {
-                continue;
-            };
-            if command.to_ascii_lowercase().contains("windowsapps") {
+            let mut candidates = Vec::new();
+            if let Ok(command) = subkey.get_string("UninstallString") {
+                candidates.push(("UninstallString", command));
+            }
+            if let Ok(command) = subkey.get_string("QuietUninstallString") {
+                candidates.push(("QuietUninstallString", command));
+            }
+
+            let mut observed = None;
+            let mut executable_exists = false;
+            for (value_name, command) in candidates {
+                if command.to_ascii_lowercase().contains("windowsapps") {
+                    continue;
+                }
+                let Some(executable) = executable_path(&command) else {
+                    continue;
+                };
+                if !file_is_missing(&executable) {
+                    executable_exists = true;
+                    break;
+                }
+                if observed.is_none() {
+                    observed = Some((value_name, command, executable));
+                }
+            }
+            if executable_exists {
                 continue;
             }
-            let Some(executable) = executable_path(&command) else {
-                continue;
-            };
-            if !file_is_missing(&executable) {
+
+            // An existing install directory or display icon is evidence that
+            // the program is still installed even if its uninstaller was moved.
+            if has_existing_install_evidence(&subkey) {
                 continue;
             }
+
+            let Some((uninstall_value, command, executable)) = observed else {
+                continue;
+            };
 
             findings.push(RegistryFinding {
                 category: RegistryCategoryId::Uninstall,
@@ -397,6 +539,15 @@ fn scan_uninstall(cancel: &AtomicBool) -> Vec<RegistryFinding> {
                     parent_path: (*parent_path).to_owned(),
                     subkey_name,
                 },
+                recheck: Some(FindingRecheck {
+                    executable: executable.clone(),
+                    value_name: uninstall_value.to_owned(),
+                    expected: command,
+                    expected_dword: None,
+                    is_directory: false,
+                }),
+                selected: true,
+                ignored: false,
             });
         }
     }
@@ -447,10 +598,497 @@ fn scan_app_paths(cancel: &AtomicBool) -> Vec<RegistryFinding> {
                     parent_path: (*parent_path).to_owned(),
                     subkey_name,
                 },
+                recheck: Some(FindingRecheck {
+                    executable: executable.clone(),
+                    value_name: String::new(),
+                    expected: default_value,
+                    expected_dword: None,
+                    is_directory: false,
+                }),
+                selected: true,
+                ignored: false,
             });
         }
     }
 
+    findings
+}
+
+const COM_CLSID_KEYS: &[(RegistryHive, &str)] = &[
+    (RegistryHive::LocalMachine, r"SOFTWARE\Classes\CLSID"),
+    (
+        RegistryHive::LocalMachine,
+        r"SOFTWARE\WOW6432Node\Classes\CLSID",
+    ),
+    (RegistryHive::CurrentUser, r"Software\Classes\CLSID"),
+    (
+        RegistryHive::CurrentUser,
+        r"Software\Classes\WOW6432Node\CLSID",
+    ),
+];
+
+const SHARED_DLL_KEYS: &[(RegistryHive, &str)] = &[
+    (
+        RegistryHive::LocalMachine,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\SharedDLLs",
+    ),
+    (
+        RegistryHive::LocalMachine,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\SharedDLLs",
+    ),
+];
+
+const CLASS_KEYS: &[(RegistryHive, &str)] = &[
+    (RegistryHive::LocalMachine, r"SOFTWARE\Classes"),
+    (RegistryHive::LocalMachine, r"SOFTWARE\WOW6432Node\Classes"),
+    (RegistryHive::CurrentUser, r"Software\Classes"),
+    (RegistryHive::CurrentUser, r"Software\Classes\WOW6432Node"),
+];
+
+const INSTALLER_FOLDER_KEYS: &[(RegistryHive, &str)] = &[
+    (
+        RegistryHive::LocalMachine,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\Folders",
+    ),
+    (
+        RegistryHive::LocalMachine,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Installer\Folders",
+    ),
+];
+
+const HELP_KEYS: &[(RegistryHive, &str)] = &[
+    (
+        RegistryHive::LocalMachine,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Help",
+    ),
+    (
+        RegistryHive::LocalMachine,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Help",
+    ),
+    (
+        RegistryHive::CurrentUser,
+        r"Software\Microsoft\Windows\CurrentVersion\Help",
+    ),
+];
+
+#[allow(clippy::too_many_arguments)]
+fn value_finding(
+    category: RegistryCategoryId,
+    hive: RegistryHive,
+    key_path: &str,
+    value_name: &str,
+    executable: PathBuf,
+    expected: String,
+    expected_dword: Option<u32>,
+    is_directory: bool,
+    title: String,
+    detail: String,
+) -> RegistryFinding {
+    RegistryFinding {
+        category,
+        hive,
+        title,
+        detail,
+        key_display: format!(
+            "{}\\{}\\{}",
+            hive.short(),
+            key_path,
+            if value_name.is_empty() {
+                "(По умолчанию)".to_owned()
+            } else {
+                value_name.to_owned()
+            }
+        ),
+        action: RegistryAction::DeleteValue {
+            key_path: key_path.to_owned(),
+            value_name: value_name.to_owned(),
+        },
+        recheck: Some(FindingRecheck {
+            executable,
+            value_name: value_name.to_owned(),
+            expected,
+            expected_dword,
+            is_directory,
+        }),
+        selected: true,
+        ignored: false,
+    }
+}
+
+fn scan_com_servers(cancel: &AtomicBool) -> Vec<RegistryFinding> {
+    let mut findings = Vec::new();
+    for (hive, class_path) in COM_CLSID_KEYS {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(parent) = hive.root().open(*class_path) else {
+            continue;
+        };
+        let Ok(classes) = parent.keys() else {
+            continue;
+        };
+        for clsid in classes {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(clsid_key) = parent.open(&clsid) else {
+                continue;
+            };
+            for server in ["InprocServer32", "LocalServer32", "InprocHandler32"] {
+                let Ok(server_key) = clsid_key.open(server) else {
+                    continue;
+                };
+                let Ok(command) = server_key.get_string("") else {
+                    continue;
+                };
+                if command.trim().is_empty() {
+                    continue;
+                }
+                let Some(executable) = executable_path(&command) else {
+                    continue;
+                };
+                if !file_is_missing(&executable) {
+                    continue;
+                }
+                let parent_path = format!("{class_path}\\{clsid}");
+                findings.push(RegistryFinding {
+                    category: RegistryCategoryId::ComServers,
+                    hive: *hive,
+                    title: format!("{clsid}\\{server}"),
+                    detail: format!("Не найден COM-сервер: {}", executable.display()),
+                    key_display: format!("{}\\{parent_path}\\{server}", hive.short()),
+                    action: RegistryAction::DeleteKey {
+                        parent_path,
+                        subkey_name: server.to_owned(),
+                    },
+                    recheck: Some(FindingRecheck {
+                        executable,
+                        value_name: String::new(),
+                        expected: command,
+                        expected_dword: None,
+                        is_directory: false,
+                    }),
+                    selected: true,
+                    ignored: false,
+                });
+            }
+        }
+    }
+    findings
+}
+
+fn scan_shared_dlls(cancel: &AtomicBool) -> Vec<RegistryFinding> {
+    let mut findings = Vec::new();
+    for (hive, key_path) in SHARED_DLL_KEYS {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(key) = hive.root().open(*key_path) else {
+            continue;
+        };
+        let Ok(values) = key.values() else {
+            continue;
+        };
+        for (name, _) in values {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(count) = key.get_u32(&name) else {
+                continue;
+            };
+            let expanded = expand_env(&name);
+            let path = PathBuf::from(&expanded);
+            if !path.is_absolute() || !file_is_missing(&path) {
+                continue;
+            }
+            findings.push(value_finding(
+                RegistryCategoryId::SharedDlls,
+                *hive,
+                key_path,
+                &name,
+                path.clone(),
+                String::new(),
+                Some(count),
+                false,
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or(expanded),
+                format!("Не найден файл: {}", path.display()),
+            ));
+        }
+    }
+    findings
+}
+
+fn scan_file_associations(cancel: &AtomicBool) -> Vec<RegistryFinding> {
+    let mut findings = Vec::new();
+    for (hive, classes_path) in CLASS_KEYS {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(classes) = hive.root().open(*classes_path) else {
+            continue;
+        };
+        let Ok(extensions) = classes.keys() else {
+            continue;
+        };
+        for extension in extensions {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if !extension.starts_with('.') {
+                continue;
+            }
+            let Ok(extension_key) = classes.open(&extension) else {
+                continue;
+            };
+            let Ok(prog_id) = extension_key.get_string("") else {
+                continue;
+            };
+            let prog_id = prog_id.trim();
+            if prog_id.is_empty() || prog_id.starts_with('?') {
+                continue;
+            }
+            let command_path = format!("{prog_id}\\shell\\open\\command");
+            let Ok(command_key) = classes.open(&command_path) else {
+                continue;
+            };
+            let Ok(command) = command_key.get_string("") else {
+                continue;
+            };
+            let Some(executable) = executable_path(&command) else {
+                continue;
+            };
+            if !file_is_missing(&executable) {
+                continue;
+            }
+            findings.push(value_finding(
+                RegistryCategoryId::FileAssociations,
+                *hive,
+                &command_path,
+                "",
+                executable.clone(),
+                command,
+                None,
+                false,
+                extension.clone(),
+                format!("Не найден обработчик: {}", executable.display()),
+            ));
+        }
+    }
+    findings
+}
+
+fn scan_installer_folders(cancel: &AtomicBool) -> Vec<RegistryFinding> {
+    let mut findings = Vec::new();
+    for (hive, key_path) in INSTALLER_FOLDER_KEYS {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(key) = hive.root().open(*key_path) else {
+            continue;
+        };
+        let Ok(values) = key.values() else {
+            continue;
+        };
+        for (name, _) in values {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let expanded = expand_env(&name);
+            let path = PathBuf::from(&expanded);
+            if !path.is_absolute() || !path_is_missing(&path) {
+                continue;
+            }
+            let expected = key.get_string(&name).unwrap_or_default();
+            findings.push(value_finding(
+                RegistryCategoryId::InstallerFolders,
+                *hive,
+                key_path,
+                &name,
+                path.clone(),
+                expected,
+                None,
+                true,
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or(expanded),
+                format!("Не найден путь: {}", path.display()),
+            ));
+        }
+    }
+    findings
+}
+
+fn scan_fonts(cancel: &AtomicBool) -> Vec<RegistryFinding> {
+    let mut findings = Vec::new();
+    let Some(windows) = crate::win::paths::windows_dir() else {
+        return findings;
+    };
+    let font_dir = windows.join("Fonts");
+    let keys = [
+        (
+            RegistryHive::LocalMachine,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts",
+        ),
+        (
+            RegistryHive::CurrentUser,
+            r"Software\Microsoft\Windows NT\CurrentVersion\Fonts",
+        ),
+    ];
+    for (hive, key_path) in keys {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(key) = hive.root().open(key_path) else {
+            continue;
+        };
+        let Ok(values) = key.values() else {
+            continue;
+        };
+        for (name, _) in values {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(value) = key.get_string(&name) else {
+                continue;
+            };
+            let value = value.trim();
+            let lower = value.to_ascii_lowercase();
+            if value.is_empty()
+                || !(lower.ends_with(".ttf")
+                    || lower.ends_with(".otf")
+                    || lower.ends_with(".ttc")
+                    || lower.ends_with(".fon")
+                    || lower.ends_with(".fot"))
+            {
+                continue;
+            }
+            let expanded = expand_env(value);
+            let path = if Path::new(&expanded).is_absolute() {
+                PathBuf::from(expanded)
+            } else {
+                font_dir.join(expanded)
+            };
+            if !file_is_missing(&path) {
+                continue;
+            }
+            findings.push(value_finding(
+                RegistryCategoryId::Fonts,
+                hive,
+                key_path,
+                &name,
+                path.clone(),
+                value.to_owned(),
+                None,
+                false,
+                name.clone(),
+                format!("Не найден файл шрифта: {}", path.display()),
+            ));
+        }
+    }
+    findings
+}
+
+fn scan_help_files(cancel: &AtomicBool) -> Vec<RegistryFinding> {
+    let mut findings = Vec::new();
+    for (hive, key_path) in HELP_KEYS {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(key) = hive.root().open(*key_path) else {
+            continue;
+        };
+        let Ok(values) = key.values() else {
+            continue;
+        };
+        for (name, _) in values {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(value) = key.get_string(&name) else {
+                continue;
+            };
+            let value = value.trim();
+            let lower = value.to_ascii_lowercase();
+            if value.is_empty()
+                || !(Path::new(value).is_absolute()
+                    || lower.ends_with(".hlp")
+                    || lower.ends_with(".chm"))
+            {
+                continue;
+            }
+            let path = PathBuf::from(expand_env(value));
+            if !path.is_absolute() || !file_is_missing(&path) {
+                continue;
+            }
+            findings.push(value_finding(
+                RegistryCategoryId::HelpFiles,
+                *hive,
+                key_path,
+                &name,
+                path.clone(),
+                value.to_owned(),
+                None,
+                false,
+                name.clone(),
+                format!("Не найден файл справки: {}", path.display()),
+            ));
+        }
+    }
+    findings
+}
+
+fn scan_app_events(cancel: &AtomicBool) -> Vec<RegistryFinding> {
+    let mut findings = Vec::new();
+    let root_path = r"AppEvents\Schemes\Apps";
+    if RegistryHive::CurrentUser.root().open(root_path).is_err() {
+        return findings;
+    }
+    let mut queue = std::collections::VecDeque::from([root_path.to_owned()]);
+    let mut visited = 0_usize;
+
+    while let Some(path) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) || visited >= 10_000 {
+            break;
+        }
+        visited += 1;
+        let Ok(key) = RegistryHive::CurrentUser.root().open(&path) else {
+            continue;
+        };
+        if let Ok(values) = key.values() {
+            for (name, _) in values {
+                let Ok(value) = key.get_string(&name) else {
+                    continue;
+                };
+                let value = value.trim();
+                if !value.to_ascii_lowercase().ends_with(".wav") {
+                    continue;
+                }
+                let file = PathBuf::from(expand_env(value));
+                if !file.is_absolute() || !file_is_missing(&file) {
+                    continue;
+                }
+                findings.push(value_finding(
+                    RegistryCategoryId::AppEvents,
+                    RegistryHive::CurrentUser,
+                    &path,
+                    &name,
+                    file.clone(),
+                    value.to_owned(),
+                    None,
+                    false,
+                    name.clone(),
+                    format!("Не найден звуковой файл: {}", file.display()),
+                ));
+            }
+        }
+        if let Ok(keys) = key.keys() {
+            for child in keys {
+                queue.push_back(join_path(&path, &child));
+            }
+        }
+    }
     findings
 }
 
@@ -461,15 +1099,20 @@ fn executable_path(command: &str) -> Option<PathBuf> {
     }
 
     let raw = if let Some(rest) = command.strip_prefix('"') {
-        rest.split('"').next().unwrap_or_default()
+        rest.split('"').next().unwrap_or_default().to_owned()
     } else {
-        command.split_whitespace().next().unwrap_or_default()
+        let first = command.split_whitespace().next().unwrap_or_default();
+        if Path::new(first).extension().is_some() {
+            first.to_owned()
+        } else {
+            unquoted_executable(command)?.to_owned()
+        }
     };
     if raw.is_empty() {
         return None;
     }
 
-    let expanded = expand_env(raw);
+    let expanded = expand_env(&raw);
     let expanded = expanded.strip_prefix(r"\\?\").unwrap_or(&expanded);
     let path = PathBuf::from(expanded);
 
@@ -488,12 +1131,74 @@ fn executable_path(command: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Unquoted paths with spaces are common in `UninstallString`. Find the first
+/// executable-looking token instead of blindly taking the first word.
+fn unquoted_executable(command: &str) -> Option<&str> {
+    let lower = command.to_ascii_lowercase();
+    let mut best = None;
+    for extension in [".exe", ".com", ".bat", ".cmd"] {
+        if let Some(position) = lower.find(extension) {
+            let end = position + extension.len();
+            best = Some(best.map_or(end, |current: usize| current.min(end)));
+        }
+    }
+    let end = best?;
+    let candidate = command[..end].trim();
+    (!candidate.is_empty()).then_some(candidate)
+}
+
+fn is_one(key: &Key, name: &str) -> bool {
+    key.get_u32(name).ok() == Some(1)
+        || key
+            .get_string(name)
+            .ok()
+            .is_some_and(|value| value.trim() == "1")
+}
+
+fn has_existing_install_evidence(key: &Key) -> bool {
+    if let Ok(location) = key.get_string("InstallLocation") {
+        let location = expand_env(location.trim().trim_matches('"').trim());
+        if !location.is_empty() && Path::new(&location).is_dir() {
+            return true;
+        }
+    }
+
+    if let Ok(icon) = key.get_string("DisplayIcon") {
+        let icon = icon.trim();
+        let icon = icon.strip_prefix('"').unwrap_or(icon);
+        let icon = icon.split(',').next().unwrap_or(icon).trim();
+        let icon = expand_env(icon.trim_matches('"').trim());
+        if !icon.is_empty() && Path::new(&icon).is_file() {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn path_is_missing(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 fn file_is_missing(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(metadata) => !metadata.is_file(),
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => false,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
+    }
+}
+
+fn join_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}\\{name}")
     }
 }
 
@@ -725,7 +1430,8 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
             exported.len() + 1,
             sanitize_filename(&key_path)
         );
-        let path = export_key_to(hive, &key_path, &dir, filename)?;
+        let recurse = matches!(finding.action, RegistryAction::DeleteKey { .. });
+        let path = export_key_to(hive, &key_path, &dir, filename, recurse)?;
         exported.insert(full, path);
     }
 
@@ -749,7 +1455,7 @@ pub(crate) fn export_registry_key(
         sanitize_filename(tag),
         sanitize_filename(key_path)
     );
-    export_key_to(hive, key_path, &dir, filename)
+    export_key_to(hive, key_path, &dir, filename, true)
 }
 
 fn export_key_to(
@@ -757,18 +1463,26 @@ fn export_key_to(
     key_path: &str,
     dir: &Path,
     filename: String,
+    recurse: bool,
 ) -> Result<PathBuf> {
     let full = format!("{}\\{}", hive.reg_name(), key_path);
     let path = dir.join(filename);
-    let text =
-        crate::core::registry_export::export_key_text(hive.root(), hive.reg_name(), key_path)
-            .with_context(|| format!("не удалось сформировать экспорт для {full}"))?;
-    fs::write(&path, text)
+    let text = crate::core::registry_export::export_key_text(
+        hive.root(),
+        hive.reg_name(),
+        key_path,
+        recurse,
+    )
+    .with_context(|| format!("не удалось сформировать экспорт для {full}"))?;
+    let encoded = crate::core::registry_export::encode_reg_file(&text);
+    crate::core::fs_atomic::write_bytes_atomic(&path, &encoded)
         .with_context(|| format!("не удалось записать экспорт в {}", path.display()))?;
     Ok(path)
 }
 
 fn delete_finding(finding: &RegistryFinding) -> Result<()> {
+    verify_finding(finding)?;
+
     match &finding.action {
         RegistryAction::DeleteValue {
             key_path,
@@ -800,6 +1514,104 @@ fn delete_finding(finding: &RegistryFinding) -> Result<()> {
             parent
                 .remove_tree(subkey_name)
                 .map_err(|err| anyhow!("не удалось удалить ключ: {err}"))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_finding(finding: &RegistryFinding) -> Result<()> {
+    let Some(recheck) = &finding.recheck else {
+        return Ok(());
+    };
+
+    let still_missing = if recheck.is_directory {
+        path_is_missing(&recheck.executable)
+    } else {
+        file_is_missing(&recheck.executable)
+    };
+    if !still_missing {
+        bail!(
+            "{}: файл или каталог снова существует; запись не удалена",
+            recheck.executable.display()
+        );
+    }
+
+    if finding.category == RegistryCategoryId::Uninstall
+        && let RegistryAction::DeleteKey {
+            parent_path,
+            subkey_name,
+        } = &finding.action
+        && let Ok(parent) = finding.hive.root().open(parent_path)
+        && let Ok(key) = parent.open(subkey_name)
+    {
+        if has_existing_install_evidence(&key) {
+            bail!(
+                "{}: появились признаки установленной программы; удаление отменено",
+                finding.key_display
+            );
+        }
+        for name in ["UninstallString", "QuietUninstallString"] {
+            if let Ok(command) = key.get_string(name)
+                && let Some(executable) = executable_path(&command)
+                && !file_is_missing(&executable)
+            {
+                bail!(
+                    "{}: деинсталлятор снова доступен ({}); удаление отменено",
+                    finding.key_display,
+                    executable.display()
+                );
+            }
+        }
+    }
+
+    let key_for_recheck = match &finding.action {
+        RegistryAction::DeleteValue { key_path, .. } => finding.hive.root().open(key_path),
+        RegistryAction::DeleteKey {
+            parent_path,
+            subkey_name,
+        } => finding
+            .hive
+            .root()
+            .open(parent_path)
+            .and_then(|parent| parent.open(subkey_name)),
+    };
+    let key_for_recheck = key_for_recheck.map_err(|err| {
+        anyhow!(
+            "{}: запись изменилась или стала недоступна ({err}); удаление отменено",
+            finding.key_display
+        )
+    })?;
+
+    if let Some(expected) = recheck.expected_dword {
+        let current = key_for_recheck
+            .get_u32(&recheck.value_name)
+            .map_err(|err| {
+                anyhow!(
+                    "{}: не удалось перечитать счётчик ({err}); удаление отменено",
+                    finding.key_display
+                )
+            })?;
+        if current != expected {
+            bail!(
+                "{}: счётчик изменился после проверки; удаление отменено",
+                finding.key_display
+            );
+        }
+    } else {
+        let current = key_for_recheck
+            .get_string(&recheck.value_name)
+            .map_err(|err| {
+                anyhow!(
+                    "{}: запись изменилась или стала недоступна ({err}); удаление отменено",
+                    finding.key_display
+                )
+            })?;
+        if current != recheck.expected {
+            bail!(
+                "{}: команда изменилась после проверки; удаление отменено",
+                finding.key_display
+            );
         }
     }
 
@@ -842,6 +1654,14 @@ mod tests {
             executable_path("rundll32.exe shell32.dll,Control_RunDLL"),
             None
         );
+        assert_eq!(
+            executable_path(r"C:\Program Files\App\uninstall.exe /S"),
+            Some(PathBuf::from(r"C:\Program Files\App\uninstall.exe"))
+        );
+        assert_eq!(
+            executable_path(r#""C:\Program Files\App\uninstall.exe" /S"#),
+            Some(PathBuf::from(r"C:\Program Files\App\uninstall.exe"))
+        );
     }
 
     #[test]
@@ -875,6 +1695,9 @@ mod tests {
                 key_path: test_path.clone(),
                 value_name: "RemoveMe".to_owned(),
             },
+            recheck: None,
+            selected: true,
+            ignored: false,
         };
 
         let backup_dir = tempfile::tempdir().unwrap();
@@ -903,6 +1726,111 @@ mod tests {
         assert!(!file_is_missing(&present));
         assert!(file_is_missing(&dir.path().join("missing.exe")));
         assert!(file_is_missing(dir.path()));
+    }
+
+    #[test]
+    fn refuses_to_delete_a_reappeared_program() {
+        let _guard = crate::core::registry_test_guard();
+        let unique = format!(
+            "ChipCleanRecheck-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let test_path = format!(r"Software\ChipCleanTests\{unique}");
+        let key = CURRENT_USER.create(&test_path).unwrap();
+        key.set_string("RemoveMe", "C:\\Temp\\app.exe").unwrap();
+        drop(key);
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("app.exe");
+        std::fs::write(&executable, b"exe").unwrap();
+        let finding = RegistryFinding {
+            category: RegistryCategoryId::Startup,
+            hive: RegistryHive::CurrentUser,
+            title: "RemoveMe".to_owned(),
+            detail: "test".to_owned(),
+            key_display: format!("HKCU\\{test_path}"),
+            action: RegistryAction::DeleteValue {
+                key_path: test_path.clone(),
+                value_name: "RemoveMe".to_owned(),
+            },
+            recheck: Some(FindingRecheck {
+                executable,
+                value_name: "RemoveMe".to_owned(),
+                expected: "C:\\Temp\\app.exe".to_owned(),
+                expected_dword: None,
+                is_directory: false,
+            }),
+            selected: true,
+            ignored: false,
+        };
+
+        assert!(delete_finding(&finding).is_err());
+        let key = CURRENT_USER.open(&test_path).unwrap();
+        assert_eq!(key.get_string("RemoveMe").unwrap(), "C:\\Temp\\app.exe");
+        drop(key);
+        let _ = CURRENT_USER.remove_tree(&test_path);
+    }
+
+    #[test]
+    fn refuses_to_delete_when_the_command_changed() {
+        let _guard = crate::core::registry_test_guard();
+        let unique = format!(
+            "ChipCleanRecheckCommand-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let test_path = format!(r"Software\ChipCleanTests\{unique}");
+        let key = CURRENT_USER.create(&test_path).unwrap();
+        key.set_string("RemoveMe", "C:\\Temp\\new.exe").unwrap();
+        drop(key);
+
+        let dir = tempfile::tempdir().unwrap();
+        let finding = RegistryFinding {
+            category: RegistryCategoryId::Startup,
+            hive: RegistryHive::CurrentUser,
+            title: "RemoveMe".to_owned(),
+            detail: "test".to_owned(),
+            key_display: format!("HKCU\\{test_path}"),
+            action: RegistryAction::DeleteValue {
+                key_path: test_path.clone(),
+                value_name: "RemoveMe".to_owned(),
+            },
+            recheck: Some(FindingRecheck {
+                executable: dir.path().join("missing.exe"),
+                value_name: "RemoveMe".to_owned(),
+                expected: "C:\\Temp\\old.exe".to_owned(),
+                expected_dword: None,
+                is_directory: false,
+            }),
+            selected: true,
+            ignored: false,
+        };
+
+        assert!(delete_finding(&finding).is_err());
+        let key = CURRENT_USER.open(&test_path).unwrap();
+        assert_eq!(key.get_string("RemoveMe").unwrap(), "C:\\Temp\\new.exe");
+        drop(key);
+        let _ = CURRENT_USER.remove_tree(&test_path);
+    }
+
+    #[test]
+    #[ignore = "reads the live registry"]
+    fn deep_scan_categories_read_live_registry() {
+        let cancel = AtomicBool::new(false);
+        let scanners: [fn(&AtomicBool) -> Vec<RegistryFinding>; 7] = [
+            scan_com_servers,
+            scan_shared_dlls,
+            scan_file_associations,
+            scan_installer_folders,
+            scan_fonts,
+            scan_help_files,
+            scan_app_events,
+        ];
+        for scanner in scanners {
+            let findings = scanner(&cancel);
+            eprintln!("findings: {}", findings.len());
+        }
     }
 
     #[test]

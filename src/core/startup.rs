@@ -550,16 +550,16 @@ fn save_store(path: &Path, store: &DisabledStore) -> Result<()> {
 fn startup_folders() -> Vec<(StartupSource, PathBuf)> {
     let mut folders = Vec::new();
 
-    if let Some(appdata) = std::env::var_os("APPDATA") {
+    if let Some(appdata) = crate::win::paths::roaming_app_data() {
         folders.push((
             StartupSource::UserFolder,
-            PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
+            appdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
         ));
     }
-    if let Some(programdata) = std::env::var_os("ProgramData") {
+    if let Some(programdata) = crate::win::paths::program_data() {
         folders.push((
             StartupSource::CommonFolder,
-            PathBuf::from(programdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
+            programdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
         ));
     }
 
@@ -568,8 +568,7 @@ fn startup_folders() -> Vec<(StartupSource, PathBuf)> {
 
 fn source_for_folder(path: &Path) -> StartupSource {
     let text = path.to_string_lossy().to_lowercase();
-    let common = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
+    let common = crate::win::paths::program_data()
         .map(|path| path.join(r"Microsoft\Windows\Start Menu\Programs\Startup"))
         .map(|path| path.to_string_lossy().to_lowercase())
         .unwrap_or_default();

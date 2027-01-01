@@ -144,6 +144,13 @@ impl ChipCleanApp {
         self.page = Page::RegistryEditor;
     }
 
+    fn poll_preview_requests(&mut self) {
+        for path in config::take_preview_requests() {
+            self.registry_editor.open_import_path(path);
+            self.page = Page::RegistryEditor;
+        }
+    }
+
     pub fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some(Toast {
             text: text.into(),
@@ -190,14 +197,19 @@ impl ChipCleanApp {
 
 impl eframe::App for ChipCleanApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_preview_requests();
         self.cleanup.poll();
         self.cleanup.poll_clean();
         self.registry.poll_scan();
         self.registry.poll_clean();
+        self.registry.poll_undo();
         self.registry_editor.poll_search();
         self.registry_editor.poll_replace();
         self.registry_editor.poll_import();
+        self.registry_editor.poll_export();
         self.registry_editor.poll_mutation();
+        self.registry_editor.poll_stats();
+        self.registry_editor.poll_monitor();
         self.snapshots.poll();
         self.rollback.poll();
         self.privacy.poll_scan();
@@ -228,6 +240,7 @@ impl eframe::App for ChipCleanApp {
             || self.cleanup.is_cleaning()
             || self.registry.is_scanning()
             || self.registry.is_cleaning()
+            || self.registry.is_undoing()
             || self.registry_editor.is_busy()
             || self.snapshots.is_busy()
             || self.rollback.is_busy()

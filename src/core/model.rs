@@ -131,15 +131,31 @@ pub enum PathSource {
 impl PathSource {
     pub fn resolve(&self) -> Vec<PathBuf> {
         let path = match self {
-            Self::Env { var, sub } => std::env::var_os(var).map(|root| {
-                let mut path = PathBuf::from(root);
-                push_sub(&mut path, sub);
-                path
-            }),
-            Self::Windows { sub } => Some(join_sub(windows_dir(), sub)),
-            Self::ProgramData { sub } => Some(join_sub(program_data_dir(), sub)),
-            Self::SystemDrive { sub } => Some(join_sub(system_drive(), sub)),
-            Self::UserTemp => Some(std::env::temp_dir()),
+            Self::Env { var, sub } => {
+                let root = match *var {
+                    "LOCALAPPDATA" => crate::win::paths::local_app_data(),
+                    "APPDATA" => crate::win::paths::roaming_app_data(),
+                    "ProgramData" | "PROGRAMDATA" => crate::win::paths::program_data(),
+                    "WINDIR" | "SystemRoot" => crate::win::paths::windows_dir(),
+                    "USERPROFILE" => crate::win::paths::profile(),
+                    _ => std::env::var_os(var).map(PathBuf::from),
+                };
+                root.map(|root| {
+                    let mut path = root;
+                    push_sub(&mut path, sub);
+                    path
+                })
+            }
+            Self::Windows { sub } => {
+                crate::win::paths::windows_dir().map(|root| join_sub(root, sub))
+            }
+            Self::ProgramData { sub } => {
+                crate::win::paths::program_data().map(|root| join_sub(root, sub))
+            }
+            Self::SystemDrive { sub } => {
+                crate::win::paths::system_drive().map(|root| join_sub(root, sub))
+            }
+            Self::UserTemp => crate::win::paths::user_temp(),
             Self::DownloadFolder => crate::win::paths::downloads(),
             #[cfg(test)]
             Self::Literal(path) => Some(path.clone()),
@@ -147,27 +163,6 @@ impl PathSource {
 
         path.map(expand_path).unwrap_or_default()
     }
-}
-
-fn windows_dir() -> PathBuf {
-    std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-}
-
-fn program_data_dir() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-}
-
-fn system_drive() -> PathBuf {
-    let drive = std::env::var_os("SystemDrive")
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "C:".to_owned());
-    let mut root = drive.trim_end_matches('\\').to_owned();
-    root.push('\\');
-    PathBuf::from(root)
 }
 
 fn join_sub(mut root: PathBuf, sub: &str) -> PathBuf {
@@ -203,7 +198,7 @@ mod tests {
 
     #[test]
     fn system_drive_is_rooted() {
-        let drive = system_drive();
+        let drive = crate::win::paths::system_drive().unwrap();
         let text = drive.to_string_lossy();
         assert!(text.ends_with('\\'), "drive must be rooted: {text}");
         assert!(drive.has_root());

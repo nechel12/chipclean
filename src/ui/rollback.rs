@@ -452,7 +452,7 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                         backup
                             .targets
                             .iter()
-                            .map(|target| format!("{}\\{}", target.hive.short(), target.path))
+                            .map(crate::core::rollback::target_display)
                             .collect::<Vec<_>>()
                             .join("\n"),
                     );
@@ -465,11 +465,14 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                             .color(WARNING),
                         );
                     }
-                    if backup.deletes > 0 {
+                    if backup.deletes > 0 || backup.value_deletes > 0 {
                         ui.label(
-                            RichText::new(format!("Удаляет разделов: {}", backup.deletes))
-                                .font(font(8.5))
-                                .color(ACCENT),
+                            RichText::new(format!(
+                                "Удаляет разделов: {} · значений: {}",
+                                backup.deletes, backup.value_deletes
+                            ))
+                            .font(font(8.5))
+                            .color(ACCENT),
                         );
                     }
                 });
@@ -842,14 +845,14 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
                 WARNING,
                 "Импорт .reg перезапишет существующие значения и создаст отсутствующие разделы. Перед импортом ChipClean автоматически сохранит страховые копии затронутых разделов в каталог бэкапов.",
             );
-            if backup.deletes > 0 {
+            if backup.deletes > 0 || backup.value_deletes > 0 {
                 ui.add_space(8.0);
                 warning_box(
                     ui,
                     ACCENT,
                     &format!(
-                        "Файл также удаляет разделы: {}. При импорте они будут удалены.",
-                        backup.deletes
+                        "Файл также удаляет разделы: {}, значения: {}. При импорте они будут удалены.",
+                        backup.deletes, backup.value_deletes
                     ),
                 );
             }

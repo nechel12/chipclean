@@ -23,6 +23,11 @@ pub(crate) fn decode_text(bytes: &[u8]) -> String {
         String::from_utf16_lossy(&units)
     } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(&bytes[3..]).into_owned()
+    } else if let Ok(text) = std::str::from_utf8(bytes) {
+        // Older ChipClean exports were UTF-8 without a BOM. Prefer valid
+        // UTF-8, which also covers plain ASCII, and fall back to the system
+        // ANSI code page for legacy reg.exe files.
+        text.to_owned()
     } else {
         decode_ansi(bytes)
     }
@@ -73,13 +78,16 @@ pub(crate) fn parse_key_path(key: &str) -> Option<(EditorHive, String)> {
     let key = key.trim().trim_matches('\\');
     let (hive, path) = key.split_once('\\').unwrap_or((key, ""));
     let hive = parse_hive(hive)?;
-    if path.is_empty() {
-        return None;
-    }
     Some((hive, path.to_owned()))
 }
 
 pub(crate) fn unescape_name(raw: &str) -> String {
+    unescape_text(raw)
+}
+
+/// Unescapes `.reg` string data. Besides `\\` and `\"`, regedit-compatible
+/// files may encode control characters as `\n`, `\r`, `\t` and `\0`.
+pub(crate) fn unescape_text(raw: &str) -> String {
     let mut output = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
@@ -90,6 +98,10 @@ pub(crate) fn unescape_name(raw: &str) -> String {
         match chars.next() {
             Some('\\') => output.push('\\'),
             Some('"') => output.push('"'),
+            Some('n') => output.push('\n'),
+            Some('r') => output.push('\r'),
+            Some('t') => output.push('\t'),
+            Some('0') => output.push('\0'),
             Some(other) => {
                 output.push('\\');
                 output.push(other);
@@ -130,5 +142,10 @@ mod tests {
         assert_eq!(decoded.chars().count(), 2);
         assert!(!decoded.contains('\u{FFFD}'));
         assert_eq!(decode_text(b"plain ascii"), "plain ascii");
+    }
+
+    #[test]
+    fn decodes_bomless_utf8_exports() {
+        assert_eq!(decode_text("Привет".as_bytes()), "Привет");
     }
 }

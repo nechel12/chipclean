@@ -16,11 +16,13 @@ pub struct Message {
 pub enum Busy {
     Create,
     Compare,
+    Restore,
 }
 
 enum Event {
     Created(Result<SnapshotMeta, String>),
     Compared(Result<SnapshotDiff, String>),
+    Restored(Result<(usize, usize), String>),
 }
 
 pub struct SnapshotState {
@@ -35,6 +37,8 @@ pub struct SnapshotState {
     pub selected: Option<String>,
     pub diff: Option<SnapshotDiff>,
     pub pending_delete: Option<SnapshotMeta>,
+    pub pending_restore: Option<SnapshotMeta>,
+    pub restore_ack: bool,
     pub message: Option<Message>,
     loaded: bool,
     job: Option<Job<Event>>,
@@ -60,6 +64,8 @@ impl SnapshotState {
             selected: None,
             diff: None,
             pending_delete: None,
+            pending_restore: None,
+            restore_ack: false,
             message: None,
             loaded: false,
             job: None,
@@ -218,6 +224,7 @@ impl SnapshotState {
         self.busy.map(|busy| match busy {
             Busy::Create => "Создание снимка…",
             Busy::Compare => "Сравнение снимка с реестром…",
+            Busy::Restore => "Восстановление из снимка…",
         })
     }
 
@@ -232,6 +239,10 @@ impl SnapshotState {
                 }
                 Event::Compared(result) => {
                     self.compared(result);
+                    finished = true;
+                }
+                Event::Restored(result) => {
+                    self.restored(result);
                     finished = true;
                 }
             }
@@ -308,6 +319,57 @@ impl SnapshotState {
                     is_error: false,
                 });
                 self.diff = Some(diff);
+            }
+            Err(err) => self.set_error(err),
+        }
+    }
+
+    pub fn request_restore(&mut self, meta: &SnapshotMeta) {
+        if self.is_busy() {
+            return;
+        }
+        if meta.backups.is_empty() {
+            self.set_error(
+                "В этом снимке нет полной .reg-копии; восстановление недоступно.".to_owned(),
+            );
+            return;
+        }
+        self.pending_restore = Some(meta.clone());
+        self.restore_ack = false;
+    }
+
+    pub fn cancel_restore(&mut self) {
+        self.pending_restore = None;
+        self.restore_ack = false;
+    }
+
+    pub fn confirm_restore(&mut self) {
+        if !self.restore_ack || self.is_busy() {
+            return;
+        }
+        let Some(meta) = self.pending_restore.take() else {
+            return;
+        };
+        self.restore_ack = false;
+        self.busy = Some(Busy::Restore);
+        self.job = Some(Job::spawn(
+            "chipclean-snapshot-restore",
+            move |_cancel, tx| {
+                let result =
+                    registry_snapshots::restore_snapshot(&meta).map_err(|err| err.to_string());
+                let _ = tx.send(Event::Restored(result));
+            },
+        ));
+    }
+
+    fn restored(&mut self, result: Result<(usize, usize), String>) {
+        match result {
+            Ok((restored, errors)) => {
+                self.diff = None;
+                self.reload();
+                self.set_ok(format!(
+                    "Снимок восстановлен: разделов {restored}, ошибок {errors}."
+                ));
             }
             Err(err) => self.set_error(err),
         }

@@ -304,7 +304,17 @@ fn clean_category(
 fn safe_delete_file(path: &Path) -> io::Result<()> {
     use std::os::windows::fs::MetadataExt;
 
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle,
+        OPEN_EXISTING, SetFileInformationByHandle,
+    };
+    use windows::core::PCWSTR;
+
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -314,7 +324,49 @@ fn safe_delete_file(path: &Path) -> io::Result<()> {
         ));
     }
 
-    std::fs::remove_file(path)
+    // Open the final component with FILE_FLAG_OPEN_REPARSE_POINT and delete it
+    // through the handle. A path swapped for a symlink between metadata() and
+    // remove_file() can no longer redirect the deletion.
+    let wide = crate::win::wide_os(path.as_os_str());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            DELETE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    }
+    .map_err(|err| io::Error::other(format!("не удалось открыть {}: {err}", path.display())))?;
+
+    let result = (|| {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|err| {
+            io::Error::other(format!("не удалось проверить {}: {err}", path.display()))
+        })?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "не обычный файл",
+            ));
+        }
+
+        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                &disposition as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+        }
+        .map_err(|err| io::Error::other(format!("не удалось удалить {}: {err}", path.display())))
+    })();
+
+    let _ = unsafe { CloseHandle(handle) };
+    result
 }
 
 #[cfg(test)]
@@ -397,6 +449,51 @@ mod tests {
 
         let journal = std::fs::read_to_string(journal_path).unwrap();
         assert_eq!(journal.lines().count(), 2);
+    }
+
+    #[test]
+    fn cleans_a_single_file_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("single.log");
+        std::fs::write(&file, b"log").unwrap();
+
+        let category = CleanupCategory {
+            id: CategoryId::UpdateLogs,
+            title: "test",
+            summary: "test",
+            icon: "",
+            group: Group::System,
+            risk: Risk::Safe,
+            requires_admin: false,
+            extra_confirmation: false,
+            default_enabled: true,
+            max_only: false,
+            targets: vec![ScanTarget::path(PathSource::Literal(file.clone()))],
+        };
+
+        let cancel = AtomicBool::new(false);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::open_at(journal_dir.path().join("journal.jsonl")).unwrap();
+        let mut last_emit = Instant::now();
+        let mut fatal = None;
+        let outcome = clean_category(
+            &category,
+            7,
+            None,
+            &cancel,
+            &mut journal,
+            &tx,
+            1,
+            0,
+            CleanOutcome::default(),
+            &mut last_emit,
+            &mut fatal,
+        );
+
+        assert!(fatal.is_none());
+        assert_eq!(outcome.files, 1);
+        assert!(!file.exists());
     }
 
     #[test]

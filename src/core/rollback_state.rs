@@ -41,11 +41,20 @@ impl RestoreRequest {
                     format!("Каталог: {}", backup.group),
                     format!("Разделов в файле: {}", backup.targets.len()),
                 ];
-                for target in backup.targets.iter().take(8) {
-                    lines.push(format!("{}\\{}", target.hive.short(), target.path));
+                if backup.deletes > 0 {
+                    lines.push(format!("Удаляет разделов: {}", backup.deletes));
                 }
-                if backup.targets.len() > 8 {
-                    lines.push(format!("… и ещё {}", backup.targets.len() - 8));
+                if backup.value_deletes > 0 {
+                    lines.push(format!("Удаляет значений: {}", backup.value_deletes));
+                }
+                if let Some(hash) = backup.hash {
+                    lines.push(format!("SHA-256: {}", crate::core::hash::hex(&hash)));
+                }
+                for target in backup.targets.iter().take(500) {
+                    lines.push(crate::core::rollback::target_display(target));
+                }
+                if backup.targets.len() > 500 {
+                    lines.push(format!("… и ещё {}", backup.targets.len() - 500));
                 }
                 lines
             }

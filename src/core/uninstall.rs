@@ -91,13 +91,10 @@ pub fn scan_programs() -> Result<Vec<ProgramEntry>> {
             if display_name.is_empty() {
                 continue;
             }
-            if subkey.get_u32("SystemComponent").unwrap_or(0) == 1 {
+            if is_one(&subkey, "SystemComponent") || is_one(&subkey, "NoRemove") {
                 continue;
             }
             if subkey.get_string("ParentKeyName").is_ok() {
-                continue;
-            }
-            if subkey.get_u32("NoRemove").unwrap_or(0) == 1 {
                 continue;
             }
             if let Ok(release_type) = subkey.get_string("ReleaseType") {
@@ -189,31 +186,42 @@ pub fn launch_program(entry: &ProgramEntry) -> Result<String> {
         bail!("Штатный деинсталлятор не найден.");
     };
 
-    match command {
-        ProgramCommand::Msi { product_code } => {
-            Command::new("msiexec.exe")
-                .arg("/X")
-                .arg(product_code)
-                .spawn()
-                .context("не удалось запустить msiexec.exe")?;
-        }
-        ProgramCommand::Command {
-            executable,
-            arguments,
-        } => {
-            let lower = executable.to_ascii_lowercase();
-            if lower.ends_with(".bat") || lower.ends_with(".cmd") {
-                Command::new("cmd.exe")
-                    .arg("/C")
-                    .arg(executable)
-                    .args(arguments)
+    if entry.source == ProgramSource::CurrentUser {
+        // HKCU is user-writable. Running its command from the elevated process
+        // would be a UAC bypass; use the interactive shell token instead.
+        let command_line = command_line(command)?;
+        crate::win::unelevated::launch(&command_line).with_context(|| {
+            format!(
+                "не удалось запустить пользовательский деинсталлятор в обычном (не elevated) процессе: {command_line}"
+            )
+        })?;
+    } else {
+        match command {
+            ProgramCommand::Msi { product_code } => {
+                Command::new("msiexec.exe")
+                    .arg("/X")
+                    .arg(product_code)
                     .spawn()
-                    .context("не удалось запустить командный деинсталлятор")?;
-            } else {
-                Command::new(executable)
-                    .args(arguments)
-                    .spawn()
-                    .with_context(|| format!("не удалось запустить {executable}"))?;
+                    .context("не удалось запустить msiexec.exe")?;
+            }
+            ProgramCommand::Command {
+                executable,
+                arguments,
+            } => {
+                let lower = executable.to_ascii_lowercase();
+                if lower.ends_with(".bat") || lower.ends_with(".cmd") {
+                    Command::new("cmd.exe")
+                        .arg("/C")
+                        .arg(executable)
+                        .args(arguments)
+                        .spawn()
+                        .context("не удалось запустить командный деинсталлятор")?;
+                } else {
+                    Command::new(executable)
+                        .args(arguments)
+                        .spawn()
+                        .with_context(|| format!("не удалось запустить {executable}"))?;
+                }
             }
         }
     }
@@ -229,6 +237,41 @@ pub fn launch_program(entry: &ProgramEntry) -> Result<String> {
     }));
 
     Ok(format!("Деинсталлятор запущен: {}", entry.display_name))
+}
+
+fn is_one(key: &windows_registry::Key, name: &str) -> bool {
+    key.get_u32(name).ok() == Some(1)
+        || key
+            .get_string(name)
+            .ok()
+            .is_some_and(|value| value.trim() == "1")
+}
+
+fn command_line(command: &ProgramCommand) -> Result<String> {
+    Ok(match command {
+        ProgramCommand::Msi { product_code } => format!("msiexec.exe /X {product_code}"),
+        ProgramCommand::Command {
+            executable,
+            arguments,
+        } => {
+            let lower = executable.to_ascii_lowercase();
+            if lower.ends_with(".bat") || lower.ends_with(".cmd") {
+                let mut line = format!("cmd.exe /C {}", crate::win::quote_arg(executable));
+                for argument in arguments {
+                    line.push(' ');
+                    line.push_str(&crate::win::quote_arg(argument));
+                }
+                line
+            } else {
+                let mut line = crate::win::quote_arg(executable);
+                for argument in arguments {
+                    line.push(' ');
+                    line.push_str(&crate::win::quote_arg(argument));
+                }
+                line
+            }
+        }
+    })
 }
 
 fn build_program_command(
@@ -408,6 +451,18 @@ mod tests {
             split_command_line(r#""C:\Program Files\App\uninstall.exe" /S /remove"#).unwrap();
         assert_eq!(executable, r"C:\Program Files\App\uninstall.exe");
         assert_eq!(arguments, vec!["/S", "/remove"]);
+    }
+
+    #[test]
+    fn quotes_an_unelevated_command_line() {
+        let command = ProgramCommand::Command {
+            executable: r"C:\Program Files\App\uninstall.exe".to_owned(),
+            arguments: vec!["/S".to_owned()],
+        };
+        assert_eq!(
+            command_line(&command).unwrap(),
+            r#""C:\Program Files\App\uninstall.exe" /S"#
+        );
     }
 
     #[test]

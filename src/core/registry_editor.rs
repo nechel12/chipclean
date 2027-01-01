@@ -14,6 +14,62 @@ use crate::core::journal::Journal;
 
 pub const KEY_STATS_LIMIT: usize = 5_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistryView {
+    Native,
+    Wow32,
+    Wow64,
+}
+
+impl RegistryView {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "Авто",
+            Self::Wow32 => "32-bit",
+            Self::Wow64 => "64-bit",
+        }
+    }
+}
+
+static REGISTRY_VIEW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_view(view: RegistryView) {
+    let value = match view {
+        RegistryView::Native => 0,
+        RegistryView::Wow32 => 1,
+        RegistryView::Wow64 => 2,
+    };
+    REGISTRY_VIEW.store(value, Ordering::Relaxed);
+}
+
+pub fn current_view() -> RegistryView {
+    match REGISTRY_VIEW.load(Ordering::Relaxed) {
+        1 => RegistryView::Wow32,
+        2 => RegistryView::Wow64,
+        _ => RegistryView::Native,
+    }
+}
+
+fn export_view() -> crate::core::registry_export::ExportView {
+    match current_view() {
+        RegistryView::Native => crate::core::registry_export::ExportView::Native,
+        RegistryView::Wow32 => crate::core::registry_export::ExportView::Wow32,
+        RegistryView::Wow64 => crate::core::registry_export::ExportView::Wow64,
+    }
+}
+
+fn apply_view(options: &mut windows_registry::OpenOptions<'_>) {
+    match current_view() {
+        RegistryView::Native => {}
+        RegistryView::Wow32 => {
+            options.wow64_32();
+        }
+        RegistryView::Wow64 => {
+            options.wow64_64();
+        }
+    }
+}
+
 pub const REG_SZ: u32 = 1;
 pub const REG_EXPAND_SZ: u32 = 2;
 pub const REG_BINARY: u32 = 3;
@@ -61,7 +117,7 @@ impl EditorHive {
         }
     }
 
-    fn root(self) -> &'static Key {
+    pub(crate) fn root(self) -> &'static Key {
         match self {
             Self::Hkcu => CURRENT_USER,
             Self::Hklm => LOCAL_MACHINE,
@@ -95,24 +151,35 @@ pub struct KeyStats {
 }
 
 pub fn open_key(hive: EditorHive, path: &str) -> Result<Key> {
-    hive.root()
+    let mut options = hive.root().options();
+    options.read();
+    apply_view(&mut options);
+    options
         .open(path)
         .with_context(|| format!("не удалось открыть {}", full_path(hive, path)))
 }
 
 pub(crate) fn open_key_rw(hive: EditorHive, path: &str) -> Result<Key> {
-    hive.root()
-        .options()
-        .read()
-        .write()
+    let mut options = hive.root().options();
+    options.read().write();
+    apply_view(&mut options);
+    options
         .open(path)
         .with_context(|| format!("не удалось открыть для записи {}", full_path(hive, path)))
 }
 
 /// Открывает (или создаёт) ключ для записи.
 pub(crate) fn open_or_create_key(hive: EditorHive, path: &str) -> Result<Key> {
-    hive.root()
-        .create(path)
+    let mut options = hive.root().options();
+    options.read().write().create();
+    apply_view(&mut options);
+    if path.trim().is_empty() {
+        return options
+            .open("")
+            .with_context(|| format!("не удалось открыть {}", full_path(hive, path)));
+    }
+    options
+        .open(path)
         .with_context(|| format!("не удалось создать {}", full_path(hive, path)))
 }
 
@@ -156,7 +223,7 @@ pub fn write_value(
     backup_dir: &Path,
 ) -> Result<PathBuf> {
     let key = open_key_rw(hive, path)?;
-    let backup = backup_key_to(hive, path, backup_dir)?;
+    let backup = backup_key_to(hive, path, backup_dir, false)?;
     write_raw(&key, name, ty, text)?;
     journal(json!({
         "ts": Utc::now().to_rfc3339(),
@@ -176,7 +243,7 @@ pub fn delete_value(
     backup_dir: &Path,
 ) -> Result<PathBuf> {
     let key = open_key_rw(hive, path)?;
-    let backup = backup_key_to(hive, path, backup_dir)?;
+    let backup = backup_key_to(hive, path, backup_dir, false)?;
     key.remove_value(name)
         .with_context(|| format!("не удалось удалить значение {}", display_value_name(name)))?;
     journal(json!({
@@ -200,8 +267,8 @@ pub fn create_key(
     hive: EditorHive,
     parent_path: &str,
     name: &str,
-    backup_dir: &Path,
-) -> Result<PathBuf> {
+    _backup_dir: &Path,
+) -> Result<()> {
     let name = name.trim();
     if name.is_empty() || name.contains('\\') {
         bail!("Имя раздела не должно быть пустым или содержать \\");
@@ -213,7 +280,9 @@ pub fn create_key(
     {
         bail!("Раздел уже существует");
     }
-    let backup = backup_key_to(hive, parent_path, backup_dir)?;
+    // Creating a key is additive: the parent values are not modified, and a
+    // backup of the whole parent (possibly the entire hive) is both useless and
+    // dangerous for memory/disk usage. The journal records how to undo it.
     parent
         .create(name)
         .with_context(|| format!("не удалось создать раздел {name}"))?;
@@ -221,9 +290,8 @@ pub fn create_key(
         "ts": Utc::now().to_rfc3339(),
         "event": "registry_key_created",
         "key": full_path(hive, &join_path(parent_path, name)),
-        "backup": backup.display().to_string(),
     }));
-    Ok(backup)
+    Ok(())
 }
 
 pub fn key_stats(hive: EditorHive, path: &str, limit: usize) -> Result<KeyStats> {
@@ -261,7 +329,7 @@ pub fn delete_key(hive: EditorHive, path: &str, backup_dir: &Path) -> Result<Pat
     let (parent_path, name) =
         split_parent(path).ok_or_else(|| anyhow!("Нельзя удалить корневой раздел."))?;
     let parent = open_key_rw(hive, &parent_path)?;
-    let backup = backup_key_to(hive, path, backup_dir)?;
+    let backup = backup_key_to(hive, path, backup_dir, true)?;
     parent
         .remove_tree(&name)
         .with_context(|| format!("не удалось удалить раздел {name}"))?;
@@ -280,15 +348,16 @@ pub fn search_cancellable(
     query: &str,
     limit: usize,
     cancel: &AtomicBool,
-) -> Result<Vec<SearchHit>> {
+) -> Result<(Vec<SearchHit>, bool)> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let cap = limit.clamp(1, 500);
     let mut queue = VecDeque::from([root.to_owned()]);
     let mut hits = Vec::new();
     let mut visited = 0_usize;
+    let mut truncated = false;
 
     while let Some(path) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
@@ -296,6 +365,7 @@ pub fn search_cancellable(
         }
         visited += 1;
         if visited > 20_000 || hits.len() >= cap {
+            truncated = true;
             break;
         }
 
@@ -303,9 +373,7 @@ pub fn search_cancellable(
             continue;
         };
 
-        if (path.to_lowercase().contains(&query) || hive.short().to_lowercase().contains(&query))
-            && !path.is_empty()
-        {
+        if path.to_lowercase().contains(&query) && !path.is_empty() {
             hits.push(SearchHit {
                 path: path.clone(),
                 value_name: None,
@@ -338,19 +406,23 @@ pub fn search_cancellable(
                 }
                 queue.push_back(join_path(&path, &child));
                 if queue.len() > 5000 {
+                    truncated = true;
                     break;
                 }
             }
         }
     }
 
+    if hits.len() >= cap {
+        truncated = true;
+    }
     hits.sort_by(|left, right| {
         left.path
             .to_lowercase()
             .cmp(&right.path.to_lowercase())
             .then_with(|| left.value_name.cmp(&right.value_name))
     });
-    Ok(hits)
+    Ok((hits, truncated))
 }
 
 #[derive(Debug, Clone)]
@@ -376,15 +448,16 @@ pub fn find_replacements_cancellable(
     replacement: &str,
     limit: usize,
     cancel: &AtomicBool,
-) -> Result<Vec<ReplaceHit>> {
+) -> Result<(Vec<ReplaceHit>, bool)> {
     let find = find.trim();
     if find.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let cap = limit.clamp(1, 1_000);
     let mut queue = VecDeque::from([root.to_owned()]);
     let mut hits = Vec::new();
     let mut visited = 0_usize;
+    let mut truncated = false;
 
     while let Some(path) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
@@ -392,6 +465,7 @@ pub fn find_replacements_cancellable(
         }
         visited += 1;
         if visited > 20_000 || hits.len() >= cap {
+            truncated = true;
             break;
         }
 
@@ -435,19 +509,23 @@ pub fn find_replacements_cancellable(
                 }
                 queue.push_back(join_path(&path, &child));
                 if queue.len() > 5000 {
+                    truncated = true;
                     break;
                 }
             }
         }
     }
 
+    if hits.len() >= cap {
+        truncated = true;
+    }
     hits.sort_by(|left, right| {
         left.path
             .to_lowercase()
             .cmp(&right.path.to_lowercase())
             .then_with(|| left.value_name.cmp(&right.value_name))
     });
-    Ok(hits)
+    Ok((hits, truncated))
 }
 
 pub fn replace_values(hits: &[ReplaceHit], backup_dir: &Path) -> Result<ReplaceReport> {
@@ -473,7 +551,7 @@ pub fn replace_values(hits: &[ReplaceHit], backup_dir: &Path) -> Result<ReplaceR
     for hit in hits {
         let identity = format!("{}\\{}", hit.hive.short(), hit.path.to_ascii_lowercase());
         if backed_up.insert(identity) {
-            backup_key_to(hit.hive, &hit.path, &safety_dir)?;
+            backup_key_to(hit.hive, &hit.path, &safety_dir, false)?;
             report.backups += 1;
         }
     }
@@ -665,7 +743,22 @@ pub fn write_raw(key: &Key, name: &str, ty: u32, text: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn backup_key_to(hive: EditorHive, path: &str, base_dir: &Path) -> Result<PathBuf> {
+pub fn backup_key_to(
+    hive: EditorHive,
+    path: &str,
+    base_dir: &Path,
+    recurse: bool,
+) -> Result<PathBuf> {
+    backup_key_to_view(hive, path, base_dir, recurse, current_view())
+}
+
+pub fn backup_key_to_view(
+    hive: EditorHive,
+    path: &str,
+    base_dir: &Path,
+    recurse: bool,
+    view: RegistryView,
+) -> Result<PathBuf> {
     fs::create_dir_all(base_dir)
         .with_context(|| format!("не удалось создать {}", base_dir.display()))?;
     let stamp = crate::core::unique_stamp();
@@ -675,19 +768,67 @@ pub fn backup_key_to(hive: EditorHive, path: &str, base_dir: &Path) -> Result<Pa
         path.replace('\\', "_")
     };
     let path_file = base_dir.join(format!("editor-{stamp}-{}.reg", sanitize(&label)));
-    let text = crate::core::registry_export::export_key_text(hive.root(), hive.reg_name(), path)
-        .with_context(|| "не удалось сформировать экспорт".to_owned())?;
-    fs::write(&path_file, text)
+    let export_view = match view {
+        RegistryView::Native => crate::core::registry_export::ExportView::Native,
+        RegistryView::Wow32 => crate::core::registry_export::ExportView::Wow32,
+        RegistryView::Wow64 => crate::core::registry_export::ExportView::Wow64,
+    };
+    let text = crate::core::registry_export::export_key_text_view(
+        hive.root(),
+        hive.reg_name(),
+        path,
+        recurse,
+        export_view,
+    )
+    .with_context(|| "не удалось сформировать экспорт".to_owned())?;
+    let encoded = crate::core::registry_export::encode_reg_file(&text);
+    crate::core::fs_atomic::write_bytes_atomic(&path_file, &encoded)
         .with_context(|| format!("не удалось записать экспорт в {}", path_file.display()))?;
     Ok(path_file)
 }
 
-pub fn import_reg_file(path: &Path) -> Result<()> {
+/// Imports a file only if it still matches the hash shown to the user.
+pub fn export_key_to_file(
+    hive: EditorHive,
+    path: &str,
+    destination: &Path,
+    recurse: bool,
+) -> Result<()> {
+    let text = crate::core::registry_export::export_key_text_view(
+        hive.root(),
+        hive.reg_name(),
+        path,
+        recurse,
+        export_view(),
+    )?;
+    let encoded = crate::core::registry_export::encode_reg_file(&text);
+    crate::core::fs_atomic::write_bytes_atomic(destination, &encoded)?;
+    journal(json!({
+        "ts": Utc::now().to_rfc3339(),
+        "event": "registry_key_exported",
+        "key": full_path(hive, path),
+        "file": destination.display().to_string(),
+    }));
+    Ok(())
+}
+
+pub fn import_reg_file_checked(
+    path: &Path,
+    expected_hash: Option<crate::core::hash::Sha256Digest>,
+) -> Result<()> {
     if !path.is_file() {
         bail!("Файл .reg не найден: {}", path.display());
     }
     let preview = crate::core::registry_import::preview(path)
         .with_context(|| format!("не удалось прочитать файл {}", path.display()))?;
+    if let Some(expected) = expected_hash
+        && preview.hash != expected
+    {
+        bail!(
+            "Файл .reg изменился после проверки; импорт отменён: {}",
+            path.display()
+        );
+    }
     crate::core::registry_import::import(&preview)
         .with_context(|| format!("не удалось импортировать файл {}", path.display()))?;
     Ok(())
@@ -801,7 +942,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let hits =
             find_replacements_cancellable(EditorHive::Hkcu, &parent, "HELLO", "Hi", 10, &cancel)
-                .unwrap();
+                .unwrap()
+                .0;
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].value_name, "Text");
         assert_eq!(hits[0].after, "Hi world, Hi");
@@ -880,8 +1022,7 @@ mod tests {
         CURRENT_USER.create(&parent).unwrap();
         let dir = tempfile::tempdir().unwrap();
 
-        let create_backup = create_key(EditorHive::Hkcu, &parent, "Child", dir.path()).unwrap();
-        assert!(create_backup.is_file());
+        create_key(EditorHive::Hkcu, &parent, "Child", dir.path()).unwrap();
 
         let child_path = format!(r"{parent}\Child");
         let child = open_key_rw(EditorHive::Hkcu, &child_path).unwrap();
@@ -939,6 +1080,29 @@ mod tests {
     }
 
     #[test]
+    fn search_reports_a_truncated_result() {
+        let _guard = crate::core::registry_test_guard();
+        let unique = format!(
+            "ChipCleanSearchTruncated-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let path = format!(r"Software\{unique}");
+        let key = CURRENT_USER.create(&path).unwrap();
+        write_raw(&key, "One", REG_SZ, "needle one").unwrap();
+        write_raw(&key, "Two", REG_SZ, "needle two").unwrap();
+        drop(key);
+
+        let cancel = AtomicBool::new(false);
+        let (hits, truncated) =
+            search_cancellable(EditorHive::Hkcu, &path, "needle", 1, &cancel).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(truncated);
+
+        let _ = CURRENT_USER.remove_tree(&path);
+    }
+
+    #[test]
     fn search_matches_beyond_preview_length() {
         let _guard = crate::core::registry_test_guard();
         let unique = format!(
@@ -953,7 +1117,9 @@ mod tests {
         drop(key);
 
         let cancel = AtomicBool::new(false);
-        let hits = search_cancellable(EditorHive::Hkcu, &path, "NEEDLE", 10, &cancel).unwrap();
+        let (hits, truncated) =
+            search_cancellable(EditorHive::Hkcu, &path, "NEEDLE", 10, &cancel).unwrap();
+        assert!(!truncated);
         assert!(
             hits.iter()
                 .any(|hit| hit.value_name.as_deref() == Some("Long"))

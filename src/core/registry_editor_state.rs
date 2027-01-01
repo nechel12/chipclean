@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+use crossbeam_channel::TryRecvError;
+
 use crate::{
     config,
     core::{
@@ -9,6 +11,7 @@ use crate::{
             SearchHit, join_path, split_parent,
         },
         registry_import::{self, ImportPreview, ImportReport},
+        registry_monitor::{MonitorEvent, RegistryMonitor},
     },
 };
 
@@ -21,12 +24,12 @@ enum SearchEvent {
     Finished {
         hive: EditorHive,
         query: String,
-        result: Result<Vec<SearchHit>, String>,
+        result: Result<(Vec<SearchHit>, bool), String>,
     },
 }
 
 enum ReplaceEvent {
-    Found(Result<Vec<ReplaceHit>, String>),
+    Found(Result<(Vec<ReplaceHit>, bool), String>),
     Replaced(Result<ReplaceReport, String>),
 }
 
@@ -36,7 +39,18 @@ enum ImportEvent {
 }
 
 enum MutationEvent {
-    Done(Result<std::path::PathBuf, String>),
+    Done(Result<Option<std::path::PathBuf>, String>),
+}
+
+enum ExportEvent {
+    Finished(Result<std::path::PathBuf, String>),
+}
+
+enum StatsEvent {
+    Finished {
+        path: String,
+        result: Result<KeyStats, String>,
+    },
 }
 
 enum PendingMutation {
@@ -71,16 +85,22 @@ pub enum EditorDialog {
     },
     DeleteKey {
         path: String,
-        stats: KeyStats,
+        stats: Option<KeyStats>,
+        error: Option<String>,
     },
     Import {
         preview: Option<ImportPreview>,
         error: Option<String>,
     },
+    Acl {
+        path: String,
+        sddl: String,
+    },
 }
 
 pub struct EditorState {
     pub hive: EditorHive,
+    pub view: registry_editor::RegistryView,
     pub selected: String,
     pub selected_value: Option<String>,
     pub expanded: HashSet<String>,
@@ -88,12 +108,14 @@ pub struct EditorState {
     pub values: Vec<RegValueRow>,
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
+    pub search_truncated: bool,
     pub search_open: bool,
     pub replace_open: bool,
     pub replace_find: String,
     pub replace_with: String,
     pub replace_ack: bool,
     pub replace_hits: Option<Vec<ReplaceHit>>,
+    pub replace_truncated: bool,
     pub replace_message: Option<Message>,
     replace_find_used: Option<String>,
     replace_with_used: Option<String>,
@@ -106,14 +128,18 @@ pub struct EditorState {
     search_job: Option<Job<SearchEvent>>,
     replace_job: Option<Job<ReplaceEvent>>,
     import_job: Option<Job<ImportEvent>>,
+    export_job: Option<Job<ExportEvent>>,
     mutation_job: Option<Job<MutationEvent>>,
+    stats_job: Option<Job<StatsEvent>>,
     pending_mutation: Option<PendingMutation>,
+    monitor: Option<RegistryMonitor>,
 }
 
 impl EditorState {
     pub fn new() -> Self {
         Self {
             hive: EditorHive::Hkcu,
+            view: registry_editor::current_view(),
             selected: String::new(),
             selected_value: None,
             expanded: HashSet::new(),
@@ -121,12 +147,14 @@ impl EditorState {
             values: Vec::new(),
             search_query: String::new(),
             search_hits: Vec::new(),
+            search_truncated: false,
             search_open: false,
             replace_open: false,
             replace_find: String::new(),
             replace_with: String::new(),
             replace_ack: false,
             replace_hits: None,
+            replace_truncated: false,
             replace_message: None,
             replace_find_used: None,
             replace_with_used: None,
@@ -139,8 +167,11 @@ impl EditorState {
             search_job: None,
             replace_job: None,
             import_job: None,
+            export_job: None,
             mutation_job: None,
+            stats_job: None,
             pending_mutation: None,
+            monitor: None,
         }
     }
 
@@ -154,18 +185,31 @@ impl EditorState {
         self.load_values();
     }
 
+    pub fn set_view(&mut self, view: registry_editor::RegistryView) {
+        if self.view == view || self.replace_applying || self.is_mutating() {
+            return;
+        }
+        self.stop_monitor();
+        self.view = view;
+        registry_editor::set_view(view);
+        self.clear_replace_results();
+        self.refresh();
+    }
+
     pub fn set_hive(&mut self, hive: EditorHive) {
         if self.hive == hive || self.replace_applying || self.is_mutating() {
             return;
         }
         self.abort_search();
         self.abort_replace();
+        self.stop_monitor();
         self.hive = hive;
         self.selected.clear();
         self.selected_value = None;
         self.children.clear();
         self.expanded.clear();
         self.search_hits.clear();
+        self.search_truncated = false;
         self.search_open = false;
         self.replace_open = false;
         self.clear_replace_results();
@@ -211,6 +255,7 @@ impl EditorState {
 
     pub fn select(&mut self, path: String) {
         if self.selected != path {
+            self.stop_monitor();
             self.clear_replace_results();
         }
         self.selected = path;
@@ -272,11 +317,13 @@ impl EditorState {
         if query.is_empty() {
             self.abort_search();
             self.search_hits.clear();
+            self.search_truncated = false;
             self.search_open = false;
             return;
         }
 
         self.abort_search();
+        self.search_truncated = false;
         let hive = self.hive;
         self.message = Some(Message {
             text: "Поиск…".to_owned(),
@@ -308,12 +355,88 @@ impl EditorState {
         self.import_job.is_some()
     }
 
+    pub fn is_exporting(&self) -> bool {
+        self.export_job.is_some()
+    }
+
     pub fn is_mutating(&self) -> bool {
         self.mutation_job.is_some()
     }
 
+    pub fn is_monitoring(&self) -> bool {
+        self.monitor.is_some()
+    }
+
+    pub fn toggle_monitor(&mut self) {
+        if self.monitor.is_some() {
+            self.stop_monitor();
+            self.message = Some(Message {
+                text: "Мониторинг раздела остановлен.".to_owned(),
+                is_error: false,
+            });
+            return;
+        }
+        match RegistryMonitor::spawn(self.hive, &self.selected) {
+            Ok(monitor) => {
+                self.monitor = Some(monitor);
+                self.message = Some(Message {
+                    text: format!(
+                        "Мониторинг: {}",
+                        registry_editor::full_path(self.hive, &self.selected)
+                    ),
+                    is_error: false,
+                });
+            }
+            Err(err) => self.set_error(format!("Не удалось запустить монитор: {err}")),
+        }
+    }
+
+    pub fn stop_monitor(&mut self) {
+        if let Some(mut monitor) = self.monitor.take() {
+            monitor.stop();
+        }
+    }
+
+    pub fn poll_monitor(&mut self) {
+        let mut changed = 0_usize;
+        let mut failed = None;
+        if let Some(monitor) = &self.monitor {
+            loop {
+                match monitor.try_recv() {
+                    Ok(MonitorEvent::Changed) => changed += 1,
+                    Ok(MonitorEvent::Failed(err)) => {
+                        failed = Some(err);
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        failed = Some("поток монитора завершился".to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = failed {
+            self.stop_monitor();
+            self.set_error(format!("Монитор остановлен: {err}"));
+            return;
+        }
+        if changed > 0 {
+            self.reload();
+            self.message = Some(Message {
+                text: format!("Обнаружены изменения в реестре ({changed}). Дерево обновлено."),
+                is_error: false,
+            });
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
-        self.is_searching() || self.is_replace_busy() || self.is_importing() || self.is_mutating()
+        self.is_searching()
+            || self.is_replace_busy()
+            || self.is_importing()
+            || self.is_exporting()
+            || self.is_mutating()
+            || self.stats_job.is_some()
     }
 
     pub fn poll_search(&mut self) {
@@ -331,14 +454,15 @@ impl EditorState {
                         continue;
                     }
                     match result {
-                        Ok(hits) => {
+                        Ok((hits, truncated)) => {
                             self.search_open = true;
+                            self.search_truncated = truncated;
                             self.message = Some(Message {
                                 text: if hits.is_empty() {
                                     "Ничего не найдено.".to_owned()
-                                } else if hits.len() >= 200 {
+                                } else if truncated {
                                     format!(
-                                        "Найдено: {} (достигнут лимит, возможны ещё совпадения)",
+                                        "Найдено: {} (результат неполный: достигнут лимит поиска)",
                                         hits.len()
                                     )
                                 } else {
@@ -395,6 +519,7 @@ impl EditorState {
 
     pub fn clear_replace_results(&mut self) {
         self.replace_hits = None;
+        self.replace_truncated = false;
         self.replace_ack = false;
         self.replace_message = None;
         self.replace_find_used = None;
@@ -427,6 +552,7 @@ impl EditorState {
 
         self.abort_replace();
         self.replace_hits = None;
+        self.replace_truncated = false;
         self.replace_ack = false;
         self.replace_find_used = Some(find.clone());
         self.replace_with_used = Some(self.replace_with.clone());
@@ -470,6 +596,14 @@ impl EditorState {
         if hits.is_empty() || self.replace_job.is_some() {
             return;
         }
+        if self.replace_truncated {
+            self.replace_message = Some(Message {
+                text: "Список совпадений неполный; сузьте область поиска, чтобы не заменить только часть значений."
+                    .to_owned(),
+                is_error: true,
+            });
+            return;
+        }
         if !self.replace_ack {
             self.replace_message = Some(Message {
                 text: "Подтвердите замену: без .reg-бэкапа изменения не откатить.".to_owned(),
@@ -500,10 +634,16 @@ impl EditorState {
             finished = true;
             match event {
                 ReplaceEvent::Found(result) => match result {
-                    Ok(hits) => {
+                    Ok((hits, truncated)) => {
+                        self.replace_truncated = truncated;
                         self.replace_message = Some(Message {
                             text: if hits.is_empty() {
                                 "Совпадений не найдено.".to_owned()
+                            } else if truncated {
+                                format!(
+                                    "Найдено значений: {} (список неполный: достигнут лимит)",
+                                    hits.len()
+                                )
                             } else {
                                 format!("Найдено значений: {}", hits.len())
                             },
@@ -513,6 +653,7 @@ impl EditorState {
                     }
                     Err(err) => {
                         self.replace_hits = None;
+                        self.replace_truncated = false;
                         self.replace_message = Some(Message {
                             text: err,
                             is_error: true,
@@ -524,6 +665,7 @@ impl EditorState {
                     match result {
                         Ok(report) => {
                             self.replace_hits = None;
+                            self.replace_truncated = false;
                             self.replace_ack = false;
                             self.replace_message = Some(Message {
                                 text: format!(
@@ -569,6 +711,69 @@ impl EditorState {
         }
     }
 
+    pub fn export_selected(&mut self) {
+        if self.export_job.is_some() {
+            return;
+        }
+        let default_name = if self.selected.is_empty() {
+            format!("{}-root.reg", self.hive.short())
+        } else {
+            let name = self
+                .selected
+                .rsplit('\\')
+                .next()
+                .unwrap_or("branch")
+                .replace(['/', ':', '*', '?', '"', '<', '>', '|'], "_");
+            format!("{name}.reg")
+        };
+        let Some(destination) = crate::win::file_dialog::save_reg_file(&default_name) else {
+            return;
+        };
+        let hive = self.hive;
+        let path = self.selected.clone();
+        self.message = Some(Message {
+            text: "Экспорт ветки…".to_owned(),
+            is_error: false,
+        });
+        self.export_job = Some(Job::spawn(
+            "chipclean-registry-export",
+            move |_cancel, tx| {
+                let result = registry_editor::export_key_to_file(hive, &path, &destination, true)
+                    .map(|_| destination)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(ExportEvent::Finished(result));
+            },
+        ));
+    }
+
+    pub fn poll_export(&mut self) {
+        let (events, disconnected) = job::drain(&self.export_job);
+        let mut finished = false;
+        for event in events {
+            finished = true;
+            match event {
+                ExportEvent::Finished(result) => match result {
+                    Ok(path) => {
+                        self.message = Some(Message {
+                            text: format!("Ветка экспортирована: {}", path.display()),
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => self.set_error(err),
+                },
+            }
+        }
+        if !finished && !disconnected {
+            return;
+        }
+        if let Some(mut job) = self.export_job.take() {
+            job.finish();
+        }
+        if !finished {
+            self.set_error("Экспорт прерван: поток завершился неожиданно.".to_owned());
+        }
+    }
+
     pub fn open_import_dialog(&mut self) {
         let Some(path) = crate::win::file_dialog::open_reg_file() else {
             return;
@@ -606,10 +811,12 @@ impl EditorState {
             return;
         };
         let preview = preview.clone();
-        if preview.delete_count() > 0 && !self.import_ack {
+        if (preview.delete_count() > 0 || preview.deleted_value_count() > 0) && !self.import_ack {
             if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
-                *error =
-                    Some("Отметьте подтверждение удаления разделов перед импортом.".to_owned());
+                *error = Some(
+                    "Отметьте подтверждение удаления разделов и значений перед импортом."
+                        .to_owned(),
+                );
             }
             return;
         }
@@ -658,7 +865,10 @@ impl EditorState {
                         self.dialog = None;
                         self.reload();
                         self.set_ok(format!(
-                            "Импорт завершён: разделов {keys}, значений {values}. Бэкапов: {}.",
+                            "Импорт завершён: разделов {keys}, значений {values}; применено {}, удалено значений {}, удалено разделов {}. Бэкапов: {}.",
+                            report.applied_values,
+                            report.deleted_values,
+                            report.deleted_keys,
                             report.backups
                         ));
                     }
@@ -722,6 +932,18 @@ impl EditorState {
         }
     }
 
+    pub fn open_acl(&mut self) {
+        match crate::win::acl::describe_key(self.hive, &self.selected) {
+            Ok(sddl) => {
+                self.dialog = Some(EditorDialog::Acl {
+                    path: registry_editor::full_path(self.hive, &self.selected),
+                    sddl,
+                });
+            }
+            Err(err) => self.set_error(err.to_string()),
+        }
+    }
+
     pub fn open_create_key(&mut self) {
         self.dialog = Some(EditorDialog::CreateKey {
             name: String::new(),
@@ -765,18 +987,61 @@ impl EditorState {
             self.set_error("Корневой раздел удалить нельзя.".to_owned());
             return;
         }
-        match registry_editor::key_stats(
-            self.hive,
-            &self.selected,
-            registry_editor::KEY_STATS_LIMIT,
-        ) {
-            Ok(stats) => {
-                self.dialog = Some(EditorDialog::DeleteKey {
-                    path: self.selected.clone(),
-                    stats,
-                });
+        let path = self.selected.clone();
+        if let Some(job) = self.stats_job.take() {
+            job.cancel();
+        }
+        self.dialog = Some(EditorDialog::DeleteKey {
+            path: path.clone(),
+            stats: None,
+            error: None,
+        });
+        let hive = self.hive;
+        self.stats_job = Some(Job::spawn(
+            "chipclean-registry-key-stats",
+            move |_cancel, tx| {
+                let result =
+                    registry_editor::key_stats(hive, &path, registry_editor::KEY_STATS_LIMIT)
+                        .map_err(|err| err.to_string());
+                let _ = tx.send(StatsEvent::Finished { path, result });
+            },
+        ));
+    }
+
+    pub fn poll_stats(&mut self) {
+        let (events, disconnected) = job::drain(&self.stats_job);
+        let mut finished = false;
+        for event in events {
+            finished = true;
+            match event {
+                StatsEvent::Finished { path, result } => {
+                    if let Some(EditorDialog::DeleteKey {
+                        path: current,
+                        stats,
+                        error,
+                    }) = &mut self.dialog
+                        && *current == path
+                    {
+                        match result {
+                            Ok(value) => {
+                                *stats = Some(value);
+                                *error = None;
+                            }
+                            Err(err) => *error = Some(err),
+                        }
+                    }
+                }
             }
-            Err(err) => self.set_error(err.to_string()),
+        }
+
+        if !finished && !disconnected {
+            return;
+        }
+        if let Some(mut job) = self.stats_job.take() {
+            job.finish();
+        }
+        if !finished && let Some(EditorDialog::DeleteKey { error, .. }) = &mut self.dialog {
+            *error = Some("Не удалось подсчитать разделы; закройте диалог и повторите.".to_owned());
         }
     }
 
@@ -785,6 +1050,9 @@ impl EditorState {
             return;
         }
         self.abort_import();
+        if let Some(job) = self.stats_job.take() {
+            job.cancel();
+        }
         self.dialog = None;
     }
 
@@ -811,6 +1079,7 @@ impl EditorState {
                     move |_cancel, tx| {
                         let result =
                             registry_editor::create_key(hive, &selected, &trimmed, &backup_dir)
+                                .map(|_| None)
                                 .map_err(|err| err.to_string());
                         let _ = tx.send(MutationEvent::Done(result));
                     },
@@ -842,6 +1111,7 @@ impl EditorState {
                             &text,
                             &backup_dir,
                         )
+                        .map(Some)
                         .map_err(|err| err.to_string());
                         let _ = tx.send(MutationEvent::Done(result));
                     },
@@ -854,23 +1124,34 @@ impl EditorState {
                     move |_cancel, tx| {
                         let result =
                             registry_editor::delete_value(hive, &selected, &name, &backup_dir)
+                                .map(Some)
                                 .map_err(|err| err.to_string());
                         let _ = tx.send(MutationEvent::Done(result));
                     },
                 ));
             }
-            EditorDialog::DeleteKey { path, .. } => {
+            EditorDialog::DeleteKey { path, stats, .. } => {
+                if stats.is_none() {
+                    if let Some(EditorDialog::DeleteKey { error, .. }) = &mut self.dialog {
+                        *error = Some("Дождитесь завершения подсчёта разделов.".to_owned());
+                    }
+                    return;
+                }
                 self.pending_mutation = Some(PendingMutation::DeleteKey { path: path.clone() });
                 self.mutation_job = Some(Job::spawn(
                     "chipclean-registry-mutation",
                     move |_cancel, tx| {
                         let result = registry_editor::delete_key(hive, &path, &backup_dir)
+                            .map(Some)
                             .map_err(|err| err.to_string());
                         let _ = tx.send(MutationEvent::Done(result));
                     },
                 ));
             }
             EditorDialog::Import { .. } => self.submit_import(),
+            EditorDialog::Acl { .. } => {
+                self.dialog = None;
+            }
         }
     }
 
@@ -885,7 +1166,7 @@ impl EditorState {
                     match result {
                         Ok(backup) => {
                             self.dialog = None;
-                            self.apply_mutation_success(pending, &backup);
+                            self.apply_mutation_success(pending, backup.as_deref());
                         }
                         Err(err) => self.set_dialog_error(err),
                     }
@@ -908,7 +1189,7 @@ impl EditorState {
     fn apply_mutation_success(
         &mut self,
         pending: Option<PendingMutation>,
-        backup: &std::path::Path,
+        backup: Option<&std::path::Path>,
     ) {
         match pending {
             Some(PendingMutation::CreateKey { parent, name }) => {
@@ -919,17 +1200,17 @@ impl EditorState {
                 self.selected = path;
                 self.selected_value = None;
                 self.load_values();
-                self.set_ok(format!("Раздел создан. Бэкап: {}", backup.display()));
+                self.set_ok("Раздел создан.".to_owned());
             }
             Some(PendingMutation::Value { name }) => {
                 self.selected_value = Some(name);
                 self.load_values();
-                self.set_ok(format!("Сохранено. Бэкап: {}", backup.display()));
+                self.set_ok(backup_message("Сохранено", backup));
             }
             Some(PendingMutation::DeleteValue) => {
                 self.selected_value = None;
                 self.load_values();
-                self.set_ok(format!("Значение удалено. Бэкап: {}", backup.display()));
+                self.set_ok(backup_message("Значение удалено", backup));
             }
             Some(PendingMutation::DeleteKey { path }) => {
                 let parent = split_parent(&path)
@@ -940,7 +1221,7 @@ impl EditorState {
                 self.children.remove(&self.selected);
                 self.load_children(self.selected.clone());
                 self.expand(self.selected.clone());
-                self.set_ok(format!("Раздел удалён. Бэкап: {}", backup.display()));
+                self.set_ok(backup_message("Раздел удалён", backup));
             }
             None => {}
         }
@@ -949,11 +1230,14 @@ impl EditorState {
     fn set_dialog_error(&mut self, err: String) {
         let has_error_field = matches!(
             self.dialog,
-            Some(EditorDialog::CreateKey { .. }) | Some(EditorDialog::Value { .. })
+            Some(EditorDialog::CreateKey { .. })
+                | Some(EditorDialog::Value { .. })
+                | Some(EditorDialog::DeleteKey { .. })
         );
         if has_error_field {
             if let Some(EditorDialog::CreateKey { error, .. })
-            | Some(EditorDialog::Value { error, .. }) = &mut self.dialog
+            | Some(EditorDialog::Value { error, .. })
+            | Some(EditorDialog::DeleteKey { error, .. }) = &mut self.dialog
             {
                 *error = Some(err);
             }
@@ -975,6 +1259,13 @@ impl EditorState {
             text,
             is_error: true,
         });
+    }
+}
+
+fn backup_message(action: &str, backup: Option<&std::path::Path>) -> String {
+    match backup {
+        Some(path) => format!("{action}. Бэкап: {}", path.display()),
+        None => action.to_owned(),
     }
 }
 
@@ -1064,6 +1355,46 @@ mod tests {
     }
 
     #[test]
+    fn import_requires_ack_for_value_deletions() {
+        use crate::core::registry_import::{ImportData, ImportKey, ImportValue};
+
+        let mut state = EditorState::new();
+        let preview = ImportPreview {
+            path: std::path::PathBuf::from("noop.reg"),
+            file_name: "noop.reg".to_owned(),
+            size: 0,
+            encoding: "UTF-8",
+            hash: [0_u8; 32],
+            keys: vec![ImportKey {
+                hive: EditorHive::Hkcu,
+                path: r"Software\ChipCleanImportAck".to_owned(),
+                delete: false,
+                values: vec![ImportValue {
+                    name: "Gone".to_owned(),
+                    ty: 0,
+                    preview: "(удалить значение)".to_owned(),
+                    data: ImportData::Delete,
+                }],
+            }],
+            value_count: 1,
+            skipped_keys: 0,
+            skipped_values: 0,
+            preview_truncated: false,
+        };
+        state.dialog = Some(EditorDialog::Import {
+            preview: Some(preview),
+            error: None,
+        });
+        state.import_ack = false;
+        state.submit_import();
+        assert!(state.import_job.is_none());
+        assert!(matches!(
+            &state.dialog,
+            Some(EditorDialog::Import { error: Some(_), .. })
+        ));
+    }
+
+    #[test]
     fn import_requires_ack_for_deletions() {
         use crate::core::registry_import::ImportKey;
 
@@ -1073,6 +1404,7 @@ mod tests {
             file_name: "noop.reg".to_owned(),
             size: 0,
             encoding: "UTF-8",
+            hash: [0_u8; 32],
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),
@@ -1081,6 +1413,7 @@ mod tests {
             }],
             value_count: 0,
             skipped_keys: 0,
+            skipped_values: 0,
             preview_truncated: false,
         };
         state.dialog = Some(EditorDialog::Import {

@@ -16,7 +16,7 @@ by Reg Organizer. Everything runs locally: no telemetry, no cloud uploads.
 | Module | What it does |
 |---|---|
 | Очистка системы | Temporary files, caches, logs, error reports, Windows updates, Recycle Bin, downloads. |
-| Реестр | Safe check, editor with search/replace, `.reg` import with preview, snapshots, rollback. |
+| Реестр | Safe deep scan (Uninstall, startup, App Paths, COM/ActiveX, SharedDLLs, associations, Installer, fonts, help, sound events), editor with 32/64-bit view, search/replace, `.reg` import/export, monitor, read-only ACL view, ignore/selection, rollback. |
 | Автозагрузка | Run/RunOnce, startup folders, Task Scheduler tasks, services — disable with quarantine. |
 | Личные данные | Browser history, recent documents, file lists. |
 | Чистка сообществом | winapp2.ini rules with online database update. |
@@ -24,7 +24,7 @@ by Reg Organizer. Everything runs locally: no telemetry, no cloud uploads.
 | Фоновая очистка | Daily task and logon check via Task Scheduler. |
 | Экспресс-проверка | One button runs all scans. |
 | Анализ диска | Largest files and volume usage. |
-| Откат | Registry backups, quarantine restore, Windows restore point creation. |
+| Откат | Registry backups, one-click undo of the last registry cleanup, snapshot restore, quarantine restore, Windows restore point creation. |
 | Интеграция | Context menu for `.reg` files («Предпросмотр в ChipClean»). |
 
 ## System requirements

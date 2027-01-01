@@ -38,6 +38,9 @@ pub fn show(ui: &mut Ui, state: &mut SnapshotState) {
     if state.pending_delete.is_some() {
         delete_modal(ui.ctx(), state);
     }
+    if state.pending_restore.is_some() {
+        restore_modal(ui.ctx(), state);
+    }
 }
 
 fn info_card(ui: &mut Ui) {
@@ -62,7 +65,7 @@ fn info_card(ui: &mut Ui) {
                     );
                     ui.label(
                         RichText::new(
-                            "Снимок сохраняет разделы, значения и хеши данных. Можно выбрать готовые ветки, произвольный раздел или весь улей. Сравнение покажет появившиеся, удалённые и изменённые записи; сами данные реестра не копируются.",
+                            "Снимок сохраняет разделы, значения и хеши данных, а также полные .reg-копии выбранных веток, если они помещаются в лимит. Можно сравнить состояние и восстановить выбранные ветки из снимка.",
                         )
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -221,6 +224,18 @@ fn list_card(ui: &mut Ui, state: &mut SnapshotState) {
                     if widgets::secondary_button(ui, "Сравнить").clicked() {
                         state.compare();
                     }
+                    ui.add_space(8.0);
+                    let selected = state.selected_meta().cloned();
+                    let can_restore = selected
+                        .as_ref()
+                        .is_some_and(|meta| !meta.backups.is_empty())
+                        && !state.is_busy();
+                    if widgets::secondary_button(ui, "Восстановить").clicked()
+                        && can_restore
+                        && let Some(meta) = selected
+                    {
+                        state.request_restore(&meta);
+                    }
                 });
             });
             ui.add_space(8.0);
@@ -294,16 +309,21 @@ fn snapshot_row(
         font(9.0),
         TEXT_DIM,
     );
+    let (status, status_color) = if meta.incomplete {
+        ("неполный", WARNING)
+    } else if meta.truncated {
+        ("обрезан", WARNING)
+    } else if meta.backups.is_empty() {
+        ("без копии", WARNING)
+    } else {
+        ("снимок", TEXT_DIM)
+    };
     ui.painter().text(
         egui::pos2(rect.right() - 66.0, rect.center().y),
         Align2::RIGHT_CENTER,
-        if meta.truncated {
-            "обрезан"
-        } else {
-            "снимок"
-        },
+        status,
         font(9.0),
-        if meta.truncated { WARNING } else { TEXT_DIM },
+        status_color,
     );
 
     let delete_rect = egui::Rect::from_center_size(
@@ -582,6 +602,101 @@ fn delete_modal(ctx: &egui::Context, state: &mut SnapshotState) {
         DeleteAction::Cancel => state.cancel_delete(),
         DeleteAction::Confirm => state.confirm_delete(),
     }
+}
+
+fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
+    let Some(meta) = state.pending_restore.clone() else {
+        return;
+    };
+    let mut action = RestoreAction::None;
+    let modal = egui::Modal::new(egui::Id::new("snapshot-restore"))
+        .frame(
+            Frame::new()
+                .fill(SURFACE)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(13))
+                .inner_margin(Margin::same(18)),
+        )
+        .show(ctx, |ui| {
+            ui.set_min_width(560.0);
+            ui.label(
+                RichText::new("Восстановить из снимка?")
+                    .font(font_semibold(16.0))
+                    .color(TEXT),
+            );
+            ui.add_space(6.0);
+            ui.label(RichText::new(&meta.name).font(font(11.0)).color(TEXT_MUTED));
+            ui.add_space(8.0);
+            if !meta.backup_error.as_deref().unwrap_or_default().is_empty() {
+                widgets::inline_hint(
+                    ui,
+                    ph::WARNING,
+                    &format!(
+                        "Полная копия не была создана: {}",
+                        meta.backup_error.as_deref().unwrap_or_default()
+                    ),
+                    WARNING,
+                );
+            } else {
+                for root in &meta.roots {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {}",
+                            root.label,
+                            root.display()
+                        ))
+                        .font(FontId::new(9.0, FontFamily::Monospace))
+                        .color(TEXT_MUTED),
+                    );
+                }
+            }
+            ui.add_space(8.0);
+            widgets::inline_hint(
+                ui,
+                ph::WARNING,
+                "Текущие значения выбранных веток будут заменены данными снимка. Перед импортом создаются страховые .reg-копии.",
+                WARNING,
+            );
+            ui.add_space(8.0);
+            widgets::confirmation_checkbox(
+                ui,
+                &mut state.restore_ack,
+                "Я понимаю, что реестр будет изменён",
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ready = state.restore_ack && !state.is_busy();
+                    if widgets::primary_button(ui, "Восстановить", ph::CLOCK_COUNTER_CLOCKWISE, ready)
+                        .clicked()
+                        && ready
+                    {
+                        action = RestoreAction::Confirm;
+                    }
+                    ui.add_space(8.0);
+                    if widgets::secondary_button(ui, "Отмена").clicked() {
+                        action = RestoreAction::Cancel;
+                    }
+                });
+            });
+        });
+
+    if action == RestoreAction::None && modal.should_close() {
+        state.cancel_restore();
+        return;
+    }
+    match action {
+        RestoreAction::None => {}
+        RestoreAction::Cancel => state.cancel_restore(),
+        RestoreAction::Confirm => state.confirm_restore(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreAction {
+    None,
+    Cancel,
+    Confirm,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

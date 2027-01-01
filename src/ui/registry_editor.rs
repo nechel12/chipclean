@@ -9,7 +9,8 @@ use crate::{
     config,
     core::{
         registry_editor::{
-            self, EditorHive, REG_BINARY, REG_DWORD, REG_MULTI_SZ, REG_QWORD, join_path,
+            self, EditorHive, REG_BINARY, REG_DWORD, REG_MULTI_SZ, REG_QWORD, RegistryView,
+            join_path,
         },
         registry_editor_state::{EditorDialog, EditorState, ValueMode, value_types},
     },
@@ -88,6 +89,7 @@ fn info_card(ui: &mut Ui) {
 
 fn toolbar(ui: &mut Ui, state: &mut EditorState) {
     let mut new_hive = None;
+    let mut new_view = None;
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
@@ -111,6 +113,28 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState) {
                                 .clicked()
                             {
                                 new_hive = Some(hive);
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                egui::ComboBox::from_id_salt("registry-editor-view")
+                    .selected_text(match state.view {
+                        RegistryView::Native => "Авто",
+                        RegistryView::Wow32 => "32-bit",
+                        RegistryView::Wow64 => "64-bit",
+                    })
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        for view in [
+                            RegistryView::Native,
+                            RegistryView::Wow32,
+                            RegistryView::Wow64,
+                        ] {
+                            if ui
+                                .selectable_label(state.view == view, view.label())
+                                .clicked()
+                            {
+                                new_view = Some(view);
                             }
                         }
                     });
@@ -144,7 +168,7 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState) {
             });
 
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if widgets::secondary_button_icon(ui, "Обновить", ph::ARROW_CLOCKWISE).clicked()
                 {
                     state.refresh();
@@ -162,13 +186,40 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState) {
                         state.open_import_dialog();
                     }
                 });
+                ui.add_enabled_ui(!state.is_busy(), |ui| {
+                    if widgets::secondary_button_icon(ui, "Экспорт…", ph::FILE_ARROW_UP).clicked()
+                    {
+                        state.export_selected();
+                    }
+                });
                 if widgets::secondary_button_icon(ui, "Заменить…", ph::SWAP).clicked() {
                     state.open_replace();
+                }
+                if widgets::secondary_button_icon(
+                    ui,
+                    if state.is_monitoring() {
+                        "Стоп монитор"
+                    } else {
+                        "Монитор"
+                    },
+                    ph::EYE,
+                )
+                .clicked()
+                {
+                    state.toggle_monitor();
+                }
+                if widgets::secondary_button_icon(ui, "Права…", ph::SHIELD_CHECK).clicked() {
+                    state.open_acl();
                 }
                 if state.is_importing() {
                     ui.add_space(6.0);
                     ui.spinner();
                     ui.label(RichText::new("Импорт…").font(font(9.0)).color(TEXT_MUTED));
+                }
+                if state.is_exporting() {
+                    ui.add_space(6.0);
+                    ui.spinner();
+                    ui.label(RichText::new("Экспорт…").font(font(9.0)).color(TEXT_MUTED));
                 }
             });
 
@@ -184,6 +235,9 @@ fn toolbar(ui: &mut Ui, state: &mut EditorState) {
 
     if let Some(hive) = new_hive {
         state.set_hive(hive);
+    }
+    if let Some(view) = new_view {
+        state.set_view(view);
     }
 }
 
@@ -674,6 +728,16 @@ fn replace_window(ctx: &egui::Context, state: &mut EditorState) {
                         .color(WARNING),
                     );
                 }
+                if state.replace_truncated {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Список неполный: достигнут лимит поиска. Замена заблокирована — сузьте область.",
+                        )
+                        .font(font(9.0))
+                        .color(WARNING),
+                    );
+                }
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
                     .id_salt("registry-replace-hits")
@@ -720,7 +784,7 @@ fn replace_window(ctx: &egui::Context, state: &mut EditorState) {
                         ui,
                         "Заменить всё",
                         ph::SWAP,
-                        state.replace_ack && !busy && !stale,
+                        state.replace_ack && !busy && !stale && !state.replace_truncated,
                     )
                     .clicked()
                     {
@@ -760,13 +824,13 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                         ui,
                         ph::FOLDER_PLUS,
                         "Создать раздел",
-                        "Новый подключ выбранного раздела; родительский раздел сохраняется в .reg-бэкап.",
+                        "Новый подключ выбранного раздела; существующие значения не изменяются.",
                     );
                     ui.add_space(12.0);
                     ui.label(RichText::new("Имя раздела").font(font(9.0)).color(TEXT_DIM));
                     ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
                     dialog_error(ui, error);
-                    dialog_footer(ui, "Создать", &mut action);
+                    dialog_footer(ui, "Создать", true, &mut action);
                 }
                 EditorDialog::Value {
                     mode,
@@ -840,7 +904,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                             .font(FontId::new(10.0, FontFamily::Monospace)),
                     );
                     dialog_error(ui, error);
-                    dialog_footer(ui, "Сохранить", &mut action);
+                    dialog_footer(ui, "Сохранить", true, &mut action);
                 }
                 EditorDialog::DeleteValue { name } => {
                     dialog_header(
@@ -855,9 +919,13 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                             .font(FontId::new(11.0, FontFamily::Monospace))
                             .color(TEXT),
                     );
-                    dialog_footer(ui, "Удалить значение", &mut action);
+                    dialog_footer(ui, "Удалить значение", true, &mut action);
                 }
-                EditorDialog::DeleteKey { path, stats } => {
+                EditorDialog::DeleteKey {
+                    path,
+                    stats,
+                    error,
+                } => {
                     dialog_header(
                         ui,
                         ph::TRASH,
@@ -871,20 +939,33 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                             .color(TEXT),
                     );
                     ui.add_space(6.0);
-                    let scope = if stats.truncated {
-                        format!(
+                    let scope = match stats {
+                        Some(stats) if stats.truncated => format!(
                             "Не менее {} подразделов и {} значений.",
                             stats.subkeys, stats.values
-                        )
-                    } else if stats.subkeys == 0 && stats.values == 0 {
-                        "Раздел пуст.".to_owned()
-                    } else {
-                        format!(
+                        ),
+                        Some(stats) if stats.subkeys == 0 && stats.values == 0 => {
+                            "Раздел пуст.".to_owned()
+                        }
+                        Some(stats) => format!(
                             "Подразделов: {} · значений: {}.",
                             stats.subkeys, stats.values
-                        )
+                        ),
+                        None => "Считаю подразделы и значения…".to_owned(),
                     };
                     ui.label(RichText::new(scope).font(font(10.0)).color(TEXT_MUTED));
+                    if stats.is_none() {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Это может занять несколько секунд.")
+                                    .font(font(9.0))
+                                    .color(TEXT_DIM),
+                            );
+                        });
+                    }
+                    dialog_error(ui, error);
                     ui.add_space(8.0);
                     widgets::inline_hint(
                         ui,
@@ -892,14 +973,59 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                         "Действие нельзя отменить из интерфейса; используйте .reg-бэкап.",
                         WARNING,
                     );
-                    dialog_footer(ui, "Удалить раздел", &mut action);
+                    dialog_footer(ui, "Удалить раздел", stats.is_some(), &mut action);
+                }
+                EditorDialog::Acl { path, sddl } => {
+                    dialog_header(
+                        ui,
+                        ph::SHIELD_CHECK,
+                        "Права раздела",
+                        "Владелец и DACL в формате SDDL (только чтение).",
+                    );
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(path.as_str())
+                            .font(FontId::new(9.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(BG)
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("registry-acl-text")
+                                .max_height(260.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(sddl.as_str())
+                                                .font(FontId::new(9.0, FontFamily::Monospace))
+                                                .color(TEXT_MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if widgets::secondary_button(ui, "Закрыть").clicked() {
+                                    action = DialogAction::Cancel;
+                                }
+                            },
+                        );
+                    });
                 }
                 EditorDialog::Import { preview, error } => {
                     dialog_header(
                         ui,
                         ph::FILE_ARROW_DOWN,
                         "Импорт .reg",
-                        "Существующие разделы сохраняются в .reg-бэкап; файл применяется через reg.exe.",
+                        "Существующие разделы сохраняются в .reg-бэкап; файл применяется напрямую через windows-registry.",
                     );
                     ui.add_space(12.0);
                     if let Some(preview) = preview {
@@ -921,32 +1047,33 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 .color(TEXT_MUTED),
                             );
                         });
-                        if preview.delete_count() > 0 {
+                        if preview.delete_count() > 0 || preview.deleted_value_count() > 0 {
                             ui.add_space(4.0);
                             widgets::inline_hint(
                                 ui,
                                 ph::WARNING,
                                 &format!(
-                                    "Файл удаляет разделы: {}.",
-                                    preview.delete_count()
+                                    "Файл удаляет разделы: {}, значения: {}.",
+                                    preview.delete_count(),
+                                    preview.deleted_value_count()
                                 ),
                                 WARNING,
                             );
                             ui.add_space(6.0);
                             ui.add(egui::Checkbox::new(
                                 &mut state.import_ack,
-                                "Подтверждаю удаление этих разделов при импорте.",
+                                "Подтверждаю удаление этих разделов и значений при импорте.",
                             ));
                         }
-                        if preview.skipped_keys > 0 {
+                        if preview.skipped_keys > 0 || preview.skipped_values > 0 {
                             ui.add_space(4.0);
                             ui.label(
                                 RichText::new(format!(
-                                    "Не распознано разделов: {} (reg.exe применит файл целиком).",
-                                    preview.skipped_keys
+                                    "Не распознано разделов: {}, значений: {}. Импорт будет отменён, чтобы не потерять данные.",
+                                    preview.skipped_keys, preview.skipped_values
                                 ))
                                 .font(font(9.0))
-                                .color(TEXT_DIM),
+                                .color(WARNING),
                             );
                         }
                         ui.add_space(8.0);
@@ -1010,8 +1137,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 if preview.preview_truncated {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Показаны первые {} из {} значений; импорт затронет файл целиком.",
-                                            preview.value_previews(),
+                                            "Предпросмотр сокращён; импорт применяет полные данные всех {} значений.",
                                             preview.value_count
                                         ))
                                         .font(font(9.0))
@@ -1038,7 +1164,12 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 );
                             });
                         } else {
-                            dialog_footer(ui, "Импортировать", &mut action);
+                            let needs_ack = preview.delete_count() > 0
+                                || preview.deleted_value_count() > 0;
+                            let ready = preview.skipped_keys == 0
+                                && preview.skipped_values == 0
+                                && (!needs_ack || state.import_ack);
+                            dialog_footer(ui, "Импортировать", ready, &mut action);
                         }
                     } else if let Some(error) = error {
                         ui.label(
@@ -1137,11 +1268,11 @@ fn dialog_error(ui: &mut Ui, error: &Option<String>) {
     }
 }
 
-fn dialog_footer(ui: &mut Ui, label: &str, action: &mut DialogAction) {
+fn dialog_footer(ui: &mut Ui, label: &str, enabled: bool, action: &mut DialogAction) {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if widgets::primary_button(ui, label, ph::FLOPPY_DISK, true).clicked() {
+            if widgets::primary_button(ui, label, ph::FLOPPY_DISK, enabled).clicked() {
                 *action = DialogAction::Save;
             }
             ui.add_space(8.0);
