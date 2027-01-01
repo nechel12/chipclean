@@ -364,14 +364,6 @@ pub fn delete_value(
     Ok(backup)
 }
 
-pub(crate) fn remove_value_raw(hive: EditorHive, path: &str, name: &str) -> Result<()> {
-    crate::core::registry_export::check_value_name(name)?;
-    let key = open_key_rw(hive, path)?;
-    key.remove_value(name)
-        .with_context(|| format!("не удалось удалить значение {}", display_value_name(name)))?;
-    Ok(())
-}
-
 pub fn create_key(
     hive: EditorHive,
     parent_path: &str,
@@ -900,6 +892,7 @@ pub fn write_raw(key: &Key, name: &str, ty: u32, text: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn backup_key_to(
     hive: EditorHive,
     path: &str,
@@ -909,6 +902,7 @@ pub fn backup_key_to(
     backup_key_to_view(hive, path, base_dir, recurse, current_view())
 }
 
+#[cfg(test)]
 pub fn backup_key_to_view(
     hive: EditorHive,
     path: &str,

@@ -1,8 +1,24 @@
-use std::{mem::size_of, os::windows::ffi::OsStrExt, path::Path};
-
 use anyhow::{Context, Result, bail};
-use windows::Win32::Storage::FileSystem::{
-    FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io,
+    mem::size_of,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    path::Path,
+};
+use windows::{
+    Wdk::Storage::FileSystem::{
+        FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0, FileRenameInformation,
+        NtSetInformationFile,
+    },
+    Win32::{
+        Foundation::{HANDLE, RtlNtStatusToDosError, STATUS_PENDING, WAIT_OBJECT_0},
+        System::{
+            IO::IO_STATUS_BLOCK,
+            Threading::{INFINITE, WaitForSingleObject},
+        },
+    },
 };
 
 use super::path_guard::{self, FileIdentity, FileStamp, GuardedPath};
@@ -60,50 +76,91 @@ pub(crate) fn move_path_scoped(
         bail!("Перенос между дисками недоступен: исходный объект сохранён");
     }
 
-    // The full path form is supported by Windows runners that reject the
-    // relative RootDirectory form. Keep both the lexical and canonical parent
-    // paths pinned and verify they name the same directory before renaming.
-    let canonical_parent = path_guard::canonical_existing(parent)?;
-    let canonical_guard = GuardedPath::pin(&canonical_parent)?;
-    if canonical_guard.identity()? != destination_guard.identity()? {
-        bail!("Каталог назначения изменился после проверки");
+    // A native directory-relative rename targets the already verified
+    // directory handle, not a second resolution of an absolute path.
+    rename_handle_in_directory(source_guard.file(), &destination_guard, name, false).with_context(
+        || {
+            format!(
+                "не удалось безопасно переместить {} в {}",
+                source.display(),
+                destination.display()
+            )
+        },
+    )
+}
+
+/// The source is an owned synchronous file handle; the target is exactly a
+/// single name relative to a held, verified destination directory. Callers
+/// must validate source identity and scope and authorize replacement separately.
+pub(crate) fn rename_handle_in_directory(
+    source: &File,
+    parent: &GuardedPath,
+    name: &OsStr,
+    replace: bool,
+) -> Result<()> {
+    if !parent.metadata()?.is_dir() {
+        bail!("Назначение не является каталогом");
     }
-    let full_name = canonical_parent.join(name);
-    let mut name: Vec<u16> = full_name.as_os_str().encode_wide().collect();
+    let source_meta = source.metadata()?;
+    if path_guard::is_reparse(&source_meta)
+        || !(source_meta.is_file() || source_meta.is_dir())
+        || path_guard::file_identity(source)?.volume != parent.identity()?.volume
+    {
+        bail!("Недопустимый исходный объект или перенос между дисками");
+    }
+    let name: Vec<u16> = name.encode_wide().collect();
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|unit| matches!(*unit, 0 | 42 | 47 | 58 | 63 | 92))
+        || matches!(name.last(), Some(32 | 46))
+    {
+        bail!("Некорректное имя назначения");
+    }
     let name_len = u32::try_from(name.len() * size_of::<u16>())?;
-    name.push(0);
-    // Use sizeof(header) plus the complete name (including the NUL) to cover
-    // the C structure's trailing padding as well as the variable array.
-    let bytes = size_of::<FILE_RENAME_INFO>() + name.len() * size_of::<u16>();
+    let bytes = size_of::<FILE_RENAME_INFORMATION>() + name.len() * size_of::<u16>();
     let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-    let pointer = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    let info = FILE_RENAME_INFO {
+    let pointer = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let info = FILE_RENAME_INFORMATION {
+        Anonymous: FILE_RENAME_INFORMATION_0 {
+            Flags: u32::from(replace),
+        },
+        RootDirectory: parent.handle(),
         FileNameLength: name_len,
         ..Default::default()
     };
-    // SAFETY: the aligned buffer contains the header and the full UTF-16 name,
-    // and the source and both verified destination parent handles outlive the syscall.
-    unsafe {
+    let mut status_block = IO_STATUS_BLOCK::default();
+    let source = HANDLE(source.as_raw_handle());
+    // SAFETY: aligned buffer contains the header and full length-delimited
+    // UTF-16 component; the synchronous source and verified target directory
+    // handles, storage and status block remain live through the native call.
+    let mut status = unsafe {
         pointer.write(info);
         std::ptr::copy_nonoverlapping(
             name.as_ptr(),
             std::ptr::addr_of_mut!((*pointer).FileName).cast::<u16>(),
             name.len(),
         );
-        SetFileInformationByHandle(
-            source_guard.handle(),
-            FileRenameInfo,
+        NtSetInformationFile(
+            source,
+            &mut status_block,
             pointer.cast(),
             u32::try_from(bytes)?,
+            FileRenameInformation,
         )
+    };
+    if status == STATUS_PENDING {
+        if unsafe { WaitForSingleObject(source, INFINITE) } != WAIT_OBJECT_0 {
+            bail!("Не удалось дождаться завершения перемещения");
+        }
+        status = unsafe { status_block.Anonymous.Status };
     }
-    .with_context(|| {
-        format!(
-            "не удалось безопасно переместить {} в {}",
-            source.display(),
-            destination.display()
-        )
-    })
+    if status.0 < 0 {
+        return Err(
+            io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32).into(),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

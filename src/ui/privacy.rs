@@ -34,16 +34,8 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
                 group_header(ui, group, &targets, state);
                 for target in targets.iter().filter(|target| target.group == group) {
                     let scan = state.scans.get(&target.id);
-                    if !target.supports_cleanup() {
-                        ui.label(egui::RichText::new(&target.title).font(font_semibold(11.5)));
-                        widgets::badge(ui,crate::i18n::tr("Только проверка", "Scan only"),WARNING);
-                        ui.add(egui::Label::new(crate::i18n::tr(crate::core::privacy::FIREFOX_MANUAL,
-                            "Firefox history is not modified. In Firefox press Ctrl+Shift+Delete, select browsing history and review the other checkboxes before confirming."
-                        )).wrap());
-                        if let Some(scan)=scan {
-                            if scan.errors==0 {ui.label(crate::trf!("Посещений по данным завершённой проверки: {}", "Visits in the completed scan: {}",scan.history));}
-                            else {ui.add(egui::Label::new(crate::i18n::tr("Закройте Firefox и повторите проверку, чтобы получить число посещений.","Close Firefox and scan again to retrieve the visit count.")).wrap());ui.label(format::target_scan_summary(Some(scan)));}
-                        }else{ui.label(crate::i18n::tr("Не проверено","Not scanned"));}
+                    if let Some(reason) = target.read_only_reason() {
+                        read_only_target_row(ui, target, scan, reason);
                     } else if target_row(ui, target, scan, state.is_selected(target)) {
                         state.toggle(&target.id);
                     }
@@ -58,14 +50,68 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
     }
 }
 
+fn read_only_target_row(ui: &mut Ui, target: &DataTarget, scan: Option<&TargetScan>, reason: &str) {
+    use crate::{
+        core::privacy::{FIREFOX_MANUAL, REGISTRY_READ_ONLY},
+        i18n::tr,
+    };
+
+    ui.label(RichText::new(&target.title).font(font_semibold(11.5)));
+    widgets::badge(ui, tr("Только проверка", "Scan only"), WARNING);
+    let explanation = match reason {
+        FIREFOX_MANUAL => tr(
+            FIREFOX_MANUAL,
+            "Firefox history is not modified. In Firefox press Ctrl+Shift+Delete, select browsing history and review the other checkboxes before confirming.",
+        ),
+        REGISTRY_READ_ONLY => tr(
+            REGISTRY_READ_ONLY,
+            "Registry history can only be viewed here. ChipClean does not delete these records or keys.",
+        ),
+        _ => reason,
+    };
+    ui.add(egui::Label::new(explanation).wrap());
+    match scan {
+        None => {
+            ui.label(tr("Не проверено", "Not scanned"));
+        }
+        Some(scan) if scan.errors > 0 || scan.blocked_count > 0 => {
+            ui.label(format::target_scan_summary(Some(scan)));
+            if reason == FIREFOX_MANUAL {
+                ui.add(
+                    egui::Label::new(tr(
+                        "Закройте Firefox и повторите проверку, чтобы получить число посещений.",
+                        "Close Firefox and scan again to retrieve the visit count.",
+                    ))
+                    .wrap(),
+                );
+            }
+        }
+        Some(scan) => {
+            if !target.registry.is_empty() {
+                ui.label(crate::trf!(
+                    "Записей реестра по данным проверки: {}",
+                    "Registry records in the scan: {}",
+                    scan.registry
+                ));
+            } else {
+                ui.label(crate::trf!(
+                    "Посещений по данным завершённой проверки: {}",
+                    "Visits in the completed scan: {}",
+                    scan.history
+                ));
+            }
+        }
+    }
+}
+
 fn info_card(ui: &mut Ui) {
     widgets::info_panel(
         ui,
         ph::FINGERPRINT,
         crate::i18n::tr("Чистка личных данных", "Privacy cleanup"),
         crate::i18n::tr(
-            "Проверяйте профиль и выбранные данные: история Firefox доступна только для проверки. Удаление других личных данных может быть необратимым; закройте браузеры перед очисткой.",
-            "Review the profile and selected data. Firefox history is scan-only. Other personal data may be permanently deleted; close browsers before cleaning.",
+            "Проверьте профиль и выбранные данные: история Firefox и записи реестра доступны только для просмотра. Удаление других личных данных может быть необратимым; закройте браузеры перед очисткой.",
+            "Review the profile and selected data. Firefox history and registry records are scan-only. Other personal data may be permanently deleted; close browsers before cleaning.",
         ),
         ACCENT,
         |ui| {
