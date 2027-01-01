@@ -1,6 +1,4 @@
-use egui::{
-    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke, Ui, Vec2,
-};
+use egui::{Align2, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke, Ui, Vec2};
 use egui_phosphor::regular as ph;
 use serde::Deserialize;
 
