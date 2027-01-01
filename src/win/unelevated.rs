@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::{
     DuplicateTokenEx, EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
     SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_INFORMATION_CLASS,
@@ -59,6 +59,120 @@ fn token_data(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<usize
     }
     .context("не удалось проверить данные токена")?;
     Ok(data)
+}
+
+/// A task's principal must resolve to the user represented by the running
+/// process token; the owner descriptor is checked independently. Never infer
+/// ownership from the task name.
+pub(crate) struct CurrentTaskUser {
+    pub(crate) sid: String,
+    owner_sid: String,
+    account_name: Option<String>,
+}
+
+impl CurrentTaskUser {
+    pub(crate) fn read() -> Result<Self> {
+        use windows::Win32::Security::{TOKEN_OWNER, TokenOwner};
+        let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+        let user_data = token_data(token.0, TokenUser)?;
+        let owner_data = token_data(token.0, TokenOwner)?;
+        let user = unsafe { &*user_data.as_ptr().cast::<TOKEN_USER>() };
+        let owner = unsafe { &*owner_data.as_ptr().cast::<TOKEN_OWNER>() };
+        let sid = sid_string(user.User.Sid)?;
+        let owner_sid = sid_string(owner.Owner)?;
+        let account_name = qualified_account(user.User.Sid).ok();
+        Ok(Self {
+            sid,
+            owner_sid,
+            account_name,
+        })
+    }
+
+    pub(crate) fn matches(&self, account: &str) -> bool {
+        account.eq_ignore_ascii_case(&self.sid)
+            || self
+                .account_name
+                .as_ref()
+                .is_some_and(|name| account.eq_ignore_ascii_case(name))
+    }
+
+    pub(crate) fn owns_descriptor(&self, sddl: &str) -> Result<bool> {
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::{GetSecurityDescriptorOwner, PSECURITY_DESCRIPTOR, PSID};
+        let wide = crate::win::wide(sddl);
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .context("не удалось прочитать владельца задачи")?;
+        let result = (|| {
+            let mut owner = PSID::default();
+            let mut defaulted = windows::core::BOOL::default();
+            unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) }?;
+            let sid = sid_string(owner)?;
+            Ok(sid == self.sid || sid == self.owner_sid)
+        })();
+        let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+        result
+    }
+}
+
+fn sid_string(sid: windows::Win32::Security::PSID) -> Result<String> {
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    let mut raw = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(sid, &mut raw) }?;
+    let result =
+        unsafe { raw.to_string() }.context("не удалось прочитать идентификатор пользователя");
+    let _ = unsafe { LocalFree(Some(HLOCAL(raw.0.cast()))) };
+    result
+}
+
+fn qualified_account(sid: windows::Win32::Security::PSID) -> Result<String> {
+    use windows::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+    let (mut name_len, mut domain_len) = (0, 0);
+    let mut kind = SID_NAME_USE::default();
+    let _ = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            None,
+            &mut name_len,
+            None,
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    if name_len == 0 || domain_len == 0 || name_len > 4096 || domain_len > 4096 {
+        bail!("не удалось определить полное имя пользователя");
+    }
+    let mut name = vec![0u16; name_len as usize];
+    let mut domain = vec![0u16; domain_len as usize];
+    unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_len,
+            &mut kind,
+        )
+    }?;
+    let name = String::from_utf16_lossy(&name)
+        .trim_end_matches('\0')
+        .to_owned();
+    let domain = String::from_utf16_lossy(&domain)
+        .trim_end_matches('\0')
+        .to_owned();
+    if name.is_empty() || domain.is_empty() {
+        bail!("не удалось определить полное имя пользователя");
+    }
+    Ok(format!("{domain}\\{name}"))
 }
 
 fn token_u32(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<u32> {

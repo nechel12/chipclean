@@ -503,15 +503,7 @@ fn enable_disabled(
             key.set_bytes(value_name, value_type, value_bytes)
                 .map_err(|err| anyhow!("не удалось восстановить значение: {err}"))?;
 
-            store.entries.remove(position);
-            if let Err(err) = save_store(store_path, &store) {
-                return match key.remove_value(value_name) {
-                    Ok(()) => Err(err.context("не удалось сохранить состояние; значение удалено")),
-                    Err(restore_err) => Err(anyhow!(
-                        "Не удалось сохранить состояние: {err}; откат восстановления не удался: {restore_err}"
-                    )),
-                };
-            }
+            finish_restore_index(&mut store, position, |store| save_store(store_path, store))?;
 
             journal(json!({
                 "ts": now(),
@@ -548,19 +540,7 @@ fn enable_disabled(
                 )
             })?;
 
-            store.entries.remove(position);
-            if let Err(err) = save_store(store_path, &store) {
-                return match fs_move::move_path(&destination, stored_path) {
-                    Ok(()) => {
-                        Err(err
-                            .context("не удалось сохранить состояние; файл возвращён в карантин"))
-                    }
-                    Err(restore_err) => Err(anyhow!(
-                        "Не удалось сохранить состояние: {err}; откат восстановления не удался: {restore_err}; файл: {}",
-                        destination.display()
-                    )),
-                };
-            }
+            finish_restore_index(&mut store, position, |store| save_store(store_path, store))?;
 
             journal(json!({
                 "ts": now(),
@@ -573,6 +553,18 @@ fn enable_disabled(
             Ok("Включено".to_owned())
         }
     }
+}
+
+fn finish_restore_index(
+    store: &mut DisabledStore,
+    position: usize,
+    save: impl FnOnce(&DisabledStore) -> Result<()>,
+) -> Result<()> {
+    store.entries.remove(position);
+    // The value/file is already restored. If persisting the index fails, keep
+    // the restored copy in place; a second destructive operation could remove
+    // modifications made by its owner after restoration.
+    save(store).context("Объект восстановлен, но обновление индекса не подтверждено; проверьте состояние и обновите список.")
 }
 
 pub fn purge_folder_quarantine_metadata() -> Result<()> {
@@ -694,6 +686,30 @@ mod tests {
             },
         };
         assert!(validate_user_scope(&entry).is_err());
+    }
+
+    #[test]
+    fn failed_restore_index_write_does_not_remove_restored_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("restored.lnk");
+        fs::write(&original, b"restored then modified").unwrap();
+        let mut store = DisabledStore {
+            entries: vec![DisabledEntry {
+                source: StartupSource::UserFolder,
+                title: "Test".into(),
+                command: "test.lnk".into(),
+                disabled_at: now(),
+                kind: DisabledKind::Folder {
+                    original_path: original.clone(),
+                    stored_path: dir.path().join("stored.lnk"),
+                },
+            }],
+        };
+        let persisted = dir.path().join("index.json");
+        save_store(&persisted, &store).unwrap();
+        assert!(finish_restore_index(&mut store, 0, |_| bail!("simulated save failure")).is_err());
+        assert_eq!(fs::read(original).unwrap(), b"restored then modified");
+        assert_eq!(load_store(&persisted).unwrap().entries.len(), 1);
     }
 
     #[test]

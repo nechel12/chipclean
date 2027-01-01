@@ -62,6 +62,7 @@ pub struct TracesState {
     pub message: Option<Message>,
     pub focus_program: Option<String>,
     loaded: bool,
+    mutations_enabled: bool,
     cancel: Arc<AtomicBool>,
     rx: Option<Receiver<TraceScanEvent>>,
     handle: Option<JoinHandle<()>>,
@@ -90,6 +91,7 @@ impl TracesState {
             message: None,
             focus_program: None,
             loaded: false,
+            mutations_enabled: !crate::win::elevation::is_elevated(),
             cancel: Arc::new(AtomicBool::new(false)),
             rx: None,
             handle: None,
@@ -198,8 +200,13 @@ impl TracesState {
         }
     }
 
+    pub fn mutations_enabled(&self) -> bool {
+        self.mutations_enabled
+    }
+
     pub fn can_process(&self) -> bool {
-        self.focus_program.is_none()
+        self.mutations_enabled()
+            && self.focus_program.is_none()
             && matches!(
                 self.scan,
                 TraceScanState::Done {
@@ -295,7 +302,7 @@ impl TracesState {
     }
 
     pub fn restore(&mut self, index: usize) {
-        if self.focus_program.is_some() || self.is_mutating() {
+        if !self.mutations_enabled() || self.focus_program.is_some() || self.is_mutating() {
             return;
         }
         let Some(entry) = self.quarantined.get(index).cloned() else {
@@ -428,6 +435,7 @@ mod tests {
     #[test]
     fn diagnostic_and_cancelled_scans_cannot_mutate() {
         let mut state = TracesState::new();
+        state.mutations_enabled = true;
         state.scanned_categories = state.selected.clone();
         let sample = TraceEntry {
             category: TraceCategoryId::BrokenShortcuts,

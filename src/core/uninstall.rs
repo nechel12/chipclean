@@ -291,34 +291,24 @@ fn build_program_command(
     uninstall: Option<&str>,
     quiet_uninstall: Option<&str>,
 ) -> Option<(ProgramCommand, String, bool)> {
-    if windows_installer {
-        if let Some(code) = product_code {
-            return Some((
-                ProgramCommand::Msi {
-                    product_code: code.to_owned(),
-                },
-                format!("msiexec.exe /X {code}"),
-                false,
-            ));
-        }
-
-        if let Some(command) = uninstall
-            && let Some(code) = extract_msi_product_code(command)
+    // Do not infer the product to remove merely from another executable's
+    // arguments or a standalone ProductCode value. Only a parsed, recognizable
+    // Windows Installer command is eligible for the /I-to-/X conversion.
+    let (command, quiet) = if let Some(command) = uninstall {
+        (command, false)
+    } else {
+        (quiet_uninstall?, true)
+    };
+    let expanded = expand_env(command);
+    let (executable, arguments) = split_command_line(&expanded).ok()?;
+    if is_msi_executable(&executable, crate::win::paths::windows_dir().as_deref()) {
+        let code = extract_msi_product_code(&arguments)?;
+        if windows_installer
+            && let Some(expected) = product_code
+            && (!valid_product_code(expected) || !expected.eq_ignore_ascii_case(&code))
         {
-            return Some((
-                ProgramCommand::Msi {
-                    product_code: code.clone(),
-                },
-                format!("msiexec.exe /X {code}"),
-                false,
-            ));
+            return None;
         }
-    }
-
-    if let Some(command) = uninstall
-        && command.to_ascii_lowercase().contains("msiexec")
-        && let Some(code) = extract_msi_product_code(command)
-    {
         return Some((
             ProgramCommand::Msi {
                 product_code: code.clone(),
@@ -327,20 +317,7 @@ fn build_program_command(
             false,
         ));
     }
-
-    if let Some(command) = uninstall
-        && let Some(parsed) = parse_command(command)
-    {
-        return Some((parsed.0, parsed.1, false));
-    }
-
-    if let Some(command) = quiet_uninstall
-        && let Some(parsed) = parse_command(command)
-    {
-        return Some((parsed.0, parsed.1, true));
-    }
-
-    None
+    parse_command(command).map(|(command, display)| (command, display, quiet))
 }
 
 fn parse_command(command: &str) -> Option<(ProgramCommand, String)> {
@@ -391,21 +368,51 @@ fn split_command_line(command: &str) -> Result<(String, Vec<String>)> {
     result
 }
 
-fn extract_msi_product_code(command: &str) -> Option<String> {
-    let upper = command.to_ascii_uppercase();
-    for prefix in ["/I", "/X", "-I", "-X"] {
-        let Some(position) = upper.find(prefix) else {
-            continue;
-        };
-        let rest = &command[position + prefix.len()..];
-        if let Some(start) = rest.find('{')
-            && let Some(end) = rest[start..].find('}')
+fn is_msi_executable(executable: &str, windows_dir: Option<&Path>) -> bool {
+    if executable.eq_ignore_ascii_case("msiexec.exe") {
+        return true;
+    }
+    let path = Path::new(executable);
+    path.is_absolute()
+        && windows_dir.is_some_and(|root| {
+            ["System32", "SysWOW64"].iter().any(|folder| {
+                root.join(folder)
+                    .join("msiexec.exe")
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(executable)
+            })
+        })
+}
+
+fn extract_msi_product_code(arguments: &[String]) -> Option<String> {
+    let mut found = None;
+    let mut iter = arguments.iter();
+    while let Some(argument) = iter.next() {
+        let flag = argument.get(..2).unwrap_or("");
+        if ["/i", "/x", "-i", "-x"]
+            .iter()
+            .any(|expected| flag.eq_ignore_ascii_case(expected))
         {
-            return Some(rest[start..=start + end].to_owned());
+            if found.is_some() {
+                return None;
+            }
+            let code = if argument.len() == 2 {
+                iter.next()?.as_str()
+            } else {
+                argument.get(2..)?
+            };
+            if !valid_product_code(code) {
+                return None;
+            }
+            found = Some(code.to_owned());
+        } else if !["/qn", "/qb", "/quiet", "/passive", "/norestart"]
+            .iter()
+            .any(|allowed| argument.eq_ignore_ascii_case(allowed))
+        {
+            return None;
         }
     }
-
-    None
+    found
 }
 
 fn expand_env(input: &str) -> String {
@@ -501,20 +508,58 @@ mod tests {
 
     #[test]
     fn builds_msi_from_uninstall_string_without_flag() {
-        let (command, display, quiet) =
-            build_program_command(false, None, Some(r#"MsiExec.exe /I{ABC}"#), None).unwrap();
+        let (command, display, quiet) = build_program_command(
+            false,
+            None,
+            Some(r"MsiExec.exe /I{11111111-2222-3333-4444-555555555555}"),
+            None,
+        )
+        .unwrap();
         assert!(matches!(command, ProgramCommand::Msi { .. }));
         assert!(display.starts_with("msiexec.exe /X"));
         assert!(!quiet);
     }
 
     #[test]
-    fn extracts_product_code_from_msi_string() {
+    fn validates_exact_msi_executable_and_arguments() {
+        let code = "{11111111-2222-3333-4444-555555555555}";
+        let root = Path::new(r"C:\Windows");
+        assert!(is_msi_executable("MsiExec.exe", Some(root)));
+        assert!(is_msi_executable(
+            r"C:\Windows\System32\msiexec.exe",
+            Some(root)
+        ));
+        assert!(!is_msi_executable(r"C:\Apps\msiexec.exe", Some(root)));
+        assert!(!is_msi_executable(r"C:\Apps\custom.exe", Some(root)));
         assert_eq!(
-            extract_msi_product_code(r#"MsiExec.exe /I{ABC}"#),
-            Some("{ABC}".to_owned())
+            extract_msi_product_code(&[format!("/I{code}"), "/quiet".into()]),
+            Some(code.into())
         );
-        assert_eq!(extract_msi_product_code(r#"C:\App\uninstall.exe"#), None);
+        assert_eq!(
+            extract_msi_product_code(&["/I".into(), code.into()]),
+            Some(code.into())
+        );
+        assert!(extract_msi_product_code(&["/I{ABC}".into()]).is_none());
+        assert!(extract_msi_product_code(&["/install".into(), code.into()]).is_none());
+        assert!(extract_msi_product_code(&[format!("/I{code}"), format!("/X{code}")]).is_none());
+        assert!(build_program_command(true, Some(code), None, None).is_none());
+        let ordinary = format!(r"C:\Tools\remove.exe /info msiexec /I{code}");
+        assert!(matches!(
+            build_program_command(false, None, Some(&ordinary), None)
+                .unwrap()
+                .0,
+            ProgramCommand::Command { .. }
+        ));
+        let other = "{00000000-0000-0000-0000-000000000000}";
+        assert!(
+            build_program_command(
+                true,
+                Some(other),
+                Some(&format!("msiexec.exe /I{code}")),
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]

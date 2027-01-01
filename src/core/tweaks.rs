@@ -149,11 +149,24 @@ fn read_value(info: &TweakInfo) -> Result<Option<Value>> {
         Err(err) if missing(err.code().0) => return Ok(None),
         Err(err) => return Err(err).context("не удалось открыть значение твика"),
     };
-    match key.get_value(info.value.unwrap_or("")) {
+    read_from_key(&key, info.value.unwrap_or(""))
+}
+
+fn read_from_key(key: &Key, name: &str) -> Result<Option<Value>> {
+    match key.get_value(name) {
         Ok(value) => Ok(Some(value)),
         Err(err) if missing(err.code().0) => Ok(None),
         Err(err) => Err(err).context("не удалось прочитать значение твика"),
     }
+}
+
+fn require_unchanged(expected: Option<&Value>, current: Option<&Value>) -> Result<()> {
+    if expected != current {
+        anyhow::bail!(
+            "Значение изменилось после создания резервной копии. Обновите список и подтвердите изменение заново."
+        );
+    }
+    Ok(())
 }
 
 fn display_value(info: &TweakInfo, value: &Value) -> Option<String> {
@@ -245,15 +258,15 @@ pub fn apply(info: &TweakInfo, enable: bool) -> Result<TweakApplyOutcome> {
         });
     };
 
-    let previous = read_value(info)?;
-    backup_reg(info, previous.as_ref())?;
-    let previous = previous
+    let previous_raw = read_value(info)?;
+    backup_reg(info, previous_raw.as_ref())?;
+    let previous = previous_raw
         .as_ref()
         .and_then(|value| display_value(info, value));
 
     let target = if enable { on_value } else { off_value };
     let target = to_applied(target);
-    write_target(info, &target)?;
+    write_target(info, &target, previous_raw.as_ref())?;
 
     record_journal(info, "tweak_applied", previous.as_deref(), Some(&target))?;
 
@@ -265,9 +278,9 @@ pub fn apply(info: &TweakInfo, enable: bool) -> Result<TweakApplyOutcome> {
 
 /// Восстанавливает значение твика по умолчанию.
 pub fn reset(info: &TweakInfo) -> Result<TweakApplyOutcome> {
-    let previous = read_value(info)?;
-    backup_reg(info, previous.as_ref())?;
-    let previous = previous
+    let previous_raw = read_value(info)?;
+    backup_reg(info, previous_raw.as_ref())?;
+    let previous = previous_raw
         .as_ref()
         .and_then(|value| display_value(info, value));
 
@@ -286,7 +299,7 @@ pub fn reset(info: &TweakInfo) -> Result<TweakApplyOutcome> {
         TweakKind::Floating { default_value, .. } => default_value,
     };
     let target = to_applied(target);
-    write_target(info, &target)?;
+    write_target(info, &target, previous_raw.as_ref())?;
 
     record_journal(info, "tweak_reset", previous.as_deref(), Some(&target))?;
 
@@ -324,12 +337,12 @@ pub fn apply_value(info: &TweakInfo, value: &str) -> Result<TweakApplyOutcome> {
         ValueType::String => AppliedValue::Text(value.to_owned()),
     };
 
-    let previous = read_value(info)?;
-    backup_reg(info, previous.as_ref())?;
-    let previous = previous
+    let previous_raw = read_value(info)?;
+    backup_reg(info, previous_raw.as_ref())?;
+    let previous = previous_raw
         .as_ref()
         .and_then(|value| display_value(info, value));
-    write_target(info, &target)?;
+    write_target(info, &target, previous_raw.as_ref())?;
     record_journal(
         info,
         "tweak_value_applied",
@@ -343,39 +356,46 @@ pub fn apply_value(info: &TweakInfo, value: &str) -> Result<TweakApplyOutcome> {
     })
 }
 
-fn write_target(info: &TweakInfo, target: &AppliedValue) -> Result<()> {
-    if matches!(target, AppliedValue::Absent)
-        || matches!(target, AppliedValue::Text(text) if text.is_empty())
-    {
-        let key = match info.root.root().options().read().write().open(info.key) {
-            Ok(key) => key,
-            Err(err) if missing(err.code().0) => return Ok(()),
-            Err(err) => return Err(err).context("не удалось открыть значение для удаления"),
-        };
-        return match key.remove_value(info.value.unwrap_or("")) {
-            Ok(()) => Ok(()),
-            Err(err) if missing(err.code().0) => Ok(()),
-            Err(err) => Err(err).context("не удалось удалить значение твика"),
-        };
-    }
-    let key = info
-        .root
-        .root()
-        .create(info.key)
-        .with_context(|| format!("не удалось открыть ключ реестра {}", full_path(info)))?;
+fn write_target(info: &TweakInfo, target: &AppliedValue, expected: Option<&Value>) -> Result<()> {
+    let remove = matches!(target, AppliedValue::Absent)
+        || matches!(target, AppliedValue::Text(text) if text.is_empty());
+    let root = info.root.root();
+    let key = match root.options().read().write().open(info.key) {
+        Ok(key) => key,
+        Err(err) if missing(err.code().0) => {
+            require_unchanged(expected, None)?;
+            if remove {
+                return Ok(());
+            }
+            root.create(info.key)
+                .with_context(|| format!("не удалось создать ключ реестра {}", full_path(info)))?
+        }
+        Err(err) => return Err(err).context("не удалось открыть значение для изменения"),
+    };
     let name = info.value.unwrap_or("");
-
+    // Read through the very handle used for the write. This catches changes
+    // during backup creation. Registry APIs don't offer an atomic value CAS;
+    // a concurrent writer can still race after this final observation.
+    let actual = read_from_key(&key, name)?;
+    require_unchanged(expected, actual.as_ref())?;
+    if remove {
+        if actual.is_none() {
+            return Ok(());
+        }
+        return key
+            .remove_value(name)
+            .context("не удалось удалить значение твика");
+    }
     match target {
         AppliedValue::Dword(number) => {
-            key.set_u32(name, *number).with_context(|| {
-                format!("не удалось записать значение `{number}` для {}", info.title)
-            })?;
+            key.set_u32(name, *number)
+                .with_context(|| format!("не удалось записать значение для {}", info.title))?;
         }
         AppliedValue::Text(text) => {
             key.set_string(name, text)
                 .with_context(|| format!("не удалось записать значение для {}", info.title))?;
         }
-        AppliedValue::Absent => unreachable!("removal handled before key creation"),
+        AppliedValue::Absent => unreachable!("removal handled before setting a value"),
     }
     Ok(())
 }
@@ -560,6 +580,20 @@ mod tests {
         assert!(validate_backup_type(4, &[0, 0, 0]).is_err());
         assert!(validate_backup_type(11, &[0; 8]).is_ok());
         assert!(validate_backup_type(3, &[0xff, 0x00]).is_ok());
+    }
+
+    #[test]
+    fn prewrite_check_refuses_changed_type_bytes_or_absence() {
+        let first = Value::from(1u32);
+        let other = Value::from(2u32);
+        let mut changed_type = first.clone();
+        changed_type.set_ty(Type::from(3));
+        assert!(require_unchanged(Some(&first), Some(&first)).is_ok());
+        assert!(require_unchanged(None, None).is_ok());
+        assert!(require_unchanged(Some(&first), Some(&other)).is_err());
+        assert!(require_unchanged(Some(&first), Some(&changed_type)).is_err());
+        assert!(require_unchanged(None, Some(&first)).is_err());
+        assert!(require_unchanged(Some(&first), None).is_err());
     }
 
     #[test]

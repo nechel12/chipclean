@@ -21,6 +21,10 @@ pub fn show(ui: &mut Ui, state: &mut TracesState) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             info_card(ui);
+            if !state.mutations_enabled() {
+                ui.add_space(10.0);
+                widgets::inline_hint(ui, ph::WARNING, "В повышенном режиме доступна только диагностика следов. Перемещение в карантин, удаление и автоматическое восстановление отключены; ранее сохранённые записи не изменяются.", WARNING);
+            }
             if let Some(program) = &state.focus_program {
                 ui.add_space(10.0);
                 widgets::inline_hint(
@@ -42,8 +46,10 @@ pub fn show(ui: &mut Ui, state: &mut TracesState) {
             ui.add_space(14.0);
             findings(ui, state);
             ui.add_space(14.0);
-            if state.focus_program.is_none() {
+            if state.focus_program.is_none() && state.mutations_enabled() {
                 quarantine(ui, state);
+            } else if !state.quarantined.is_empty() {
+                ui.label(format!("Сохранено в карантине: {}. В этом режиме записи доступны только для диагностики.", state.quarantined.len()));
             }
         });
 
@@ -385,7 +391,8 @@ fn findings(ui: &mut Ui, state: &mut TracesState) {
     );
     ui.add_space(6.0);
 
-    let can_select = state.focus_program.is_none()
+    let can_select = state.mutations_enabled()
+        && state.focus_program.is_none()
         && !state.is_mutating()
         && state.selected == state.scanned_categories
         && matches!(

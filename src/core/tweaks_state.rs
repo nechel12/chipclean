@@ -147,7 +147,7 @@ impl TweaksState {
         self.scan();
         for entry in &mut self.entries {
             if let Some((_, requested)) = failed.iter().find(|(id, _)| *id == entry.info.id)
-                && entry.current.is_some_and(|actual| actual != *requested)
+                && entry.current != Some(*requested)
             {
                 entry.pending = Some(*requested);
             }

@@ -54,6 +54,32 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Keep local singleton semantics for forwarding same-session UI requests,
+    // and separately block conflicting system operations across Windows logon
+    // sessions. Unable to open the global mutex means no mutations.
+    let machine_instance = match SingleInstance::new(r"Global\ru.chipclean.system-operations") {
+        Ok(instance) => instance,
+        Err(err) if background.is_some() => {
+            return Err(err).context("не удалось получить глобальную блокировку очистки");
+        }
+        Err(err) => {
+            win::dialog::error(
+                "ChipClean",
+                &format!("Не удалось получить глобальную блокировку:\n{err}"),
+            );
+            return Ok(());
+        }
+    };
+    if !machine_instance.is_single() {
+        if background.is_none() {
+            win::dialog::error(
+                "ChipClean",
+                "ChipClean уже работает в другом сеансе. Закройте другой экземпляр.",
+            );
+        }
+        return Ok(());
+    }
+
     if let Some(logon) = background {
         // A scheduled task never elevates and must share the GUI's instance lock.
         let settings = config::load();
@@ -72,6 +98,7 @@ fn main() -> Result<()> {
     );
 
     if !elevated && !dev_elevation_bypass() {
+        drop(machine_instance);
         drop(instance);
         if let Err(err) = win::elevation::relaunch_elevated() {
             tracing::warn!(%err, "elevation failed");
@@ -146,14 +173,140 @@ fn background_enabled(settings: &config::Settings, logon: bool) -> bool {
     }
 }
 
+// Use only reviewed, disposable user-profile targets. New categories and
+// unexpected paths are excluded even if a future catalog marks them Safe.
+fn background_categories() -> Vec<core::model::CleanupCategory> {
+    use crate::core::model::{CategoryId, PathSource, Risk, ScanTarget};
+    let allowed_subpaths = |id| -> &'static [&'static str] {
+        match id {
+            CategoryId::EdgeCache => &[
+                r"Microsoft\Edge\User Data\*\Cache\Cache_Data",
+                r"Microsoft\Edge\User Data\*\Code Cache",
+                r"Microsoft\Edge\User Data\*\GPUCache",
+            ],
+            CategoryId::ChromeCache => &[
+                r"Google\Chrome\User Data\*\Cache\Cache_Data",
+                r"Google\Chrome\User Data\*\Code Cache",
+                r"Google\Chrome\User Data\*\GPUCache",
+            ],
+            CategoryId::FirefoxCache => &[
+                r"Mozilla\Firefox\Profiles\*\cache2",
+                r"Mozilla\Firefox\Profiles\*\startupCache",
+                r"Mozilla\Firefox\Profiles\*\shader-cache",
+            ],
+            CategoryId::NvidiaDx => &[r"NVIDIA\DXCache"],
+            CategoryId::NvidiaGl => &[r"NVIDIA\GLCache"],
+            CategoryId::DirectXShader => &["D3DSCache", r"Microsoft\DirectX Shader Cache"],
+            _ => &[],
+        }
+    };
+    core::catalog::catalog()
+        .into_iter()
+        .filter(|category| {
+            category.default_enabled
+                && category.risk == Risk::Safe
+                && !category.requires_admin
+                && !category.extra_confirmation
+                && !category.max_only
+        })
+        .filter_map(|mut category| {
+            if category.id == CategoryId::TempUser {
+                category.targets = category
+                    .targets
+                    .into_iter()
+                    .filter_map(|target| match target {
+                        ScanTarget::Path {
+                            source: PathSource::UserTemp,
+                            min_age_days,
+                            max_depth,
+                        } => Some(ScanTarget::Path {
+                            source: PathSource::Env {
+                                var: "LOCALAPPDATA",
+                                sub: "Temp",
+                            },
+                            min_age_days: min_age_days.max(7),
+                            max_depth,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+            } else {
+                let allowed = allowed_subpaths(category.id);
+                category.targets.retain(|target| {
+                    matches!(target,
+                    ScanTarget::Path { source: PathSource::Env { var: "LOCALAPPDATA", sub }, .. }
+                    if allowed.contains(sub))
+                });
+            }
+            (!category.targets.is_empty()).then_some(category)
+        })
+        .collect()
+}
+
+struct BackgroundOutcome {
+    summary: serde_json::Value,
+    error: Option<String>,
+}
+
+fn failed_background(message: String) -> BackgroundOutcome {
+    BackgroundOutcome {
+        summary: serde_json::json!({ "ts": chrono::Utc::now().to_rfc3339(), "event": "background_failed", "message": message }),
+        error: Some(message),
+    }
+}
+
+fn background_outcome(
+    events: impl IntoIterator<Item = core::cleaner::CleanEvent>,
+) -> BackgroundOutcome {
+    for event in events {
+        match event {
+            core::cleaner::CleanEvent::Finished {
+                bytes,
+                files,
+                errors,
+                elapsed,
+                cancelled,
+                ..
+            } => {
+                let (event, error) = if cancelled {
+                    (
+                        "background_cancelled",
+                        Some("Фоновая очистка была отменена".to_owned()),
+                    )
+                } else if errors > 0 {
+                    (
+                        "background_partial",
+                        Some(format!(
+                            "Фоновая очистка завершилась частично: ошибок {errors}"
+                        )),
+                    )
+                } else {
+                    ("background_finished", None)
+                };
+                return BackgroundOutcome {
+                    summary: serde_json::json!({
+                        "ts": chrono::Utc::now().to_rfc3339(), "event": event,
+                        "bytes": bytes, "files": files, "errors": errors,
+                        "cancelled": cancelled, "elapsed_ms": elapsed.as_millis(),
+                    }),
+                    error,
+                };
+            }
+            core::cleaner::CleanEvent::Failed(message) => return failed_background(message),
+            _ => {}
+        }
+    }
+    failed_background("Поток очистки завершился без итогового события".to_owned())
+}
+
 /// Запускает фоновую очистку (планировщик задач) без графического интерфейса.
 fn run_background_cleanup(settings: config::Settings) -> Result<()> {
     let _log_guard = init_logging()?;
 
-    let categories: Vec<_> = core::catalog::catalog()
-        .into_iter()
-        .filter(|category| category.default_enabled)
-        .collect();
+    let categories = background_categories();
+    if categories.is_empty() {
+        anyhow::bail!("нет разрешённых правил фоновой очистки");
+    }
 
     tracing::info!(categories = categories.len(), "background cleanup start");
 
@@ -167,61 +320,82 @@ fn run_background_cleanup(settings: config::Settings) -> Result<()> {
         tx,
     );
 
-    for event in rx {
-        match event {
-            core::cleaner::CleanEvent::Finished {
-                bytes,
-                files,
-                errors,
-                elapsed,
-                cancelled,
-                ..
-            } => {
-                tracing::info!(
-                    %bytes,
-                    %files,
-                    milliseconds = elapsed.as_millis(),
-                    %cancelled,
-                    "background cleanup finished"
-                );
-                let summary = serde_json::json!({
-                    "ts": chrono::Utc::now().to_rfc3339(),
-                    "event": "background_finished",
-                    "bytes": bytes,
-                    "files": files,
-                    "errors": errors,
-                    "cancelled": cancelled,
-                    "elapsed_ms": elapsed.as_millis(),
-                });
-                let _ =
-                    core::fs_atomic::write_json_atomic(&config::background_result_path(), &summary);
-                if cancelled {
-                    anyhow::bail!("фоновая очистка была отменена");
-                }
-                break;
-            }
-            core::cleaner::CleanEvent::Failed(message) => {
-                tracing::error!(%message, "background cleanup failed");
-                let summary = serde_json::json!({
-                    "ts": chrono::Utc::now().to_rfc3339(),
-                    "event": "background_failed",
-                    "message": message,
-                });
-                let _ =
-                    core::fs_atomic::write_json_atomic(&config::background_result_path(), &summary);
-                anyhow::bail!("фоновая очистка не удалась: {message}");
-            }
-            _ => {}
-        }
+    let mut outcome = background_outcome(rx);
+    if handle.join().is_err() {
+        outcome = failed_background("Поток фоновой очистки аварийно завершился".to_owned());
     }
-
-    let _ = handle.join();
+    core::fs_atomic::write_json_atomic(&config::background_result_path(), &outcome.summary)
+        .context("не удалось записать итог фоновой очистки")?;
+    if let Some(message) = outcome.error {
+        tracing::error!(%message, "background cleanup not confirmed");
+        anyhow::bail!("{message}");
+    }
+    tracing::info!("background cleanup finished");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn background_policy_only_allows_reviewed_local_cache_targets() {
+        use crate::core::model::{CategoryId, PathSource, Risk, ScanTarget};
+        let categories = background_categories();
+        let ids: Vec<_> = categories.iter().map(|category| category.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                CategoryId::TempUser,
+                CategoryId::EdgeCache,
+                CategoryId::ChromeCache,
+                CategoryId::FirefoxCache,
+                CategoryId::NvidiaDx,
+                CategoryId::NvidiaGl,
+                CategoryId::DirectXShader
+            ]
+        );
+        for category in categories {
+            assert_eq!(category.risk, Risk::Safe);
+            assert!(!category.requires_admin && !category.extra_confirmation && !category.max_only);
+            for target in category.targets {
+                assert!(
+                    matches!(target, ScanTarget::Path { source: PathSource::Env { var: "LOCALAPPDATA", sub }, .. }
+                    if !sub.contains("CacheStorage"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn background_worker_needs_a_successful_terminal_event() {
+        use crate::core::cleaner::CleanEvent;
+        assert!(
+            background_outcome([CleanEvent::Started {
+                total_categories: 1
+            }])
+            .error
+            .is_some()
+        );
+        assert_eq!(
+            background_outcome([CleanEvent::Failed("test".into())]).summary["event"],
+            "background_failed"
+        );
+        let done = |errors, cancelled| CleanEvent::Finished {
+            bytes: 42,
+            files: 1,
+            errors,
+            elapsed: std::time::Duration::ZERO,
+            cancelled,
+        };
+        assert_eq!(
+            background_outcome([done(1, false)]).summary["event"],
+            "background_partial"
+        );
+        assert!(background_outcome([done(1, false)]).error.is_some());
+        assert!(background_outcome([done(0, true)]).error.is_some());
+        assert!(background_outcome([done(0, false)]).error.is_none());
+    }
+
     #[test]
     fn scheduled_triggers_require_independent_consent() {
         let mut settings = config::Settings::default();
