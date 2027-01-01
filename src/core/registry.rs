@@ -1406,11 +1406,53 @@ enum RegistryPrecondition {
     Tree(crate::core::hash::Sha256Digest),
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct UndoEntry {
+    id: String,
+    hive: String,
+    key_path: String,
+    value_name: String,
+    file: String,
+    digest: crate::core::hash::Sha256Digest,
+    deleted: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct CleanupUndoManifest {
+    schema: u32,
+    directory: String,
+    view: String,
+    entries: Vec<UndoEntry>,
+}
+
+const UNDO_MANIFEST: &str = "cleanup-undo.json";
+
 #[derive(Debug, Clone)]
 pub struct RegistryBackup {
     pub dir: PathBuf,
     pub files: Vec<PathBuf>,
     guards: std::collections::BTreeMap<String, RegistryPrecondition>,
+    undo: CleanupUndoManifest,
+}
+
+impl RegistryBackup {
+    fn undo_digest(&self) -> Result<crate::core::hash::Sha256Digest> {
+        Ok(crate::core::hash::sha256_bytes(&serde_json::to_vec(
+            &self.undo,
+        )?))
+    }
+
+    fn mark_deleted(&mut self, finding: &RegistryFinding) -> Result<()> {
+        let identity = finding.identity();
+        let entry = self
+            .undo
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == identity)
+            .context("нет записи отката для удалённого значения")?;
+        entry.deleted = true;
+        crate::core::fs_atomic::write_json_atomic_compact(&self.dir.join(UNDO_MANIFEST), &self.undo)
+    }
 }
 
 #[derive(Debug)]
@@ -1435,6 +1477,7 @@ pub enum RegistryCleanEvent {
         elapsed: Duration,
         cancelled: bool,
         backup_dir: PathBuf,
+        undo_digest: crate::core::hash::Sha256Digest,
     },
     Failed(String),
 }
@@ -1458,6 +1501,17 @@ pub fn spawn_clean(
                 return;
             }
 
+            let _mutation = match crate::core::registry_editor::mutation_guard() {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let _ = tx.send(RegistryCleanEvent::Failed(err.to_string()));
+                    return;
+                }
+            };
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(RegistryCleanEvent::Failed("Очистка отменена до изменения реестра.".to_owned()));
+                return;
+            }
             let mut journal = match Journal::open() {
                 Ok(journal) => journal,
                 Err(err) => {
@@ -1479,7 +1533,7 @@ pub fn spawn_clean(
                 return;
             }
 
-            let backup = match create_backup(&findings, &config::backups_dir()) {
+            let mut backup = match create_backup(&findings, &config::backups_dir()) {
                 Ok(backup) => backup,
                 Err(err) => {
                     let _ = journal.record(json!({
@@ -1528,6 +1582,13 @@ pub fn spawn_clean(
                 match &result {
                     Ok(()) => {
                         deleted += 1;
+                        if let Err(err) = backup.mark_deleted(finding) {
+                            let _ = tx.send(RegistryCleanEvent::Failed(format!(
+                                "Значение удалено, но список автоматического отката не удалось записать: {err}. Точная .reg-копия сохранена в {}.",
+                                backup.dir.display()
+                            )));
+                            return;
+                        }
                         if let Err(err) = journal.record(json!({
                             "ts": timestamp(),
                             "event": "registry_delete",
@@ -1583,47 +1644,83 @@ pub fn spawn_clean(
             }));
             let _ = journal.flush();
 
+            let undo_digest = match backup.undo_digest() {
+                Ok(digest) => digest,
+                Err(err) => {
+                    let _ = tx.send(RegistryCleanEvent::Failed(format!("Не удалось проверить журнал отката: {err}")));
+                    return;
+                }
+            };
             let _ = tx.send(RegistryCleanEvent::Finished {
                 deleted,
                 errors,
                 elapsed: started.elapsed(),
                 cancelled,
                 backup_dir: backup.dir,
+                undo_digest,
             });
         })
         .expect("не удалось создать поток очистки реестра")
 }
 
 fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBackup> {
-    let dir = base.join(format!("registry-{}", crate::core::unique_stamp()));
+    use crate::core::registry_export::{self, CapturedKey, ExportView};
+    if findings.iter().any(|finding| !finding.actionable()) {
+        bail!("Удаление целых разделов отключено.");
+    }
+    let directory = format!("registry-{}", crate::core::unique_stamp());
+    let dir = base.join(&directory);
     fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
 
     let guards: std::collections::BTreeMap<_, _> = findings
         .iter()
         .map(|finding| Ok((finding.identity(), capture_precondition(finding)?)))
         .collect::<Result<_>>()?;
-
-    let mut exported = std::collections::BTreeMap::<String, PathBuf>::new();
-
+    let mut undo = CleanupUndoManifest {
+        schema: 1,
+        directory,
+        view: ExportView::Native.provenance().to_owned(),
+        entries: Vec::new(),
+    };
+    let mut files = Vec::new();
     for finding in findings {
-        let (hive, key_path) = finding.backup_target();
-        let full = format!("{}\\{}", hive.reg_name(), key_path);
-        if exported.contains_key(&full) {
-            continue;
-        }
-
-        let filename = format!(
-            "{:03}-{}.reg",
-            exported.len() + 1,
-            sanitize_filename(&key_path)
-        );
-        let recurse = matches!(finding.action, RegistryAction::DeleteKey { .. });
-        let path = export_key_to(hive, &key_path, &dir, filename, recurse)?;
-        exported.insert(full, path);
+        let identity = finding.identity();
+        let Some(RegistryPrecondition::Value(value)) = guards.get(&identity) else {
+            bail!("нет точных исходных данных для {}", finding.key_display);
+        };
+        let RegistryAction::DeleteValue {
+            key_path,
+            value_name,
+        } = &finding.action
+        else {
+            bail!("удаление целых разделов отключено");
+        };
+        let file = format!("{:04}-{}.reg", files.len() + 1, sanitize_filename(key_path));
+        // The inverse of deleting one value is restoring that one value,
+        // never merging a copy of every setting in its parent key.
+        let text = registry_export::render_captured_keys(
+            finding.hive.reg_name(),
+            &[CapturedKey {
+                path: key_path.clone(),
+                values: vec![(value_name.clone(), value.clone())],
+            }],
+            ExportView::Native,
+        )?;
+        let encoded = registry_export::encode_reg_file(&text);
+        let path = dir.join(&file);
+        crate::core::fs_atomic::write_bytes_atomic(&path, &encoded)?;
+        undo.entries.push(UndoEntry {
+            id: identity,
+            hive: finding.hive.reg_name().to_owned(),
+            key_path: key_path.clone(),
+            value_name: value_name.clone(),
+            file,
+            digest: crate::core::hash::sha256_bytes(&encoded),
+            deleted: false,
+        });
+        files.push(path);
     }
 
-    // If a target changed during export, a backup made earlier may no longer
-    // represent the data about to be removed. Fail before any deletion.
     for finding in findings {
         if guards.get(&finding.identity()) != Some(&capture_precondition(finding)?) {
             bail!(
@@ -1632,11 +1729,140 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
             );
         }
     }
-
+    crate::core::fs_atomic::write_json_atomic_compact(&dir.join(UNDO_MANIFEST), &undo)?;
     Ok(RegistryBackup {
         dir,
-        files: exported.into_values().collect(),
+        files,
         guards,
+        undo,
+    })
+}
+
+/// A cleanup-specific inverse, limited to successfully deleted values.
+/// Do not infer completion from file existence or from missing registry data.
+pub(crate) fn undo_cleanup_directory(
+    dir: &Path,
+    expected_digest: crate::core::hash::Sha256Digest,
+) -> Result<(usize, usize)> {
+    let _mutation = crate::core::registry_editor::mutation_guard()?;
+    let path = dir.join(UNDO_MANIFEST);
+    let pinned = crate::core::registry_import::pin_local_file(&path).context(
+        "Нет точного журнала удаления. Для старого бэкапа используйте явный импорт нужного .reg.",
+    )?;
+    let metadata = pinned.metadata()?;
+    if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
+        bail!("журнал отката слишком большой");
+    }
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(fs::File::open(&path)?, 32 * 1024 * 1024 + 1),
+        &mut raw,
+    )?;
+    if raw.len() > 32 * 1024 * 1024 || crate::core::hash::sha256_bytes(&raw) != expected_digest {
+        bail!("Журнал отката изменился после завершения очистки; автоматический откат отменён.");
+    }
+    let manifest: CleanupUndoManifest = serde_json::from_slice(&raw)?;
+    if manifest.schema != 1
+        || dir.file_name().and_then(|name| name.to_str()) != Some(manifest.directory.as_str())
+    {
+        bail!("журнал отката не соответствует каталогу очистки");
+    }
+    let view = match manifest.view.as_str() {
+        "wow32" => crate::core::registry_editor::RegistryView::Wow32,
+        "wow64" => crate::core::registry_editor::RegistryView::Wow64,
+        _ => bail!("неизвестное представление журнала отката"),
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    let mut restored = 0;
+    let mut errors = 0;
+    for entry in manifest.entries.iter().filter(|entry| entry.deleted) {
+        if !seen.insert(entry.id.as_str()) {
+            errors += 1;
+            continue;
+        }
+        let result = undo_entry(dir, entry, view);
+        match result {
+            Ok(()) => restored += 1,
+            Err(err) => {
+                tracing::warn!(%err, "cleanup undo conflict or invalid backup");
+                errors += 1;
+            }
+        }
+    }
+    if restored == 0 && errors > 0 {
+        bail!(
+            "Не удалось безопасно восстановить значения: обнаружены конфликты или неверные копии."
+        );
+    }
+    Ok((restored, errors))
+}
+
+fn undo_entry(
+    dir: &Path,
+    entry: &UndoEntry,
+    view: crate::core::registry_editor::RegistryView,
+) -> Result<()> {
+    use crate::core::{
+        reg_file, registry_editor,
+        registry_import::{self, ImportData},
+    };
+    if Path::new(&entry.file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        != Some(entry.file.as_str())
+    {
+        bail!("недопустимое имя файла отката");
+    }
+    let path = dir.join(&entry.file);
+    let canonical_dir = fs::canonicalize(dir)?;
+    let canonical = fs::canonicalize(&path)?;
+    if !crate::core::path_guard::is_within(&canonical, &canonical_dir) {
+        bail!("копия находится вне каталога отката");
+    }
+    let preview = registry_import::preview(&path)?;
+    if preview.hash != entry.digest
+        || preview.provenance != Some(view)
+        || preview.skipped_keys != 0
+        || preview.skipped_values != 0
+        || preview.keys.len() != 1
+    {
+        bail!("копия не соответствует журналу отката");
+    }
+    let key_plan = &preview.keys[0];
+    let hive = reg_file::parse_hive(&entry.hive).context("неизвестный куст отката")?;
+    if !matches!(
+        hive,
+        registry_editor::EditorHive::Hkcu | registry_editor::EditorHive::Hklm
+    ) || key_plan.hive != hive
+        || key_plan.path != entry.key_path
+        || key_plan.delete
+        || key_plan.values.len() != 1
+    {
+        bail!("область копии не соответствует журналу");
+    }
+    let value = &key_plan.values[0];
+    if value.name != entry.value_name {
+        bail!("имя значения не соответствует журналу");
+    }
+    let ImportData::Bytes { ty, bytes } = &value.data else {
+        bail!("копия не содержит исходного значения");
+    };
+    registry_editor::with_view(view, || {
+        // The containing key must still exist. Creating a replacement would
+        // change its original permissions.
+        let key = registry_editor::open_key_rw(hive, &entry.key_path)?;
+        match key.get_value(&entry.value_name) {
+            Ok(current)
+                if u32::from(current.ty()) == *ty && current.as_ref() == bytes.as_slice() =>
+            {
+                Ok(())
+            }
+            Ok(_) => bail!("значение создано или изменено после очистки; не перезаписываем его"),
+            Err(err) if err.code().0 == 0x8007_0002_u32 as i32 => {
+                registry_import::apply_raw_value(&key, &entry.value_name, *ty, bytes)
+            }
+            Err(err) => Err(err.into()),
+        }
     })
 }
 
@@ -2121,22 +2347,61 @@ mod tests {
             ignored: false,
         };
         let temp = tempfile::tempdir().unwrap();
-        let backup = create_backup(std::slice::from_ref(&finding), temp.path()).unwrap();
-        let guard = backup.guards.get(&finding.identity()).unwrap();
+        assert!(create_backup(std::slice::from_ref(&finding), temp.path()).is_err());
+        let guard = capture_precondition(&finding).unwrap();
         assert!(!finding.actionable());
         assert!(!finding.cleanup_selected());
-        assert!(delete_finding(&finding, guard).is_err());
+        assert!(delete_finding(&finding, &guard).is_err());
         assert!(CURRENT_USER.open(&path).is_ok());
         let child = key.create("NewChild").unwrap();
         child.set_string("Entry", "new").unwrap();
-        assert_ne!(*guard, capture_precondition(&finding).unwrap());
-        let result = delete_finding(&finding, guard);
+        assert_ne!(guard, capture_precondition(&finding).unwrap());
+        let result = delete_finding(&finding, &guard);
         let still_exists = CURRENT_USER.open(join_path(&path, "NewChild")).is_ok();
         drop(child);
         drop(key);
         CURRENT_USER.remove_tree(&parent).unwrap();
         assert!(result.is_err());
         assert!(still_exists);
+    }
+
+    #[test]
+    fn cleanup_undo_restores_only_deleted_value_and_refuses_new_content() {
+        let _guard = crate::core::registry_test_guard();
+        let path = format!(r"Software\ChipCleanTests\{}", crate::core::unique_stamp());
+        let key = CURRENT_USER.create(&path).unwrap();
+        key.set_string("Entry", "before").unwrap();
+        key.set_string("Neighbor", "old").unwrap();
+        let mut finding = value_finding(
+            RegistryCategoryId::Startup,
+            RegistryHive::CurrentUser,
+            &path,
+            "Entry",
+            PathBuf::from(r"C:\missing.exe"),
+            "before".to_owned(),
+            None,
+            false,
+            "test".to_owned(),
+            "test".to_owned(),
+        );
+        finding.recheck = None;
+        let temp = tempfile::tempdir().unwrap();
+        let mut backup = create_backup(std::slice::from_ref(&finding), temp.path()).unwrap();
+        let guard = backup.guards.get(&finding.identity()).unwrap();
+        delete_finding(&finding, guard).unwrap();
+        backup.mark_deleted(&finding).unwrap();
+        key.set_string("Neighbor", "new").unwrap();
+        assert_eq!(
+            undo_cleanup_directory(&backup.dir, backup.undo_digest().unwrap()).unwrap(),
+            (1, 0)
+        );
+        assert_eq!(key.get_string("Entry").unwrap(), "before");
+        assert_eq!(key.get_string("Neighbor").unwrap(), "new");
+        key.set_string("Entry", "unrelated replacement").unwrap();
+        assert!(undo_cleanup_directory(&backup.dir, backup.undo_digest().unwrap()).is_err());
+        assert_eq!(key.get_string("Entry").unwrap(), "unrelated replacement");
+        drop(key);
+        CURRENT_USER.remove_tree(&path).unwrap();
     }
 
     #[test]

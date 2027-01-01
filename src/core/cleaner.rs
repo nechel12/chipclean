@@ -14,6 +14,7 @@ use crossbeam_channel::Sender;
 use super::{
     journal::Journal,
     model::{CategoryId, CleanupCategory, ScanTarget},
+    path_guard::{self, FileStamp},
     scanner::walk_category_files,
 };
 
@@ -200,6 +201,8 @@ fn clean_category(
                 Err(err) => {
                     tracing::warn!(%err, "failed to purge ChipClean quarantine");
                     outcome.errors = outcome.errors.saturating_add(1);
+                    *fatal = Some(err.to_string());
+                    return outcome;
                 }
             }
             continue;
@@ -226,7 +229,10 @@ fn clean_category(
                     cancel.store(true, Ordering::Relaxed);
                     return outcome;
                 }
-                crate::win::recycle_bin::RecycleBinInfo::default()
+                *fatal = Some(format!(
+                    "Не удалось проверить корзину; очистка отменена: {err}"
+                ));
+                return outcome;
             }
         };
         match crate::win::recycle_bin::empty() {
@@ -258,12 +264,12 @@ fn clean_category(
         downloads_days,
         cancel,
         not_modified_after,
-        |path, metadata| {
+        |path, metadata, stamp| {
             if fatal.is_some() {
                 return;
             }
 
-            match safe_delete_file(path) {
+            match safe_delete_file(path, stamp) {
                 Ok(()) => {
                     outcome.bytes = outcome.bytes.saturating_add(metadata.len());
                     outcome.files = outcome.files.saturating_add(1);
@@ -301,72 +307,8 @@ fn clean_category(
     outcome
 }
 
-fn safe_delete_file(path: &Path) -> io::Result<()> {
-    use std::os::windows::fs::MetadataExt;
-
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_DISPOSITION_INFO,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, GetFileInformationByHandle,
-        OPEN_EXISTING, SetFileInformationByHandle,
-    };
-    use windows::core::PCWSTR;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "не обычный файл",
-        ));
-    }
-
-    // Open the final component with FILE_FLAG_OPEN_REPARSE_POINT and delete it
-    // through the handle. A path swapped for a symlink between metadata() and
-    // remove_file() can no longer redirect the deletion.
-    let wide = crate::win::wide_os(path.as_os_str());
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            DELETE.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
-        )
-    }
-    .map_err(|err| io::Error::other(format!("не удалось открыть {}: {err}", path.display())))?;
-
-    let result = (|| {
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(handle, &mut info) }.map_err(|err| {
-            io::Error::other(format!("не удалось проверить {}: {err}", path.display()))
-        })?;
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "не обычный файл",
-            ));
-        }
-
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        unsafe {
-            SetFileInformationByHandle(
-                handle,
-                FileDispositionInfo,
-                &disposition as *const _ as *const core::ffi::c_void,
-                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-            )
-        }
-        .map_err(|err| io::Error::other(format!("не удалось удалить {}: {err}", path.display())))
-    })();
-
-    let _ = unsafe { CloseHandle(handle) };
-    result
+fn safe_delete_file(path: &Path, stamp: FileStamp) -> io::Result<()> {
+    path_guard::delete_regular_file(path, stamp)
 }
 
 #[cfg(test)]
@@ -386,12 +328,20 @@ mod tests {
         let file = dir.path().join("cache.tmp");
         std::fs::write(&file, b"temporary").unwrap();
 
-        assert!(safe_delete_file(&file).is_ok());
+        let stamp = path_guard::GuardedPath::observe(&file)
+            .unwrap()
+            .stamp()
+            .unwrap();
+        assert!(safe_delete_file(&file, stamp).is_ok());
         assert!(!file.exists());
 
         let subdir = dir.path().join("subdir");
         std::fs::create_dir(&subdir).unwrap();
-        assert!(safe_delete_file(&subdir).is_err());
+        let stamp = path_guard::GuardedPath::observe(&subdir)
+            .unwrap()
+            .stamp()
+            .unwrap();
+        assert!(safe_delete_file(&subdir, stamp).is_err());
         assert!(subdir.exists());
     }
 

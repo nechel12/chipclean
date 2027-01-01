@@ -59,6 +59,7 @@ pub enum RegistryCleanState {
         elapsed: Duration,
         cancelled: bool,
         backup_dir: PathBuf,
+        undo_digest: crate::core::hash::Sha256Digest,
     },
     Failed(String),
 }
@@ -245,8 +246,12 @@ impl RegistryState {
         if self.is_scanning() || self.is_cleaning() || self.is_undoing() {
             return;
         }
-        let Some(dir) = (match &self.clean {
-            RegistryCleanState::Done { backup_dir, .. } => Some(backup_dir.clone()),
+        let Some((dir, digest)) = (match &self.clean {
+            RegistryCleanState::Done {
+                backup_dir,
+                undo_digest,
+                ..
+            } => Some((backup_dir.clone(), *undo_digest)),
             _ => None,
         }) else {
             return;
@@ -258,8 +263,8 @@ impl RegistryState {
             std::thread::Builder::new()
                 .name("chipclean-registry-undo".to_owned())
                 .spawn(move || {
-                    let result =
-                        rollback::restore_backup_directory(&dir).map_err(|err| err.to_string());
+                    let result = rollback::restore_backup_directory(&dir, digest)
+                        .map_err(|err| err.to_string());
                     let _ = tx.send(result);
                 })
                 .expect("не удалось создать поток отката реестра"),
@@ -491,6 +496,7 @@ impl RegistryState {
                     elapsed,
                     cancelled,
                     backup_dir,
+                    undo_digest,
                 }) => {
                     self.clean = RegistryCleanState::Done {
                         deleted,
@@ -498,6 +504,7 @@ impl RegistryState {
                         elapsed,
                         cancelled,
                         backup_dir,
+                        undo_digest,
                     };
                     self.findings.clear();
                     self.scanned_categories.clear();

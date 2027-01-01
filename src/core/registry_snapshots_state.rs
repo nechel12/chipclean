@@ -133,7 +133,12 @@ impl SnapshotState {
             (self.custom_hive, typed.to_owned())
         };
 
-        if !path.is_empty() && registry_editor::open_key(hive, &path).is_err() {
+        if !path.is_empty()
+            && registry_editor::with_view(registry_editor::RegistryView::Native, || {
+                registry_editor::open_key(hive, &path)
+            })
+            .is_err()
+        {
             self.set_error(format!(
                 "Раздел {} не найден.",
                 registry_editor::full_path(hive, &path)

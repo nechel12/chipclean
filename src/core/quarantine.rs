@@ -1,21 +1,21 @@
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
-use anyhow::{Context, Result};
-use serde_json::json;
-use walkdir::WalkDir;
+use anyhow::{Result, bail};
 
 use crate::{
     config,
-    core::{journal::Journal, startup, traces},
+    core::path_guard::{FileStamp, GuardedPath},
 };
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QuarantineStats {
     pub bytes: u64,
     pub files: u64,
+    pub errors: u64,
 }
 
 #[derive(Debug, Default)]
@@ -25,174 +25,80 @@ pub struct PurgeOutcome {
     pub errors: u64,
 }
 
+// A purge must not clear an index while a move or restore is updating it.
+static MUTATION_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn lock_mutations() -> MutexGuard<'static, ()> {
+    MUTATION_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 pub fn stats() -> QuarantineStats {
-    stats_in(&quarantine_dirs())
-}
-
-pub fn purge() -> Result<PurgeOutcome> {
-    let dirs = quarantine_dirs();
-    let mut outcome = purge_dirs(&dirs);
-
-    if outcome.errors == 0 {
-        if let Err(err) = startup::purge_folder_quarantine_metadata() {
-            tracing::warn!(%err, "failed to purge startup quarantine metadata");
-            outcome.errors += 1;
-        }
-        if let Err(err) = traces::clear_quarantine_metadata() {
-            tracing::warn!(%err, "failed to purge trace quarantine metadata");
-            outcome.errors += 1;
-        }
-    } else {
-        tracing::warn!(
-            "quarantine purge had deletion errors; metadata preserved so survivors stay restorable"
-        );
-    }
-
-    journal(json!({
-        "ts": chrono::Utc::now().to_rfc3339(),
-        "event": "chipclean_quarantine_purged",
-        "bytes": outcome.bytes,
-        "files": outcome.files,
-        "errors": outcome.errors,
-    }));
-
-    Ok(outcome)
-}
-
-fn quarantine_dirs() -> Vec<PathBuf> {
-    vec![
+    stats_in(&[
         config::startup_quarantine_dir(),
         config::traces_quarantine_dir(),
-    ]
+    ])
+}
+
+/// A live recursive deletion is not an approved quarantine snapshot. Keep all
+/// contents and indexes intact until the indexed, immutable purge plan exists.
+pub fn purge() -> Result<PurgeOutcome> {
+    bail!(
+        "Очистка карантина временно недоступна: требуется подтверждённый список объектов. Записи сохранены."
+    )
 }
 
 fn stats_in(dirs: &[PathBuf]) -> QuarantineStats {
     let mut stats = QuarantineStats::default();
-
     for dir in dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-
-        for entry in WalkDir::new(dir)
-            .follow_links(false)
-            .into_iter()
-            .filter_entry(should_visit)
-            .flatten()
-        {
-            if !entry.file_type().is_file() {
+        // A missing root is normal before the first quarantine operation.
+        // Missing children during a scan are failures, not missing roots.
+        let root = match GuardedPath::pin(dir) {
+            Ok(root) => root,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                tracing::warn!(%err, path=%dir.display(), "quarantine scan failed");
+                stats.errors += 1;
                 continue;
             }
-            if let Ok(metadata) = entry.metadata() {
-                stats.bytes = stats.bytes.saturating_add(metadata.len());
-                stats.files = stats.files.saturating_add(1);
+        };
+        if !root.metadata().is_ok_and(|metadata| metadata.is_dir()) {
+            stats.errors += 1;
+            continue;
+        }
+        match stats_item(dir) {
+            Ok((_, entry_stats)) => {
+                stats.bytes = stats.bytes.saturating_add(entry_stats.bytes);
+                stats.files = stats.files.saturating_add(entry_stats.files);
+            }
+            Err(err) => {
+                tracing::warn!(%err, path=%dir.display(), "quarantine scan failed");
+                stats.errors += 1;
             }
         }
     }
-
     stats
 }
 
-fn purge_dirs(dirs: &[PathBuf]) -> PurgeOutcome {
-    let mut outcome = PurgeOutcome::default();
-
-    for dir in dirs {
-        if !dir.is_dir() {
-            continue;
-        }
-
-        let Ok(read_dir) = fs::read_dir(dir) else {
-            outcome.errors += 1;
-            continue;
-        };
-
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            let stats = if path.is_dir() {
-                stats_in(std::slice::from_ref(&path))
-            } else {
-                fs::metadata(&path)
-                    .map(|metadata| QuarantineStats {
-                        bytes: metadata.len(),
-                        files: 1,
-                    })
-                    .unwrap_or_default()
-            };
-            match delete_tree(&path) {
-                Ok(()) => {
-                    outcome.bytes = outcome.bytes.saturating_add(stats.bytes);
-                    outcome.files = outcome.files.saturating_add(stats.files);
-                }
-                Err(err) => {
-                    tracing::warn!(%err, path = %path.display(), "failed to delete quarantine item");
-                    outcome.errors += 1;
-                }
-            }
-        }
+fn stats_item(path: &Path) -> io::Result<(FileStamp, QuarantineStats)> {
+    let guard = GuardedPath::pin(path)?;
+    let stamp = guard.stamp()?;
+    if !guard.metadata()?.is_dir() {
+        return Ok((
+            stamp,
+            QuarantineStats {
+                bytes: stamp.size,
+                files: 1,
+                errors: 0,
+            },
+        ));
     }
-
-    outcome
-}
-
-fn delete_tree(path: &Path) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
-    let reparse = metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
-
-    if metadata.is_dir() && !reparse {
-        for entry in fs::read_dir(path)
-            .with_context(|| format!("не удалось прочитать {}", path.display()))?
-            .flatten()
-        {
-            delete_tree(&entry.path())?;
-        }
-        fs::remove_dir(path).with_context(|| format!("не удалось удалить {}", path.display()))?;
-    } else {
-        fs::remove_file(path).with_context(|| format!("не удалось удалить {}", path.display()))?;
+    let mut stats = QuarantineStats::default();
+    for item in fs::read_dir(path)? {
+        let (_, child) = stats_item(&item?.path())?;
+        stats.bytes = stats.bytes.saturating_add(child.bytes);
+        stats.files = stats.files.saturating_add(child.files);
     }
-
-    Ok(())
-}
-
-fn should_visit(entry: &walkdir::DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return true;
-    }
-    if entry.file_type().is_symlink() {
-        return false;
-    }
-    if !entry.file_type().is_dir() {
-        return true;
-    }
-
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-
-    if let Ok(metadata) = std::fs::symlink_metadata(entry.path())
-        && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
-        return false;
-    }
-
-    true
-}
-
-fn journal(event: serde_json::Value) {
-    match Journal::open() {
-        Ok(mut journal) => {
-            if let Err(err) = journal.record(event) {
-                tracing::warn!(%err, "failed to write quarantine journal event");
-            } else {
-                let _ = journal.flush();
-            }
-        }
-        Err(err) => tracing::warn!(%err, "failed to open operations journal"),
-    }
+    Ok((stamp, stats))
 }
 
 #[cfg(test)]
@@ -200,7 +106,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_and_purges_quarantine_dirs() {
+    fn counts_quarantine_without_deleting_it() {
         let dir = tempfile::tempdir().unwrap();
         let quarantine = dir.path().join("quarantine");
         fs::create_dir_all(&quarantine).unwrap();
@@ -213,10 +119,24 @@ mod tests {
         assert_eq!(stats.files, 2);
         assert_eq!(stats.bytes, 10);
 
-        let outcome = purge_dirs(std::slice::from_ref(&quarantine));
-        assert_eq!(outcome.errors, 0);
-        assert_eq!(outcome.files, 2);
-        assert_eq!(outcome.bytes, 10);
-        assert!(fs::read_dir(&quarantine).unwrap().next().is_none());
+        assert!(purge().is_err());
+        assert_eq!(fs::read(quarantine.join("a.tmp")).unwrap(), b"1234");
+        assert_eq!(fs::read(nested.join("b.tmp")).unwrap(), b"123456");
+    }
+
+    #[test]
+    fn redirected_quarantine_root_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"keep").unwrap();
+        let link = dir.path().join("quarantine");
+        crate::core::path_guard::tests::create_test_junction(&link, &outside);
+        let result = stats_in(std::slice::from_ref(&link));
+        assert!(result.errors > 0);
+        assert_eq!(result.files, 0);
+        assert!(purge().is_err());
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
+        fs::remove_dir(&link).unwrap();
     }
 }

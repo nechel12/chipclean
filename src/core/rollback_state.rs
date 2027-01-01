@@ -47,6 +47,9 @@ impl RestoreRequest {
                 if backup.value_deletes > 0 {
                     lines.push(format!("Удаляет значений: {}", backup.value_deletes));
                 }
+                if let Some(view) = backup.view {
+                    lines.push(format!("Представление реестра: {}", view.label()));
+                }
                 if let Some(hash) = backup.hash {
                     lines.push(format!("SHA-256: {}", crate::core::hash::hex(&hash)));
                 }
@@ -78,11 +81,13 @@ impl RestoreRequest {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Busy {
     Scan,
+    Preview,
     Restore,
 }
 
 enum Event {
     Scanned(Result<Inventory, String>),
+    Previewed(Result<RegistryBackup, String>),
     Restored(Result<String, String>),
 }
 
@@ -153,6 +158,7 @@ impl RollbackState {
     pub fn busy_label(&self) -> Option<&'static str> {
         self.busy.map(|busy| match busy {
             Busy::Scan => "Сбор данных для отката…",
+            Busy::Preview => "Проверка выбранного .reg-бэкапа…",
             Busy::Restore => "Восстановление…",
         })
     }
@@ -169,6 +175,13 @@ impl RollbackState {
                     Ok(inventory) => {
                         self.inventory = inventory;
                         self.loaded = true;
+                    }
+                    Err(err) => self.set_error(err),
+                },
+                Event::Previewed(result) => match result {
+                    Ok(backup) => {
+                        self.pending = Some(RestoreRequest::Registry(backup));
+                        self.confirm_ack = false;
                     }
                     Err(err) => self.set_error(err),
                 },
@@ -201,8 +214,17 @@ impl RollbackState {
         if self.is_busy() {
             return;
         }
-        self.pending = Some(RestoreRequest::Registry(backup.clone()));
+        let path = backup.path.clone();
+        self.pending = None;
         self.confirm_ack = false;
+        self.busy = Some(Busy::Preview);
+        self.job = Some(Job::spawn(
+            "chipclean-rollback-preview",
+            move |_cancel, tx| {
+                let result = rollback::inspect_backup(&path).map_err(|err| err.to_string());
+                let _ = tx.send(Event::Previewed(result));
+            },
+        ));
     }
 
     pub fn request_trace(&mut self, entry: &QuarantinedTrace) {

@@ -839,6 +839,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     ty,
                     text,
                     error,
+                    ..
                 } => {
                     let editing = *mode == ValueMode::Edit;
                     dialog_header(
@@ -930,7 +931,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                         ui,
                         ph::TRASH,
                         "Удалить раздел?",
-                        "Будет удалён раздел со всеми вложенными ключами. Создаётся .reg-бэкап.",
+                        "Сведения о разделе доступны, но удаление целого раздела отключено.",
                     );
                     ui.add_space(12.0);
                     ui.label(
@@ -970,10 +971,10 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
-                        "Действие нельзя отменить из интерфейса; используйте .reg-бэкап.",
+                        "Удаление раздела отключено: .reg не сохраняет его исходные права доступа.",
                         WARNING,
                     );
-                    dialog_footer(ui, "Удалить раздел", stats.is_some(), &mut action);
+                    dialog_footer(ui, "Удалить раздел", false, &mut action);
                 }
                 EditorDialog::Acl { path, sddl } => {
                     dialog_header(
@@ -1037,9 +1038,10 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                             );
                             ui.label(
                                 RichText::new(format!(
-                                    "{} · {} · разделов: {} · значений: {}",
+                                    "{} · {} · {} · разделов: {} · значений: {}",
                                     format::bytes(preview.size),
                                     preview.encoding,
+                                    preview.view.label(),
                                     preview.key_count(),
                                     preview.value_count
                                 ))
@@ -1166,7 +1168,8 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                         } else {
                             let needs_ack = preview.delete_count() > 0
                                 || preview.deleted_value_count() > 0;
-                            let ready = preview.skipped_keys == 0
+                            let ready = preview.delete_count() == 0
+                                && preview.skipped_keys == 0
                                 && preview.skipped_values == 0
                                 && (!needs_ack || state.import_ack);
                             dialog_footer(ui, "Импортировать", ready, &mut action);

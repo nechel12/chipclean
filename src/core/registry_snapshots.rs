@@ -13,11 +13,12 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config,
     core::{
-        fs_atomic, reg_file,
+        fs_atomic, hash, reg_file,
         registry_editor::{
-            self, EditorHive, RegistryView, full_path, join_path, list_values, open_key,
+            self, EditorHive, RegistryView, full_path, join_path, open_key, preview_value,
         },
         registry_export::{self, ExportView},
+        registry_import::{self, ImportPreview},
     },
 };
 
@@ -59,6 +60,12 @@ pub struct SnapshotMeta {
     #[serde(default)]
     pub backups: Vec<String>,
     #[serde(default)]
+    pub backup_hashes: Vec<hash::Sha256Digest>,
+    #[serde(default)]
+    pub data_hash: Option<hash::Sha256Digest>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
     pub backup_error: Option<String>,
 }
 
@@ -67,6 +74,8 @@ pub struct SnapshotValue {
     pub name: String,
     pub ty: u32,
     pub hash: u64,
+    #[serde(default)]
+    pub digest: Option<hash::Sha256Digest>,
     pub size: usize,
     pub preview: String,
 }
@@ -226,72 +235,139 @@ pub fn create_snapshot(
         name.to_owned()
     };
 
-    let data = capture_native(roots, cancel)?;
+    if roots.len() > 32 {
+        bail!("Слишком много корней снимка.");
+    }
     let id = format!("snapshot-{}", crate::core::unique_stamp());
     let file = format!("{id}.json");
     let dir = config::snapshots_dir();
     fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
     let path = dir.join(&file);
-    fs_atomic::write_json_atomic_compact(&path, &data)?;
+    let view = ExportView::Native.concrete();
+    let mut created = Vec::new();
+    let result = (|| -> Result<SnapshotMeta> {
+        let mut data = SnapshotData::default();
+        let mut backups = Vec::new();
+        let mut backup_hashes = Vec::new();
+        let mut total_bytes = 0_usize;
+        let mut total_values = 0_usize;
 
-    let mut backups = Vec::new();
-    let mut backup_error = None;
-    for (index, root) in roots.iter().enumerate() {
-        let Some(hive) = reg_file::parse_hive(&root.hive) else {
-            backup_error = Some(format!("неизвестная ветка {}", root.hive));
-            break;
-        };
-        let backup_name = format!("{id}-{index:02}.reg");
-        let backup_path = dir.join(&backup_name);
-        let result = (|| -> Result<()> {
-            let text = registry_export::export_key_text_view(
+        for (index, root) in roots.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Операция отменена");
+            }
+            let hive = parse_hive(&root.hive)?;
+            let keys = registry_export::capture_keys_view(
                 hive.root(),
-                hive.reg_name(),
                 root.path.trim_matches('\\'),
                 true,
-                ExportView::Native,
+                view,
             )?;
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Операция отменена");
+            }
+            // Both diff metadata and the .reg are derived from the exact same
+            // captured typed data, never from a second traversal.
+            for captured in &keys {
+                total_values = total_values.saturating_add(captured.values.len());
+                data.entries.push(SnapshotKey {
+                    path: full_path(hive, &captured.path),
+                    values: captured
+                        .values
+                        .iter()
+                        .map(|(name, value)| {
+                            let ty = u32::from(value.ty());
+                            SnapshotValue {
+                                name: name.clone(),
+                                ty,
+                                hash: hash_bytes(ty, value.as_ref()),
+                                digest: Some(hash::sha256_bytes(value.as_ref())),
+                                size: value.len(),
+                                preview: preview_value(value),
+                            }
+                        })
+                        .collect(),
+                });
+            }
+            if data.entries.len() > SNAPSHOT_KEY_LIMIT || total_values > 500_000 {
+                bail!("Снимок превышает лимит разделов или значений.");
+            }
+            let text = registry_export::render_captured_keys(hive.reg_name(), &keys, view)?;
             let encoded = registry_export::encode_reg_file(&text);
-            fs_atomic::write_bytes_atomic(&backup_path, &encoded)
-        })();
-        if let Err(err) = result {
-            backup_error = Some(err.to_string());
-            break;
+            total_bytes = total_bytes.saturating_add(encoded.len());
+            if total_bytes > 128 * 1024 * 1024 {
+                bail!("Снимок превышает общий лимит резервных копий.");
+            }
+            let backup_name = format!("{id}-{index:02}.reg");
+            let backup_path = dir.join(&backup_name);
+            fs_atomic::write_bytes_atomic(&backup_path, &encoded)?;
+            created.push(backup_path);
+            backups.push(backup_name);
+            backup_hashes.push(hash::sha256_bytes(&encoded));
         }
-        backups.push(backup_name);
-    }
-    if backup_error.is_some() {
-        for name in &backups {
-            let _ = fs::remove_file(dir.join(name));
-        }
-        backups.clear();
-    }
 
-    let meta = SnapshotMeta {
-        id,
-        name,
-        created_at: Utc::now().to_rfc3339(),
-        roots: roots.to_vec(),
-        file,
-        keys: data.entries.len(),
-        values: data.entries.iter().map(|key| key.values.len()).sum(),
-        truncated: data.truncated,
-        incomplete: data.incomplete,
-        errors: data.errors,
-        backups,
-        backup_error,
-    };
-
-    let mut index = load_index(&index_path())?;
-    index.entries.push(meta.clone());
-    if let Err(err) = save_index(&index) {
-        let _ = fs::remove_file(&path);
-        for name in &meta.backups {
-            let _ = fs::remove_file(dir.join(name));
+        data.entries.sort_by_key(|key| key.path.to_lowercase());
+        // Two selected roots may overlap. If the overlap was changed between
+        // their reads, a single diff would be misleading; abort instead.
+        for pair in data.entries.windows(2) {
+            if pair[0].path.eq_ignore_ascii_case(&pair[1].path)
+                && !same_snapshot_values(&pair[0], &pair[1])
+            {
+                bail!("Перекрывающиеся корни снимка изменились во время чтения.");
+            }
         }
-        return Err(err);
+        data.entries
+            .dedup_by(|left, right| left.path.eq_ignore_ascii_case(&right.path));
+        let raw = serde_json::to_vec(&data)?;
+        let data_hash = hash::sha256_bytes(&raw);
+        fs_atomic::write_bytes_atomic(&path, &raw)?;
+        created.push(path.clone());
+
+        let meta = SnapshotMeta {
+            id,
+            name,
+            created_at: Utc::now().to_rfc3339(),
+            roots: roots.to_vec(),
+            file,
+            keys: data.entries.len(),
+            values: data.entries.iter().map(|key| key.values.len()).sum(),
+            truncated: false,
+            incomplete: false,
+            errors: 0,
+            backups,
+            backup_hashes,
+            data_hash: Some(data_hash),
+            view: Some(view.provenance().to_owned()),
+            backup_error: None,
+        };
+        let mut index = load_index(&index_path())?;
+        index.entries.push(meta.clone());
+        save_index(&index)?;
+        Ok(meta)
+    })();
+    if result.is_err() {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
     }
-    Ok(meta)
+    result
+}
+
+fn same_snapshot_values(left: &SnapshotKey, right: &SnapshotKey) -> bool {
+    left.values.len() == right.values.len()
+        && left
+            .values
+            .iter()
+            .zip(&right.values)
+            .all(|(a, b)| a.name == b.name && a.ty == b.ty && a.hash == b.hash && a.size == b.size)
+}
+
+fn snapshot_view(meta: &SnapshotMeta) -> Option<RegistryView> {
+    match meta.view.as_deref() {
+        Some("wow32") => Some(RegistryView::Wow32),
+        Some("wow64") => Some(RegistryView::Wow64),
+        _ => None,
+    }
 }
 
 pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
@@ -299,7 +375,10 @@ pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
     if path.exists() {
         fs::remove_file(&path).with_context(|| format!("не удалось удалить {}", path.display()))?;
     }
-    for name in &meta.backups {
+    for (index, name) in meta.backups.iter().enumerate() {
+        if *name != format!("{}-{index:02}.reg", meta.id) {
+            bail!("копия не относится к выбранному снимку");
+        }
         let backup = snapshot_backup_path(name)?;
         if backup.exists() {
             fs::remove_file(&backup)
@@ -312,81 +391,117 @@ pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
 }
 
 pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
-    if meta.backups.is_empty() {
-        bail!(
-            "Для этого снимка полные данные не сохранены{}",
-            meta.backup_error
-                .as_deref()
-                .map(|err| format!(": {err}"))
-                .unwrap_or_default()
-        );
-    }
-    if meta.backups.len() != meta.roots.len() {
-        bail!("Снимок неполный: число .reg-копий не совпадает с числом разделов");
+    let Some(view) = snapshot_view(meta) else {
+        bail!("Устаревший снимок не содержит представления реестра и проверяемых резервных копий.");
+    };
+    if meta.backups.is_empty()
+        || meta.backups.len() != meta.roots.len()
+        || meta.backups.len() != meta.backup_hashes.len()
+        || meta.data_hash.is_none()
+    {
+        bail!("Снимок не содержит полных проверяемых резервных копий.");
     }
 
-    let previous = registry_editor::current_view();
-    registry_editor::set_view(RegistryView::Native);
-    let result = (|| {
-        let backups_root = config::backups_dir();
-        fs::create_dir_all(&backups_root)
-            .with_context(|| format!("не удалось создать {}", backups_root.display()))?;
-        let mut restored = 0_usize;
-        let mut errors = 0_usize;
+    let data = fs::read(snapshot_path(meta)?)?;
+    if meta.data_hash != Some(hash::sha256_bytes(&data)) {
+        bail!("Данные сравнения снимка изменились.");
+    }
 
-        for (root, name) in meta.roots.iter().zip(&meta.backups) {
-            let Some(hive) = reg_file::parse_hive(&root.hive) else {
-                errors += 1;
-                continue;
-            };
-            let path = match snapshot_backup_path(name) {
-                Ok(path) => path,
-                Err(err) => {
-                    tracing::warn!(%err, "invalid snapshot backup");
-                    errors += 1;
-                    continue;
-                }
-            };
-            if registry_editor::open_key(hive, &root.path).is_ok()
-                && registry_editor::backup_key_to_view(
-                    hive,
-                    &root.path,
-                    &backups_root,
-                    true,
-                    RegistryView::Native,
-                )
-                .is_err()
+    // Validate every file and every target before the first write.
+    let mut plans: Vec<ImportPreview> = Vec::new();
+    let mut total_bytes = 0_u64;
+    for (index, (root, name)) in meta.roots.iter().zip(&meta.backups).enumerate() {
+        if *name != format!("{}-{index:02}.reg", meta.id) {
+            bail!("копия не относится к выбранному снимку");
+        }
+        let path = snapshot_backup_path(name)?;
+        let plan = registry_import::preview(&path)?;
+        if plan.hash != meta.backup_hashes[index]
+            || plan.provenance != Some(view)
+            || plan.skipped_keys > 0
+            || plan.skipped_values > 0
+            || plan.delete_count() > 0
+            || plan.deleted_value_count() > 0
+        {
+            bail!("Резервная копия снимка изменена или неполна: {name}");
+        }
+        let hive = parse_hive(&root.hive)?;
+        let expected = root.path.trim_matches('\\').to_lowercase();
+        let mut has_root = false;
+        for key in &plan.keys {
+            let path = key.path.to_lowercase();
+            if key.hive != hive
+                || !(expected.is_empty()
+                    || path == expected
+                    || path.starts_with(&format!("{expected}\\")))
             {
-                errors += 1;
-                continue;
+                bail!("Снимок содержит раздел вне заявленной области: {name}");
             }
-            match registry_editor::import_reg_file_checked(&path, None) {
-                Ok(()) => restored += 1,
-                Err(err) => {
-                    tracing::warn!(%err, path = %path.display(), "failed to restore snapshot root");
-                    errors += 1;
+            if path == expected {
+                has_root = true;
+            }
+        }
+        if !has_root {
+            bail!("В копии отсутствует заявленный корень: {name}");
+        }
+        total_bytes = total_bytes.saturating_add(plan.size);
+        if total_bytes > 128 * 1024 * 1024 {
+            bail!("Снимок превышает общий лимит резервных копий.");
+        }
+        plans.push(plan);
+    }
+
+    registry_editor::with_view(view, || -> Result<()> {
+        for plan in &plans {
+            for key in &plan.keys {
+                if !registry_editor::key_exists_checked(key.hive, &key.path)? {
+                    bail!(
+                        "Снимок содержит удалённый раздел {}; восстановление его исходных прав из .reg невозможно.",
+                        full_path(key.hive, &key.path)
+                    );
                 }
             }
         }
+        Ok(())
+    })?;
 
-        if restored == 0 && errors > 0 {
-            bail!("Не удалось восстановить ни одного раздела из снимка");
+    let mut restored = 0;
+    let mut errors = 0;
+    for plan in plans {
+        match registry_import::restore_existing_at(&plan, &config::backups_dir()) {
+            Ok(_) => restored += 1,
+            Err(err) => {
+                tracing::warn!(%err, path = %plan.path.display(), "failed to restore snapshot root");
+                errors += 1;
+                // Do not continue writing after a partial failure.
+                break;
+            }
         }
-        Ok((restored, errors))
-    })();
-    registry_editor::set_view(previous);
-    result
+    }
+    if restored == 0 && errors > 0 {
+        bail!("Не удалось безопасно восстановить снимок; проверьте страховые копии и журнал.");
+    }
+    Ok((restored, errors))
 }
 
 pub fn compare(meta: &SnapshotMeta, cancel: &AtomicBool) -> Result<SnapshotDiff> {
     let path = snapshot_path(meta)?;
     let raw =
         fs::read(&path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    if let Some(expected) = meta.data_hash
+        && hash::sha256_bytes(&raw) != expected
+    {
+        bail!("Данные сравнения снимка изменились.");
+    }
     let before: SnapshotData = serde_json::from_slice(&raw)
         .with_context(|| format!("не удалось разобрать {}", path.display()))?;
-    let after_data = capture_native(&meta.roots, cancel)?;
+    let after_data =
+        registry_editor::with_view(snapshot_view(meta).unwrap_or(RegistryView::Native), || {
+            capture(&meta.roots, cancel)
+        })?;
     let after_truncated = after_data.truncated;
-    let incomplete = meta.incomplete || before.incomplete || after_data.incomplete;
+    let incomplete =
+        meta.incomplete || before.incomplete || after_data.incomplete || meta.data_hash.is_none();
 
     let before = key_map(before.entries);
     let after = key_map(after_data.entries);
@@ -421,7 +536,13 @@ pub fn compare(meta: &SnapshotMeta, cancel: &AtomicBool) -> Result<SnapshotDiff>
                     });
                 }
                 Some(before_value)
-                    if before_value.hash != after_value.hash
+                    if (before_value.ty != after_value.ty
+                        || before_value
+                            .digest
+                            .zip(after_value.digest)
+                            .map_or(before_value.hash != after_value.hash, |(left, right)| {
+                                left != right
+                            }))
                         && diff.changed_values.len() < DIFF_LIMIT =>
                 {
                     diff.changed_values.push(ValueDiff {
@@ -456,14 +577,6 @@ pub fn compare(meta: &SnapshotMeta, cancel: &AtomicBool) -> Result<SnapshotDiff>
     Ok(diff)
 }
 
-fn capture_native(roots: &[SnapshotRoot], cancel: &AtomicBool) -> Result<SnapshotData> {
-    let previous = registry_editor::current_view();
-    registry_editor::set_view(RegistryView::Native);
-    let result = capture(roots, cancel);
-    registry_editor::set_view(previous);
-    result
-}
-
 fn capture(roots: &[SnapshotRoot], cancel: &AtomicBool) -> Result<SnapshotData> {
     let mut entries = Vec::new();
     let mut total = 0_usize;
@@ -487,39 +600,35 @@ fn capture(roots: &[SnapshotRoot], cancel: &AtomicBool) -> Result<SnapshotData> 
                 errors += 1;
                 continue;
             };
-            let mut values = Vec::new();
-            match list_values(hive, &path) {
-                Ok(rows) => {
-                    for row in rows {
-                        let Ok(value) = key.get_value(&row.name) else {
-                            errors += 1;
-                            continue;
-                        };
-                        values.push(SnapshotValue {
-                            name: row.name,
-                            ty: row.ty,
-                            hash: hash_bytes(row.ty, value.as_ref()),
-                            size: value.len(),
-                            preview: row.preview,
-                        });
-                    }
+            let (values, children) = match registry_export::strict_contents(&key, true) {
+                Ok(data) => data,
+                Err(_) => {
+                    errors += 1;
+                    continue;
                 }
-                Err(_) => errors += 1,
-            }
-            values.sort_by(|left, right| left.name.cmp(&right.name));
+            };
+            let values = values
+                .into_iter()
+                .map(|(name, value)| {
+                    let ty = u32::from(value.ty());
+                    SnapshotValue {
+                        name,
+                        ty,
+                        hash: hash_bytes(ty, value.as_ref()),
+                        digest: Some(hash::sha256_bytes(value.as_ref())),
+                        size: value.len(),
+                        preview: preview_value(&value),
+                    }
+                })
+                .collect();
             entries.push(SnapshotKey {
                 path: full_path(hive, &path),
                 values,
             });
             total += 1;
 
-            match key.keys() {
-                Ok(keys) => {
-                    for child in keys {
-                        queue.push_back(join_path(&path, &child));
-                    }
-                }
-                Err(_) => errors += 1,
+            for child in children {
+                queue.push_back(join_path(&path, &child));
             }
         }
         if truncated {
@@ -639,6 +748,9 @@ mod tests {
             incomplete: false,
             errors: 0,
             backups: Vec::new(),
+            backup_hashes: Vec::new(),
+            data_hash: None,
+            view: None,
             backup_error: None,
         }
     }
