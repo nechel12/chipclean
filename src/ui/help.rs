@@ -1,11 +1,10 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
-use egui_phosphor::regular as ph;
 
 use crate::{
     app::Page,
     i18n::{Lang, current, t},
     theme::*,
-    ui::{common, widgets},
+    ui::common,
 };
 
 pub fn show(ui: &mut Ui) {
@@ -23,49 +22,49 @@ pub fn show(ui: &mut Ui) {
             "Что умеет ChipClean",
             vec![
                 "Очистка системы: временные файлы, кэши, логи, отчёты об ошибках, обновления Windows, корзина, загрузки.",
-                "Реестр: безопасная проверка, редактор с поиском и заменой, импорт .reg с предпросмотром, снимки и откат.",
+                "Реестр: проверка, редактор с поиском и заменой, импорт .reg с предпросмотром, снимки и откат.",
                 "Автозагрузка: Run/RunOnce, папки автозагрузки, задачи планировщика, службы — с отключением и карантином.",
                 "Личные данные: история браузеров, недавние документы и списки файлов.",
                 "Чистка сообществом: правила winapp2.ini с обновлением базы из интернета.",
-                "Твики: скрытые настройки Windows по образцу Reg Organizer, с резервными копиями .reg.",
+                "Твики: настройки Windows и резервные копии .reg.",
                 "Фоновая очистка: ежедневная задача и проверка при входе через Планировщик.",
                 "Экспресс-проверка: один запуск всех сканов.",
-                "Анализ диска: крупнейшие файлы и занятость тома.",
+                "Анализ диска: крупнейшие доступные файлы и оценка объёма.",
             ],
         ),
         Lang::En => (
             "What ChipClean does",
             vec![
                 "System cleanup: temporary files, caches, logs, error reports, Windows updates, Recycle Bin, downloads.",
-                "Registry: safe check, editor with search and replace, .reg import with preview, snapshots and rollback.",
+                "Registry: check, editor with search and replace, .reg import with preview, snapshots and rollback.",
                 "Startup: Run/RunOnce, startup folders, Task Scheduler tasks, services — disable with quarantine.",
                 "Privacy: browser history, recent documents and file lists.",
                 "Community cleanup: winapp2.ini rules with online database updates.",
-                "Tweaks: hidden Windows settings following Reg Organizer, with .reg backups.",
+                "Tweaks: Windows settings and .reg backups.",
                 "Background cleanup: daily task and logon check via Task Scheduler.",
                 "Express check: run all scans with one button.",
-                "Disk analysis: largest files and volume usage.",
+                "Disk analysis: largest accessible files and estimated size.",
             ],
         ),
     };
 
     let (safety_title, safety_lines) = match lang {
         Lang::Ru => (
-            "Гарантии безопасности",
+            "Меры безопасности",
             vec![
-                "Все изменения реестра и файлов пишутся в журнал операций.",
-                "Перед изменением значений твиков создаётся резервная копия .reg.",
-                "Удаление только после предпросмотра и подтверждения.",
-                "Программа не отправляет данные наружу; база правил скачивается только по явной команде.",
+                "Проверяйте журнал операций после изменений реестра и файлов.",
+                "Перед применением твиков проверьте, что резервная копия доступна.",
+                "Перед ручной очисткой проверяйте предпросмотр и подтверждение. Фоновая очистка выполняется без участия пользователя.",
+                "База правил скачивается при обновлении. Проверьте происхождение правил перед использованием.",
             ],
         ),
         Lang::En => (
-            "Safety guarantees",
+            "Safety controls",
             vec![
-                "All registry and file changes are written to the operations journal.",
-                "A .reg backup is created before applying tweak values.",
-                "Deletion only after preview and confirmation.",
-                "The program does not send data anywhere; the rules database is downloaded only on explicit command.",
+                "Review the operations journal after registry and file changes.",
+                "Check that a backup is available before applying tweaks.",
+                "Review the preview and confirmation before manual cleanup. Background cleanup is unattended.",
+                "Rule updates download the database. Review the source of the rules before using them.",
             ],
         ),
     };
@@ -94,7 +93,7 @@ pub fn show(ui: &mut Ui) {
     card(ui, license_title, &license_lines);
 
     ui.add_space(6.0);
-    if widgets::secondary_button_icon(ui, t("open_guide"), ph::BOOK_OPEN).clicked()
+    if ui.button(t("open_guide")).clicked()
         && let Err(err) = crate::core::guide::open_guide()
     {
         tracing::warn!(%err, "failed to open guide");
