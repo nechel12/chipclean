@@ -5,7 +5,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::PCWSTR;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecycleBinInfo {
     pub items: u64,
     pub bytes: u64,
