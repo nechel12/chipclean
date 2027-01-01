@@ -32,7 +32,10 @@ pub fn show(ui: &mut Ui, state: &mut DiskAnalysisState) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if state.top_files.is_empty() {
-                ui.label(tr("Ни одного файла не найдено.", "No files found."));
+                ui.label(tr(
+                    "Доступные для чтения файлы не найдены.",
+                    "No readable files found.",
+                ));
             } else {
                 for entry in state.top_files.iter().take(150) {
                     file_row(ui, entry);
@@ -79,7 +82,13 @@ fn toolbar(ui: &mut Ui, state: &mut DiskAnalysisState) {
                 state.cancel_scan();
             }
             ui.spinner();
-        } else if ui.button(tr("Сканировать", "Scan")).clicked() {
+        } else if ui
+            .add_enabled(
+                state.roots.contains(&state.selected_root),
+                egui::Button::new(tr("Сканировать", "Scan")),
+            )
+            .clicked()
+        {
             state.start_scan();
         }
     });
