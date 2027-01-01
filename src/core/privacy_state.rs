@@ -230,6 +230,17 @@ impl PrivacyState {
         if self.is_scanning() || self.is_cleaning() {
             return;
         }
+        if self
+            .targets
+            .iter()
+            .any(|t| t.id == id && !t.supports_cleanup())
+        {
+            self.message = Some(Message {
+                text: privacy::FIREFOX_MANUAL.into(),
+                is_error: false,
+            });
+            return;
+        }
         if !self.selected.remove(id) {
             self.selected.insert(id.to_owned());
         }
@@ -242,7 +253,7 @@ impl PrivacyState {
     pub fn selected_targets(&self) -> Vec<DataTarget> {
         self.targets
             .iter()
-            .filter(|target| self.selected.contains(&target.id))
+            .filter(|target| self.selected.contains(&target.id) && target.supports_cleanup())
             .cloned()
             .collect()
     }
@@ -255,7 +266,7 @@ impl PrivacyState {
         for target in self
             .targets
             .iter()
-            .filter(|target| self.selected.contains(&target.id))
+            .filter(|target| self.selected.contains(&target.id) && target.supports_cleanup())
         {
             if let Some(scan) = self.scans.get(&target.id) {
                 files += scan.files;

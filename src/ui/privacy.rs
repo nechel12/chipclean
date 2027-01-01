@@ -33,7 +33,11 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
                 group_header(ui, group, &targets, state);
                 for target in targets.iter().filter(|target| target.group == group) {
                     let scan = state.scans.get(&target.id);
-                    if target_row(ui, target, scan, state.is_selected(target)) {
+                    if !target.supports_cleanup() {
+                        ui.label(egui::RichText::new(&target.title).font(font_semibold(11.5)));
+                        ui.label(crate::core::privacy::FIREFOX_MANUAL);
+                        if let Some(scan)=scan {if scan.errors==0 {ui.label(format!("Посещений по данным завершённой проверки: {}",scan.history));} else {ui.label("Закройте Firefox и повторите проверку, чтобы получить число посещений.");}}
+                    } else if target_row(ui, target, scan, state.is_selected(target)) {
                         state.toggle(&target.id);
                     }
                     ui.add_space(3.0);
