@@ -351,28 +351,15 @@ fn sections(ui: &mut Ui, state: &mut CommunityState) {
 
 fn target_row(ui: &mut Ui, target: &DataTarget, scan: Option<&TargetScan>, selected: bool) -> bool {
     let scan_risk = scan.is_some_and(|s| s.risky_count > 0 || s.blocked_count > 0);
-    let warning = target.warning.is_some() || scan_risk;
-    let size = scan
-        .map(|scan| {
-            if scan.bytes > 0 || scan.registry > 0 {
-                let entries = if scan.registry > 0 {
-                    format!(" · {}", format::records(scan.registry))
-                } else {
-                    String::new()
-                };
-                format!("{}{}", format::bytes(scan.bytes), entries)
-            } else {
-                "—".to_owned()
-            }
-        })
-        .unwrap_or_else(|| crate::i18n::tr("не проверено", "not scanned").to_owned());
+    let warning = target.warning.is_some() || scan_risk || scan.is_some_and(|s| s.errors > 0);
+    let size = format::target_scan_summary(scan);
     let mut summary = target.summary.clone();
     if let Some(message) = &target.warning {
-        summary.push_str("\n");
+        summary.push('\n');
         summary.push_str(message);
     }
     if scan_risk {
-        summary.push_str("\n");
+        summary.push('\n');
         summary.push_str(crate::i18n::tr(
             "Есть пути вне безопасных каталогов или защищённые пути.",
             "Contains paths outside safe locations or protected paths.",

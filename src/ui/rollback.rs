@@ -680,10 +680,10 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(line)
-                                        .font(FontId::new(9.0, FontFamily::Monospace))
+                                        .font(FontId::new(11.0, FontFamily::Monospace))
                                         .color(TEXT_MUTED),
                                 )
-                                .truncate(),
+                                .wrap().selectable(true),
                             );
                         }
                     });

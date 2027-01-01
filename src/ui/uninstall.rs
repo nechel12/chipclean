@@ -403,12 +403,13 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
                     ui.add(
                         egui::Label::new(
                             RichText::new(&entry.command_display)
-                                .font(FontId::new(9.0, FontFamily::Monospace))
+                                .font(FontId::new(11.0, FontFamily::Monospace))
                                 .color(TEXT_MUTED),
                         )
-                        .truncate(),
+                        .wrap().selectable(true),
                     )
                     .on_hover_text(&entry.command_display);
+                    if ui.button(crate::i18n::tr("Копировать команду", "Copy command")).clicked() { ui.ctx().copy_text(entry.command_display.clone()); }
                 });
 
             ui.add_space(10.0);

@@ -212,28 +212,10 @@ fn group_header(ui: &mut Ui, group: &str, targets: &[DataTarget], state: &Privac
 }
 
 fn target_row(ui: &mut Ui, target: &DataTarget, scan: Option<&TargetScan>, selected: bool) -> bool {
-    let right = scan
-        .map(|scan| {
-            let mut parts = Vec::new();
-            if scan.bytes > 0 {
-                parts.push(format::bytes(scan.bytes));
-            } else if scan.files > 0 {
-                parts.push(format::files(scan.files));
-            }
-            if scan.history > 0 {
-                parts.push(format::visits(scan.history));
-            }
-            if scan.registry > 0 {
-                parts.push(format::records(scan.registry));
-            }
-            if parts.is_empty() {
-                "—".to_owned()
-            } else {
-                parts.join(" · ")
-            }
-        })
-        .unwrap_or_else(|| crate::i18n::tr("не проверено", "not scanned").to_owned());
-    let icon = if target.warning.is_some() {
+    let right = format::target_scan_summary(scan);
+    let icon = if target.warning.is_some()
+        || scan.is_some_and(|s| s.errors > 0 || s.blocked_count > 0 || s.risky_count > 0)
+    {
         ph::WARNING
     } else {
         ph::FINGERPRINT
