@@ -82,6 +82,7 @@ pub struct ChipCleanApp {
     disk_refreshed: Instant,
     pub elevated: bool,
     toast: Option<Toast>,
+    schedule_warning: Option<String>,
 }
 
 const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -124,7 +125,16 @@ impl ChipCleanApp {
             disk_refreshed: Instant::now(),
             elevated: win::elevation::is_elevated(),
             toast: None,
+            schedule_warning: None,
         };
+        if app.elevated
+            && let Err(err) = crate::core::schedule::migrate_legacy(&app.settings)
+        {
+            tracing::warn!(%err, "could not migrate scheduled tasks");
+            let warning = "Не удалось подтвердить или обновить старую задачу. Проверьте владельца, действие и статус в Планировщике заданий; фоновая очистка может оставаться включённой.";
+            app.schedule_warning = Some(warning.to_owned());
+            app.toast(warning);
+        }
         app.handle_preview_reg_arg();
         app
     }
@@ -290,16 +300,28 @@ impl eframe::App for ChipCleanApp {
                 Page::Traces => ui::traces::show(ui, &mut self.traces),
                 Page::Tweaks => ui::tweaks::show(ui, &mut self.tweaks),
                 Page::Programs => ui::uninstall::show(ui, &mut self.programs),
-                Page::Settings => ui::settings::show(ui, &mut self.settings),
+                Page::Settings => {
+                    if let Some(warning) = &self.schedule_warning {
+                        ui.label(egui::RichText::new(warning).color(theme::WARNING));
+                        ui.add_space(8.0);
+                    }
+                    ui::settings::show(ui, &mut self.settings);
+                }
                 Page::Help => ui::help::show(ui),
             });
 
-        if self.settings != settings_before
-            && let Err(err) = config::save(&self.settings)
-        {
-            tracing::warn!(%err, "failed to save settings");
-            self.toast("Не удалось сохранить настройки");
-        }
+        let settings_saved = if self.settings != settings_before {
+            match config::save(&self.settings) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(%err, "failed to save settings");
+                    self.toast("Не удалось сохранить настройки");
+                    false
+                }
+            }
+        } else {
+            true
+        };
 
         // Синхронизация языка интерфейса.
         if self.settings.lang != settings_before.lang {
@@ -311,26 +333,59 @@ impl eframe::App for ChipCleanApp {
             != settings_before.background_cleanup_enabled
             || self.settings.background_cleanup_hour != settings_before.background_cleanup_hour
             || self.settings.background_cleanup_minute != settings_before.background_cleanup_minute;
-        if schedule_changed
-            && let Err(err) = crate::core::schedule::apply_enabled(
-                self.settings.background_cleanup_enabled,
-                self.settings.background_cleanup_hour,
-                self.settings.background_cleanup_minute,
-            )
-        {
-            tracing::warn!(%err, "failed to sync background cleanup task");
-            self.toast("Не удалось обновить задачу фоновой очистки");
-        }
-
         let startup_check_changed =
             self.settings.startup_check_enabled != settings_before.startup_check_enabled;
-        if startup_check_changed
-            && let Err(err) = crate::core::schedule::apply_startup_check_enabled(
-                self.settings.startup_check_enabled,
-            )
-        {
-            tracing::warn!(%err, "failed to sync startup check task");
-            self.toast("Не удалось обновить задачу проверки при входе");
+        if schedule_changed || startup_check_changed {
+            let mut warnings = Vec::new();
+            if !settings_saved {
+                warnings.push("Настройки не сохранены. Отображается последнее известное сохранённое состояние; изменения необходимо повторить.".to_owned());
+            }
+
+            if schedule_changed
+                && (settings_saved || !self.settings.background_cleanup_enabled)
+                && let Err(err) = crate::core::schedule::apply_enabled(
+                    self.settings.background_cleanup_enabled,
+                    self.settings.background_cleanup_hour,
+                    self.settings.background_cleanup_minute,
+                )
+            {
+                tracing::warn!(%err, "failed to sync background cleanup task");
+                warnings.push(format!("Не подтверждено изменение ежедневной задачи: {err:#}. Фоновая очистка может оставаться включённой; проверьте Планировщик заданий."));
+            }
+            if startup_check_changed
+                && (settings_saved || !self.settings.startup_check_enabled)
+                && let Err(err) = crate::core::schedule::apply_startup_check_enabled(
+                    self.settings.startup_check_enabled,
+                )
+            {
+                tracing::warn!(%err, "failed to sync startup check task");
+                warnings.push(format!("Не подтверждено изменение задачи при входе: {err:#}. Фоновая очистка может оставаться включённой; проверьте Планировщик заданий."));
+            }
+
+            if !settings_saved {
+                // In particular, never show an unsaved toggle as disabled after
+                // deletion also failed. Without a trusted write or confirmed
+                // task deletion, disabling cannot be guaranteed.
+                self.settings.background_cleanup_enabled =
+                    settings_before.background_cleanup_enabled;
+                self.settings.background_cleanup_hour = settings_before.background_cleanup_hour;
+                self.settings.background_cleanup_minute = settings_before.background_cleanup_minute;
+                self.settings.startup_check_enabled = settings_before.startup_check_enabled;
+            }
+            if !warnings.is_empty() {
+                let warning = warnings.join("\n");
+                self.schedule_warning = Some(warning.clone());
+                self.toast(warning);
+            } else if let Some(warning) = &self.schedule_warning {
+                // Keep a previous warning until both task states can be read.
+                if crate::core::schedule::is_registered().is_ok()
+                    && crate::core::schedule::is_startup_check_registered().is_ok()
+                {
+                    self.schedule_warning = None;
+                } else {
+                    tracing::debug!(%warning, "scheduled task status remains unconfirmed");
+                }
+            }
         }
 
         self.draw_toast(ui.ctx());

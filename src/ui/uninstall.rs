@@ -6,9 +6,8 @@ use egui_phosphor::regular as ph;
 
 use crate::{
     app::Page,
-    config,
     core::{
-        uninstall::{ProgramEntry, ProgramSource},
+        uninstall::ProgramEntry,
         uninstall_state::{ProgramSort, UninstallState},
     },
     theme::*,
@@ -148,7 +147,7 @@ fn follow_up_card(ui: &mut Ui, state: &mut UninstallState) {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!(
-                            "Когда деинсталлятор «{program}» завершит работу, найдите оставшиеся папки и ярлыки в разделе «Следы» и отправьте их в карантин."
+                            "После завершения деинсталлятора «{program}» можно выполнить общий диагностический поиск. Результаты не привязаны к выбранной программе."
                         ))
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -206,9 +205,9 @@ fn tracked_results_card(ui: &mut Ui, state: &mut UninstallState) {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(if count == 0 {
-                            "Следы в реестре не найдены".to_owned()
+                            "Исчезнувшие ключи не обнаружены".to_owned()
                         } else {
-                            format!("После удаления остались ключи: {count}")
+                            format!("Подтверждённо исчезнувшие ключи: {count}")
                         })
                         .font(font_semibold(12.5))
                         .color(TEXT),
@@ -216,36 +215,21 @@ fn tracked_results_card(ui: &mut Ui, state: &mut UninstallState) {
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(
-                            "Исчезнувшие из снимка ключи — вероятные следы программы. Удаление создаёт резервную запись в журнале операций.",
+                            "Сравнение двух наблюдений не доказывает принадлежность ключей программе. Отсутствующие ключи нельзя очистить повторно; снимок предназначен только для диагностики.",
                         )
                         .font(font(9.5))
                         .color(TEXT_MUTED),
                     );
                 });
 
-                if count > 0 {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if state.tracked_pending_clean {
-                                if widgets::secondary_button(ui, "Отмена").clicked() {
-                                    state.cancel_clean_traces();
-                                } else if widgets::primary_button(ui, "Подтвердить удаление", ph::CHECK, true).clicked() {
-                                    state.confirm_clean_traces();
-                                }
-                            } else if widgets::danger_button(
-                                ui,
-                                "Почистить следы",
-                                true,
-                            )
-                            .clicked()
-                            {
-                                state.request_clean_traces();
-                            }
-                        },
-                    );
-                }
             });
+            if count > 0 {
+                egui::ScrollArea::vertical().id_salt("tracked-registry-diagnostics").max_height(130.0).show(ui, |ui| {
+                    for entry in &results {
+                        ui.label(entry.display());
+                    }
+                });
+            }
         });
 }
 
@@ -288,40 +272,109 @@ fn list(ui: &mut Ui, state: &mut UninstallState) {
         .show(ui, |ui| {
             for index in indices {
                 let entry = &state.entries[index];
-                if program_row(ui, entry, index) {
-                    clicked = Some(index);
+                let action = program_row(ui, entry, index);
+                if action != ProgramRowAction::None {
+                    clicked = Some((index, action));
                 }
                 ui.add_space(6.0);
             }
         });
 
-    if let Some(index) = clicked {
-        state.request_uninstall(index);
+    if let Some((index, action)) = clicked {
+        match action {
+            ProgramRowAction::Uninstall => state.request_uninstall(index),
+            ProgramRowAction::OpenFolder => state.open_install_folder(index),
+            ProgramRowAction::None => {}
+        }
     }
 }
 
-fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> bool {
-    ui.push_id(("program",index),|ui| {
-        Frame::new().fill(SURFACE).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(12)).show(ui,|ui|{
-            ui.set_min_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(&entry.display_name).font(font_semibold(12.0)).color(TEXT)).wrap().selectable(true)).on_hover_text(&entry.key_display);
-            let mut details=Vec::new();
-            if !entry.version.trim().is_empty(){details.push(format!("v{}",entry.version.trim()));}
-            details.push(entry.publisher.clone());
-            if entry.size_kb>0{details.push(format::bytes(u64::from(entry.size_kb)*1024));}
-            details.push(entry.source.label().to_owned());
-            ui.add(egui::Label::new(RichText::new(details.join(" · ")).font(font(11.0)).color(TEXT_MUTED)).wrap());
-            ui.horizontal_wrapped(|ui|{
-                if let Some(location)=entry.install_location.as_ref().filter(|path|path.is_dir())
-                    && widgets::secondary_button_icon(ui,crate::i18n::tr("Открыть папку","Open install folder"),ph::FOLDER_OPEN).clicked()
-                    && let Err(err)=config::open_dir(location){
-                    tracing::warn!(%err,path=%location.display(),"failed to open install location");
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgramRowAction {
+    None,
+    Uninstall,
+    OpenFolder,
+}
+
+fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> ProgramRowAction {
+    ui.push_id(("program", index), |ui| {
+        Frame::new()
+            .fill(SURFACE)
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&entry.display_name)
+                            .font(font_semibold(12.0))
+                            .color(TEXT),
+                    )
+                    .wrap()
+                    .selectable(true),
+                )
+                .on_hover_text(&entry.key_display);
+                let mut details = Vec::new();
+                if !entry.version.trim().is_empty() {
+                    details.push(format!("v{}", entry.version.trim()));
                 }
-                let enabled=entry.command.is_some();
-                widgets::danger_button(ui,if enabled{crate::i18n::tr("Запустить деинсталлятор","Run uninstaller")}else{crate::i18n::tr("Недоступно","Unavailable")},enabled).on_hover_text(if enabled{entry.command_display.as_str()}else{crate::i18n::tr("Штатный деинсталлятор не найден","Registered uninstaller unavailable")}).clicked()&&enabled
-            }).inner
-        }).inner
-    }).inner
+                details.push(entry.publisher.clone());
+                if entry.size_kb > 0 {
+                    details.push(format::bytes(u64::from(entry.size_kb) * 1024));
+                }
+                details.push(entry.source.label().to_owned());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(details.join(" · "))
+                            .font(font(11.0))
+                            .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let mut action = ProgramRowAction::None;
+                    // The state performs the guarded local-folder lookup only on
+                    // explicit request, not while rendering a table row.
+                    if entry.install_location.is_some()
+                        && widgets::secondary_button_icon(
+                            ui,
+                            crate::i18n::tr("Открыть папку", "Open install folder"),
+                            ph::FOLDER_OPEN,
+                        )
+                        .clicked()
+                    {
+                        action = ProgramRowAction::OpenFolder;
+                    }
+                    let enabled = entry.command.is_some();
+                    if widgets::danger_button(
+                        ui,
+                        if enabled {
+                            crate::i18n::tr("Запустить деинсталлятор", "Run uninstaller")
+                        } else {
+                            crate::i18n::tr("Недоступно", "Unavailable")
+                        },
+                        enabled,
+                    )
+                    .on_hover_text(if enabled {
+                        entry.command_display.as_str()
+                    } else {
+                        crate::i18n::tr(
+                            "Штатный деинсталлятор не найден",
+                            "Registered uninstaller unavailable",
+                        )
+                    })
+                    .clicked()
+                        && enabled
+                    {
+                        action = ProgramRowAction::Uninstall;
+                    }
+                    action
+                })
+                .inner
+            })
+            .inner
+    })
+    .inner
 }
 
 fn empty_card(ui: &mut Ui, text: &str) {
@@ -343,13 +396,10 @@ fn empty_card(ui: &mut Ui, text: &str) {
 }
 
 fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
-    let Some(index) = state.pending_uninstall else {
+    let Some(prepared) = state.pending_uninstall.clone() else {
         return;
     };
-    let Some(entry) = state.entries.get(index).cloned() else {
-        state.cancel_uninstall();
-        return;
-    };
+    let entry = &prepared.entry;
 
     let mut action = Action::None;
 
@@ -362,7 +412,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
             // confirmation footer outside a bounded, scrollable content area.
             modal_header(ui, ph::PACKAGE,
                 crate::i18n::tr("Запустить деинсталлятор?", "Run the uninstaller?"),
-                crate::i18n::tr("Будет запущен зарегистрированный деинсталлятор программы.", "The program's registered uninstaller will be launched."), ACCENT);
+                crate::i18n::tr("Будет запущена проверенная локальная команда из записи Windows. Подпись издателя не подтверждается.", "The verified local command from the Windows entry will run. The publisher signature is not verified."), ACCENT);
             ui.add_space(8.0);
             egui::ScrollArea::vertical()
                 .id_salt("uninstall-confirm-body")
@@ -376,7 +426,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
                     Frame::new().fill(SURFACE_2).corner_radius(CornerRadius::same(9)).inner_margin(Margin::same(10)).show(ui, |ui| {
                         ui.label(RichText::new(crate::i18n::tr("Команда", "Command")).font(font(11.0)).color(TEXT_DIM));
                         egui::ScrollArea::vertical().id_salt("uninstall-confirm-command").max_height((ctx.content_rect().height()*0.22).clamp(70.0,150.0)).auto_shrink([false,true]).show(ui,|ui| {
-                            ui.add(egui::Label::new(RichText::new(&entry.command_display).font(FontId::new(11.0,FontFamily::Monospace)).color(TEXT_MUTED)).wrap().selectable(true));
+                            ui.add(egui::Label::new(RichText::new(&prepared.command_line).font(FontId::new(11.0,FontFamily::Monospace)).color(TEXT_MUTED)).wrap().selectable(true));
                         });
 
                     });
@@ -385,16 +435,14 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut UninstallState) {
                         "ChipClean не удаляет файлы и ключи программы напрямую. Дальнейшие действия выполняет деинсталлятор; после завершения обновите список и проверьте оставшиеся следы.",
                         "ChipClean does not directly delete the program's files or keys. The uninstaller performs the remaining actions; refresh the list and review possible leftovers when it finishes.",
                     )).wrap());
-                    if entry.source == ProgramSource::CurrentUser {
-                        widgets::inline_hint(ui,ph::SHIELD_CHECK,crate::i18n::tr("Пользовательский деинсталлятор будет запущен с обычными правами (без повышения прав).", "The current user's uninstaller will run without elevation."),TEXT_DIM);
-                    }
+                    widgets::inline_hint(ui, ph::SHIELD_CHECK, crate::i18n::tr("Деинсталлятор запустится с обычными правами текущего пользователя. Если потребуется UAC, воспользуйтесь штатными настройками Windows.", "The uninstaller runs with the current user's ordinary privileges. If elevation is required, use Windows Settings."), TEXT_DIM);
                     if entry.quiet { warning_box(ui,WARNING,crate::i18n::tr("Будет использован тихий деинсталлятор. Он может работать без окон и дополнительных подтверждений.","The quiet uninstaller may run without windows or additional confirmation.")); }
                     ui.checkbox(&mut state.snapshot_requested,crate::i18n::tr("Сделать снимок реестра до удаления (для поиска следов)","Take a registry snapshot before uninstalling (to check leftovers)"));
                 });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if widgets::secondary_button(ui,crate::i18n::tr("Отмена", "Cancel")).clicked(){action=Action::Cancel;}
-                if widgets::secondary_button(ui,crate::i18n::tr("Копировать команду", "Copy command")).clicked(){ui.ctx().copy_text(entry.command_display.clone());}
+                if widgets::secondary_button(ui,crate::i18n::tr("Копировать команду", "Copy command")).clicked(){ui.ctx().copy_text(prepared.command_line.clone());}
                 if widgets::primary_button(ui,crate::i18n::tr("Запустить", "Launch"),ph::ROCKET_LAUNCH,entry.command.is_some()).clicked() && entry.command.is_some(){action=Action::Start;}
             });
         },
@@ -538,19 +586,23 @@ mod dialog_layout_tests {
             "X:\\Fixture\\uninstall.exe {} --distinct-final-suffix",
             "argument-with-long-path ".repeat(340)
         );
-        state.entries.push(ProgramEntry {
+        let entry = ProgramEntry {
             display_name: "Long program name ".repeat(100),
             version: "1.2.3".into(),
             publisher: "Long publisher ".repeat(100),
             size_kb: 32,
-            source: ProgramSource::CurrentUser,
+            source: crate::core::uninstall::ProgramSource::CurrentUser,
             install_location: None,
             command: None,
-            command_display: command.clone(),
+            command_display: "Intentionally different display string".to_owned(),
             quiet: true,
             key_display: "HKCU\\Fixture".into(),
-        });
-        state.pending_uninstall = Some(0);
+            registration: None,
+        };
+        state.pending_uninstall = Some(crate::core::uninstall::PreparedUninstall::fixture(
+            entry,
+            command.clone(),
+        ));
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 660.0));
         let mut time = 0.0;
         let mut frame = |state: &mut UninstallState, events: Vec<egui::Event>| {
@@ -596,7 +648,13 @@ mod dialog_layout_tests {
             output.drop_without_applying_deltas();
         }
         assert!(copied, "copy returns the complete, untruncated command");
-        assert_eq!(state.pending_uninstall, Some(0));
+        assert_eq!(
+            state
+                .pending_uninstall
+                .as_ref()
+                .map(|plan| plan.command_line.as_str()),
+            Some(command.as_str())
+        );
         assert!(state.last_launched.is_none());
     }
 }

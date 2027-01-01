@@ -1,5 +1,50 @@
 use crate::core::registry_editor::EditorHive;
 
+pub(crate) const CLEANUP_BACKUP_MARKER: &str = "; ChipClean-BackupPurpose: cleanup-candidate";
+
+pub(crate) fn cleanup_candidate_text(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(CLEANUP_BACKUP_MARKER))
+}
+
+/// Old and new registry cleanup directories intentionally share this prefix.
+/// No manifest need exist: a crash/cancel can leave pre-mutation copies behind.
+pub(crate) fn cleanup_candidate_path(path: &std::path::Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent.components().any(|component| {
+            component.as_os_str().to_str().is_some_and(|name| {
+                name.get(..9)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("registry-"))
+            })
+        })
+    })
+}
+
+/// Legacy cleanup copies were named 001-... or 0001-... .reg. Inside the
+/// automatic backup inventory, copied/renamed-directory candidates with this
+/// naming convention are conservatively view-only too.
+pub(crate) fn legacy_cleanup_filename(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("reg"))
+        && path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.split_once('-').is_some_and(|(prefix, rest)| {
+                    prefix.len() >= 3
+                        && prefix.bytes().all(|byte| byte.is_ascii_digit())
+                        && !rest.is_empty()
+                })
+            })
+}
+
+pub(crate) fn cleanup_backup_notice() -> &'static str {
+    crate::i18n::tr(
+        "Копия кандидата очистки или файл с неясным происхождением: общий откат недоступен. Откат очистки — через её результат в той же сессии. Для независимого .reg-файла доступен явный импорт в редакторе.",
+        "Cleanup candidate or uncertain backup provenance: generic restore is unavailable. Use the same-session cleanup result for undo. Unrelated .reg files can be imported explicitly in the registry editor.",
+    )
+}
+
 /// Decode complete files strictly. A lossy preview may never become an
 /// executable import plan.
 pub(crate) fn decode_text_checked(bytes: &[u8]) -> anyhow::Result<String> {

@@ -244,6 +244,7 @@ fn traces_section(ui: &mut Ui, state: &mut RollbackState) {
         state.inventory.traces.len(),
     );
 
+    ui.label(RichText::new(crate::i18n::tr("В этом окне записи доступны только для просмотра. Данные восстановления сохранены; проверьте их перед ручным восстановлением.", "These records are read-only in this window. Recovery data is preserved; review it before manual restoration.")).font(font(9.5)).color(WARNING));
     let query = state.query.trim().to_lowercase();
     let mut restore = None;
     let mut shown = false;
@@ -280,6 +281,7 @@ fn startup_section(ui: &mut Ui, state: &mut RollbackState) {
         state.inventory.startup.len(),
     );
 
+    ui.label(RichText::new(crate::i18n::tr("В этом окне записи доступны только для просмотра. Данные восстановления сохранены; проверьте их перед ручным восстановлением.", "These records are read-only in this window. Recovery data is preserved; review it before manual restoration.")).font(font(9.5)).color(WARNING));
     let query = state.query.trim().to_lowercase();
     let mut restore = None;
     let mut shown = false;
@@ -408,7 +410,7 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                         .collect::<Vec<_>>()
                         .join("\n"),
                 );
-                if backup.truncated {
+                if backup.truncated && !backup.cleanup_only {
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
@@ -431,6 +433,22 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                         .color(ACCENT),
                     );
                 }
+                if backup.cleanup_only {
+                    widgets::inline_hint(
+                        ui,
+                        ph::WARNING,
+                        crate::core::reg_file::cleanup_backup_notice(),
+                        WARNING,
+                    );
+                    widgets::badge(
+                        ui,
+                        crate::i18n::tr(
+                            "Неясное происхождение · только просмотр",
+                            "Uncertain provenance · view only",
+                        ),
+                        WARNING,
+                    );
+                }
                 ui.horizontal_wrapped(|ui| {
                     if widgets::secondary_button_icon(
                         ui,
@@ -445,9 +463,10 @@ fn registry_row(ui: &mut Ui, backup: &RegistryBackup, index: usize) -> RowAction
                         ui,
                         crate::i18n::tr("Восстановить", "Restore"),
                         ph::CLOCK_COUNTER_CLOCKWISE,
-                        true,
+                        !backup.cleanup_only,
                     )
                     .clicked()
+                        && !backup.cleanup_only
                     {
                         return RowAction::Restore;
                     }
@@ -492,12 +511,12 @@ fn trace_row(ui: &mut Ui, entry: &QuarantinedTrace, index: usize) -> bool {
                     .font(font(11.0))
                     .color(TEXT_DIM),
                 );
-                widgets::secondary_button_icon(
+                widgets::badge(
                     ui,
-                    crate::i18n::tr("Вернуть", "Restore"),
-                    ph::ARROW_COUNTER_CLOCKWISE,
-                )
-                .clicked()
+                    crate::i18n::tr("Только просмотр", "Read-only"),
+                    TEXT_MUTED,
+                );
+                false
             })
             .inner
     })
@@ -532,8 +551,12 @@ fn startup_row(ui: &mut Ui, entry: &StartupEntry, index: usize) -> bool {
                         .font(font(11.0))
                         .color(TEXT_DIM),
                 );
-                widgets::secondary_button_icon(ui, crate::i18n::tr("Включить", "Enable"), ph::POWER)
-                    .clicked()
+                widgets::badge(
+                    ui,
+                    crate::i18n::tr("Только просмотр", "Read-only"),
+                    TEXT_MUTED,
+                );
+                false
             })
             .inner
     })
@@ -642,6 +665,8 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
         return;
     };
     let mut action = Action::None;
+    let cleanup_only = matches!(&request, RestoreRequest::Registry(backup) if backup.cleanup_only);
+    let read_only = cleanup_only || !matches!(&request, RestoreRequest::Registry(_));
 
     let modal = egui::Modal::new(egui::Id::new("rollback-confirm")).show(ctx, |ui| {
         ui.set_min_width(560.0);
@@ -660,11 +685,16 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
         );
 
         ui.add_space(14.0);
-        ui.label(
+        egui::ScrollArea::vertical()
+            .id_salt("rollback-confirm-body")
+            .max_height((ctx.content_rect().height() - 230.0).clamp(100.0, 420.0))
+            .auto_shrink([false,true])
+            .show(ui, |ui| {
+        ui.add(egui::Label::new(
             RichText::new(request.title())
                 .font(font_semibold(12.0))
                 .color(TEXT),
-        );
+        ).wrap().selectable(true));
         ui.add_space(8.0);
 
         Frame::new()
@@ -690,7 +720,10 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
                     });
             });
 
-        if let RestoreRequest::Registry(backup) = &request {
+        if cleanup_only {
+            ui.add_space(10.0);
+            warning_box(ui, WARNING, crate::core::reg_file::cleanup_backup_notice());
+        } else if let RestoreRequest::Registry(backup) = &request {
             ui.add_space(10.0);
             warning_box(
                 ui,
@@ -725,26 +758,28 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
             ui.add_space(10.0);
             widgets::inline_hint(
                 ui,
-                ph::SHIELD_CHECK,
-                "Операция обратима: объект снова можно будет отключить или удалить.",
-                TEXT_DIM,
+                ph::WARNING,
+                crate::i18n::tr(
+                    "В этом окне восстановление пользовательских объектов недоступно. Записи сохранены для проверки.",
+                    "User-item restoration is unavailable in this window. Recovery records are preserved for review.",
+                ),
+                WARNING,
             );
         }
 
+        });
         ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.horizontal_wrapped(|ui| {
-if widgets::secondary_button(ui, "Отмена").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if widgets::secondary_button(ui, crate::i18n::tr("Отмена", "Cancel")).clicked() {
                     action = Action::Cancel;
                 }
-let ready = !request.needs_ack() || state.confirm_ack;
+let ready = !read_only && (!request.needs_ack() || state.confirm_ack);
                 if widgets::primary_button(ui, "Восстановить", ph::CLOCK_COUNTER_CLOCKWISE, ready)
                     .clicked()
                     && ready
                 {
                     action = Action::Start;
                 }
-});
         });
     });
 

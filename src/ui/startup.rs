@@ -27,6 +27,9 @@ pub fn show(ui: &mut Ui, state: &mut StartupState) {
     tabs(ui, state);
     ui.add_space(10.0);
     summary(ui, state);
+    if state.tab == StartupTab::Run {
+        ui.label(RichText::new(crate::i18n::tr("Автозагрузка в этом окне доступна только для просмотра. Используйте штатное управление автозагрузкой Windows. Переадресованные папки не проверяются; ранее сохранённые записи восстановления не удаляются.", "Startup entries in this window are read-only. Use Windows startup management. Redirected folders are not scanned; existing recovery records are preserved.")).font(font(10.0)).color(WARNING));
+    }
     ui.add_space(14.0);
     list(ui, state);
 
@@ -42,8 +45,8 @@ fn info_card(ui: &mut Ui) {
         ph::ROCKET_LAUNCH,
         crate::i18n::tr("Автозагрузка Windows", "Windows startup"),
         crate::i18n::tr(
-            "Записи Run/RunOnce, папки автозагрузки, задачи и службы. Изменения могут повлиять на Windows и приложения; проверяйте состояние и источник.",
-            "Run/RunOnce, startup folders, tasks and services. Changes may affect Windows and applications; check each item's status and source.",
+            "Записи Run/RunOnce, папки автозагрузки, задачи и службы. Пользовательская автозагрузка здесь доступна только для просмотра; сохранённые записи восстановления не изменяются.",
+            "Run/RunOnce, startup folders, tasks and services. User startup is read-only here; existing recovery records are preserved.",
         ),
         ACCENT,
         |ui| {
@@ -215,14 +218,15 @@ fn summary_title(tab: StartupTab, total: usize) -> String {
 
 fn hint(tab: StartupTab) -> &'static str {
     match tab {
-        StartupTab::Run => {
-            "Каждое изменение подтверждается; отключение можно отменить этим же переключателем. Для реестра создаётся .reg-бэкап."
-        }
+        StartupTab::Run => crate::i18n::tr(
+            "Только диагностика в этом окне. Для изменений используйте управление автозагрузкой Windows.",
+            "Diagnostics only in this window. To make changes, use Windows startup management.",
+        ),
         StartupTab::Tasks => {
-            "Отключение задачи не останавливает уже запущенный экземпляр. Задача не удаляется."
+            "Изменяется только подтверждённое состояние задачи с одним проверенным действием. Сложные или недоступные определения — только просмотр. Отключение не останавливает уже запущенную задачу."
         }
         StartupTab::Services => {
-            "Меняется только тип запуска; работающая служба продолжит работу до перезагрузки. Службы, отключённые вне ChipClean, отмечены предупреждением и переводятся только в ручной запуск."
+            "Меняется только подтверждённый тип запуска; работающая служба не останавливается. Неоднозначные или недоступные конфигурации и записи восстановления — только просмотр."
         }
     }
 }
@@ -329,12 +333,12 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut StartupState) {
         .show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width()-70.0).clamp(240.0,620.0));
             modal_header(ui,icon,title,subtitle,color);
-            let warning = if pending.manual_restore {
+            let warning = if run {
+                crate::i18n::tr("Записи автозагрузки доступны здесь только для просмотра.", "Startup entries are read-only in this window.")
+            } else if pending.manual_restore {
                 crate::i18n::tr("Служба останется остановленной. Тип запуска станет «Вручную»: её сможет запустить Windows или приложение, но автоматически при старте системы она запускаться не будет.","The service will remain stopped. Manual startup allows Windows or an application to start it, but it will not start automatically with the system.")
             } else if service {
                 crate::i18n::tr("Служба может быть нужна Windows или другому приложению. Работающая служба продолжит работу до остановки или перезагрузки.","Windows or another application may need this service. A running service continues until stopped or restarted.")
-            } else if run {
-                crate::i18n::tr("Запись может запускать обновления или фоновые компоненты при входе в систему. Для реестра создаётся .reg-бэкап, файл папки перемещается в карантин.","The entry may start updates or background components at sign-in. A registry entry is backed up as .reg; a Startup folder file is moved to quarantine.")
             } else {
                 crate::i18n::tr("Задача может выполнять обновления или обслуживание. Уже запущенный экземпляр не останавливается.","The task may perform updates or maintenance. Disable does not stop a running instance.")
             };
@@ -354,7 +358,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut StartupState) {
                 if widgets::secondary_button(ui,crate::i18n::tr("Отмена","Cancel")).clicked(){action=ModalAction::Cancel;}
                 if widgets::secondary_button(ui,crate::i18n::tr("Копировать запись","Copy entry")).clicked(){ui.ctx().copy_text(format!("{}\n{}\n{}",pending.title,pending.identifier,pending.command));}
                 let label=if pending.manual_restore{crate::i18n::tr("В ручной запуск","Set to Manual")}else if pending.enabling{crate::i18n::tr("Включить","Enable")}else if run{crate::i18n::tr("Отключить автозагрузку","Disable startup entry")}else if service{crate::i18n::tr("Отключить службу","Disable service")}else{crate::i18n::tr("Отключить задачу","Disable task")};
-                if widgets::primary_button(ui,label,ph::POWER,true).clicked(){action=ModalAction::Confirm;}
+                if widgets::primary_button(ui,label,ph::POWER,!run).clicked() && !run {action=ModalAction::Confirm;}
             });
         });
 
@@ -440,6 +444,7 @@ fn startup_row(ui: &mut Ui, entry: &StartupEntry, index: usize) -> bool {
         entry.enabled,
         entry.source.short_label(),
         false,
+        false,
         entry_icon(entry),
         if entry.enabled {
             source_color(entry.source)
@@ -469,6 +474,7 @@ fn task_row(ui: &mut Ui, entry: &TaskEntry, index: usize) -> bool {
             "Задача"
         },
         false,
+        entry.can_toggle(),
         if entry.enabled {
             ph::CALENDAR_CHECK
         } else {
@@ -498,6 +504,7 @@ fn service_row(ui: &mut Ui, entry: &ServiceEntry, index: usize) -> bool {
         entry.enabled,
         source,
         manual_restore,
+        entry.can_toggle(),
         if entry.enabled {
             ph::GEAR_SIX
         } else {
@@ -527,6 +534,7 @@ fn toggle_row(
     enabled: bool,
     source: &str,
     manual_restore: bool,
+    can_toggle: bool,
     icon: &str,
     accent: Color32,
     tooltip: &str,
@@ -555,6 +563,23 @@ fn toggle_row(
             .selectable(true),
         )
         .on_hover_text(tooltip);
+        // A diagnostic-only row must not expose a mutation control.
+        if !can_toggle {
+            widgets::badge(
+                ui,
+                crate::i18n::tr("Только просмотр", "Read-only"),
+                TEXT_MUTED,
+            );
+            ui.label(if enabled {
+                crate::i18n::tr("Автозапуск включён", "Startup enabled")
+            } else {
+                crate::i18n::tr(
+                    "Автозапуск выключен или недоступен",
+                    "Startup disabled or unavailable",
+                )
+            });
+            return false;
+        }
         // Local checkbox only requests the same existing confirmation.
         let mut requested = enabled;
         let response = ui.checkbox(

@@ -999,12 +999,19 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                     );
                     ui.add_space(12.0);
                     if let Some(preview) = preview {
-                        ui.horizontal(|ui| {
-                            ui.label(
+                        let ambiguous_name = crate::core::reg_file::legacy_cleanup_filename(&preview.path)
+                            && !preview.cleanup_candidate_backup;
+                        egui::ScrollArea::vertical()
+                            .id_salt("registry-import-confirm-body")
+                            .max_height((ctx.content_rect().height() - 245.0).clamp(100.0, 420.0))
+                            .auto_shrink([false,true])
+                            .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(
                                 RichText::new(&preview.file_name)
                                     .font(FontId::new(11.0, FontFamily::Monospace))
                                     .color(TEXT),
-                            );
+                            ).wrap().selectable(true));
                             ui.label(
                                 RichText::new(format!(
                                     "{} · {} · {} · разделов: {} · значений: {}",
@@ -1018,6 +1025,15 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 .color(TEXT_MUTED),
                             );
                         });
+                        if preview.cleanup_candidate_backup {
+                            widgets::inline_hint(ui, ph::WARNING, crate::core::reg_file::cleanup_backup_notice(), WARNING);
+                        }
+                        if ambiguous_name {
+                            widgets::inline_hint(ui, ph::WARNING, crate::i18n::tr(
+                                "Имя похоже на копию очистки. Импортируйте только независимый .reg-файл после проверки значений.",
+                                "This filename resembles a cleanup copy. Import only an unrelated .reg after reviewing its values."
+                            ), WARNING);
+                        }
                         if preview.delete_count() > 0 || preview.deleted_value_count() > 0 {
                             ui.add_space(4.0);
                             widgets::inline_hint(
@@ -1030,10 +1046,15 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 ),
                                 WARNING,
                             );
+                        }
+                        if !preview.cleanup_candidate_backup && (ambiguous_name || preview.delete_count() > 0 || preview.deleted_value_count() > 0) {
                             ui.add_space(6.0);
                             ui.add(egui::Checkbox::new(
                                 &mut state.import_ack,
-                                "Подтверждаю удаление этих разделов и значений при импорте.",
+                                crate::i18n::tr(
+                                    "Подтверждаю явный импорт и возможную перезапись или удаление значений.",
+                                    "Confirm explicit import and possible overwrite or deletion of values."
+                                ),
                             ));
                         }
                         if preview.skipped_keys > 0 || preview.skipped_values > 0 {
@@ -1124,6 +1145,7 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                             WARNING,
                         );
                         dialog_error(ui, error);
+                        });
                         if state.is_importing() {
                             ui.add_space(10.0);
                             ui.horizontal(|ui| {
@@ -1135,20 +1157,22 @@ fn dialog_window(ctx: &egui::Context, state: &mut EditorState) {
                                 );
                             });
                         } else {
-                            let needs_ack = preview.delete_count() > 0
+                            let needs_ack = ambiguous_name || preview.delete_count() > 0
                                 || preview.deleted_value_count() > 0;
-                            let ready = preview.delete_count() == 0
+                            let ready = !preview.cleanup_candidate_backup
+                                && preview.delete_count() == 0
                                 && preview.skipped_keys == 0
                                 && preview.skipped_values == 0
                                 && (!needs_ack || state.import_ack);
                             dialog_footer(ui, "Импортировать", ready, &mut action);
                         }
                     } else if let Some(error) = error {
-                        ui.label(
-                            RichText::new(error.as_str())
-                                .font(font(9.5))
-                                .color(ACCENT),
-                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt("registry-import-error")
+                            .max_height((ctx.content_rect().height() - 200.0).clamp(100.0, 350.0))
+                            .show(ui,|ui| {
+                                ui.add(egui::Label::new(RichText::new(error.as_str()).font(font(10.5)).color(ACCENT)).wrap().selectable(true));
+                            });
                         ui.add_space(14.0);
                         ui.horizontal(|ui| {
                             ui.with_layout(
