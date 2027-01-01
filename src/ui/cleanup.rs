@@ -265,6 +265,11 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
             ui.add_space(10.0);
 
             if !cleanup.is_cleaning() {
+                if cleanup.selected.contains(&CategoryId::Quarantine) {
+                    widgets::inline_hint(ui, ph::WARNING,
+                        "Очистка карантина временно недоступна. Файлы и записи восстановления сохранены.", WARNING);
+                }
+
                 if cleanup.selected_has_extra_confirmation() {
                     widgets::inline_hint(
                         ui,
