@@ -1,0 +1,35 @@
+name: Mutation tests
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/mutation.yml'
+      - '.github/scripts/mutation_tests.py'
+      - '.github/tests/test_mutation_tests.py'
+permissions:
+  contents: read
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mutation:
+    name: Curated Windows mutation tests
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check mutation runner without invoking application code
+        run: python -m unittest discover -s .github/tests -p test_mutation_tests.py
+      - name: Run exact tests on temporary source mutations
+        run: python -I .github/scripts/mutation_tests.py --disposable-windows --report-dir mutation-results
+      - name: Upload evidence only (no executables)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-report
+          path: mutation-results/
+          if-no-files-found: warn
+          retention-days: 7
