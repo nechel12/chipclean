@@ -1,38 +1,76 @@
 name: CI
-
 on:
   push:
-    branches: [main]
+    branches: [main, 'audit/rc-integration-*']
   pull_request:
-
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Exact source commit for a verified release
+        type: string
+        required: true
+permissions:
+  contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ inputs.source_sha || github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-    runs-on: ${{ matrix.os }}
+    # Keep the existing branch-protection check name.
+    name: ci (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Install lint components
+        run: rustup component add rustfmt clippy
       - name: Format
         run: cargo fmt --check
-
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: cargo test
+        run: cargo test --locked
+      - name: Build Windows x64
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Package the exact build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path artifacts | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/chipclean.exe artifacts/chipclean-x64.exe
+          $exe = Join-Path $PWD 'artifacts/chipclean-x64.exe'
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD 'artifacts/SHA256SUMS.txt'), "$hash  chipclean-x64.exe`n", [Text.UTF8Encoding]::new($false))
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chipclean-windows-x64
+          path: |
+            artifacts/chipclean-x64.exe
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Build (release)
-        run: cargo build --release
+  automation:
+    name: Workflow and release checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Lint every workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 'https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz' -o "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --strict -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+      - name: Release and audit policy fixtures
+        run: python3 -m unittest discover -s .github/tests -v

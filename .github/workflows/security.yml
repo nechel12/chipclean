@@ -1,14 +1,61 @@
 name: Security
-
 on:
+  pull_request:
+  push:
+    branches: [main, 'audit/rc-integration-*']
   schedule:
     - cron: '0 6 * * 1'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Exact source commit for a verified release
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: security-${{ github.ref }}-${{ inputs.source_sha || github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   audit:
-    name: cargo audit (dependencies)
-    runs-on: ubuntu-latest
+    name: RustSec (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions-rust-lang/audit@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Fetch verified cargo-audit
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/RustSec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-pc-windows-msvc-v0.23.0.zip'
+          $zip = Join-Path $env:RUNNER_TEMP 'cargo-audit-0.23.0.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zip -MaximumRetryCount 3
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne 'aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4') { throw 'cargo-audit archive hash mismatch' }
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entries = @($archive.Entries | Where-Object Name -ceq 'cargo-audit.exe')
+            if ($entries.Count -ne 1) { throw 'Expected one cargo-audit.exe in the archive' }
+            $exe = Join-Path $env:RUNNER_TEMP 'cargo-audit.exe'
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], $exe)
+          } finally { $archive.Dispose() }
+      - name: Audit the committed lockfile and Windows dependency graph
+        shell: pwsh
+        run: python .github/scripts/windows_audit.py (Join-Path $env:RUNNER_TEMP 'cargo-audit.exe')
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: moderate
