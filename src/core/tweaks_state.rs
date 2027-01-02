@@ -62,13 +62,18 @@ impl TweaksState {
     }
 
     pub fn toggle(&mut self, index: usize, enable: bool) {
+        if !tweaks::legacy_edit_enabled() {
+            self.error = Some(tweaks::legacy_disabled_reason().to_owned());
+            return;
+        }
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
-        match entry.pending {
-            Some(pending) if pending == enable => entry.pending = None,
-            _ => entry.pending = Some(enable),
-        }
+        entry.pending = if entry.current == Some(enable) {
+            None
+        } else {
+            Some(enable)
+        };
     }
 
     pub fn pending_count(&self) -> usize {
@@ -88,6 +93,10 @@ impl TweaksState {
 
     /// Начинает редактирование значения плавающего твика.
     pub fn begin_edit(&mut self, index: usize) {
+        if !tweaks::legacy_edit_enabled() {
+            self.error = Some(tweaks::legacy_disabled_reason().to_owned());
+            return;
+        }
         if self.entries.get(index).is_some() {
             self.editing = Some(index);
             self.edit_buffer = self.entries[index].current_raw.clone().unwrap_or_default();
@@ -100,6 +109,9 @@ impl TweaksState {
 
     /// Применяет введённое значение плавающего твика.
     pub fn apply_edit(&mut self, index: usize) -> Result<()> {
+        if !tweaks::legacy_edit_enabled() {
+            anyhow::bail!("{}", tweaks::legacy_disabled_reason());
+        }
         let Some(entry) = self.entries.get(index) else {
             self.editing = None;
             return Ok(());
@@ -117,6 +129,9 @@ impl TweaksState {
 
     /// Применяет все ожидающие изменения. Возвращает сводку.
     pub fn apply_pending(&mut self) -> Result<String> {
+        if !tweaks::legacy_edit_enabled() {
+            anyhow::bail!("{}", tweaks::legacy_disabled_reason());
+        }
         let pending: Vec<_> = self
             .entries
             .iter()
@@ -124,6 +139,8 @@ impl TweaksState {
             .collect();
 
         let mut applied = 0usize;
+        let mut failed = Vec::new();
+        let mut failures = Vec::new();
         let mut need_logoff = false;
         let mut need_reboot = false;
 
@@ -135,16 +152,30 @@ impl TweaksState {
                     need_reboot |= outcome.requires_reboot;
                 }
                 Err(err) => {
-                    self.error = Some(format!("Не удалось применить «{}»: {err}", info.title));
-                    continue;
+                    failures.push(format!("Не удалось применить «{}»: {err}", info.title));
+                    failed.push((info.id, enable));
                 }
             }
         }
 
         self.scan();
-        self.discard_changes();
-
-        let mut summary = format!("Применено изменений: {applied}.");
+        for entry in &mut self.entries {
+            if let Some((_, requested)) = failed.iter().find(|(id, _)| *id == entry.info.id)
+                && entry.current != Some(*requested)
+            {
+                entry.pending = Some(*requested);
+            }
+        }
+        if !failures.is_empty() {
+            if let Some(scan_error) = self.error.take() {
+                failures.push(scan_error);
+            }
+            self.error = Some(failures.join("\n"));
+        }
+        let mut summary = format!(
+            "Применено изменений: {applied}. Не подтверждено: {}.",
+            failed.len()
+        );
         if need_logoff {
             summary.push_str(" Для вступления в силу нужен выход из Windows (Logoff).");
         }
@@ -157,6 +188,9 @@ impl TweaksState {
 
     /// Восстанавливает один твик к значению по умолчанию.
     pub fn reset_one(&mut self, index: usize) -> Result<()> {
+        if !tweaks::legacy_edit_enabled() {
+            anyhow::bail!("{}", tweaks::legacy_disabled_reason());
+        }
         let Some(entry) = self.entries.get(index) else {
             return Ok(());
         };

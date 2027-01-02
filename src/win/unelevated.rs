@@ -6,96 +6,321 @@
 use std::ffi::c_void;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_QUERY, TokenPrimary,
-};
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    DuplicateTokenEx, EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    SecurityImpersonation, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_INFORMATION_CLASS,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenIntegrityLevel,
+    TokenPrimary, TokenSessionId, TokenUIAccess, TokenUser,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Threading::{
-    CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, LOGON_WITH_PROFILE, OpenProcess,
-    OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessWithTokenW, GetCurrentProcess, LOGON_WITH_PROFILE,
+    OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    STARTUPINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 use windows::core::{PCWSTR, PWSTR};
 
-pub fn launch(command_line: &str) -> Result<()> {
-    let pid = shell_process_id()?;
-    let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }
-        .or_else(|_| unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-        .with_context(|| format!("не удалось открыть explorer.exe (PID {pid})"))?;
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
 
-    let result = (|| {
-        let mut token = HANDLE::default();
-        unsafe {
-            OpenProcessToken(
-                process,
-                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
-                &mut token,
-            )
-        }
-        .context("не удалось открыть токен explorer.exe")?;
+fn open_token(
+    process: HANDLE,
+    access: windows::Win32::Security::TOKEN_ACCESS_MASK,
+) -> Result<OwnedHandle> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(process, access, &mut token) }
+        .context("не удалось открыть токен пользователя")?;
+    Ok(OwnedHandle(token))
+}
 
-        let mut primary = HANDLE::default();
+/// Token information containing pointers must live in an aligned buffer until
+/// the SID comparison has completed.
+fn token_data(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<usize>> {
+    let mut length = 0;
+    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut length) };
+    if length == 0 || length > 1024 * 1024 {
+        bail!("не удалось определить размер данных токена");
+    }
+    let mut data = vec![0usize; (length as usize).div_ceil(std::mem::size_of::<usize>())];
+    unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            Some(data.as_mut_ptr().cast()),
+            length,
+            &mut length,
+        )
+    }
+    .context("не удалось проверить данные токена")?;
+    Ok(data)
+}
+
+/// A task's principal must resolve to the user represented by the running
+/// process token; the owner descriptor is checked independently. Never infer
+/// ownership from the task name.
+pub(crate) struct CurrentTaskUser {
+    pub(crate) sid: String,
+    owner_sid: String,
+    account_name: Option<String>,
+}
+
+impl CurrentTaskUser {
+    pub(crate) fn read() -> Result<Self> {
+        use windows::Win32::Security::{TOKEN_OWNER, TokenOwner};
+        let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+        let user_data = token_data(token.0, TokenUser)?;
+        let owner_data = token_data(token.0, TokenOwner)?;
+        let user = unsafe { &*user_data.as_ptr().cast::<TOKEN_USER>() };
+        let owner = unsafe { &*owner_data.as_ptr().cast::<TOKEN_OWNER>() };
+        let sid = sid_string(user.User.Sid)?;
+        let owner_sid = sid_string(owner.Owner)?;
+        let account_name = qualified_account(user.User.Sid).ok();
+        Ok(Self {
+            sid,
+            owner_sid,
+            account_name,
+        })
+    }
+
+    pub(crate) fn matches(&self, account: &str) -> bool {
+        account.eq_ignore_ascii_case(&self.sid)
+            || self
+                .account_name
+                .as_ref()
+                .is_some_and(|name| account.eq_ignore_ascii_case(name))
+    }
+
+    pub(crate) fn owns_descriptor(&self, sddl: &str) -> Result<bool> {
+        use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows::Win32::Security::{GetSecurityDescriptorOwner, PSECURITY_DESCRIPTOR, PSID};
+        let wide = crate::win::wide(sddl);
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
         unsafe {
-            DuplicateTokenEx(
-                token,
-                TOKEN_ALL_ACCESS,
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                1,
+                &mut descriptor,
                 None,
-                SecurityImpersonation,
-                TokenPrimary,
-                &mut primary,
             )
         }
-        .context("не удалось создать primary-токен пользователя")?;
+        .context("не удалось прочитать владельца задачи")?;
+        let result = (|| {
+            let mut owner = PSID::default();
+            let mut defaulted = windows::core::BOOL::default();
+            unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) }?;
+            let sid = sid_string(owner)?;
+            Ok(sid == self.sid || sid == self.owner_sid)
+        })();
+        let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+        result
+    }
+}
 
-        let mut environment: *mut c_void = std::ptr::null_mut();
-        let environment_ok =
-            unsafe { CreateEnvironmentBlock(&mut environment, Some(primary), false) }.is_ok();
-
-        let mut command: Vec<u16> = command_line
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let startup = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            ..Default::default()
-        };
-        let mut process_info = PROCESS_INFORMATION::default();
-
-        let created = unsafe {
-            CreateProcessWithTokenW(
-                primary,
-                LOGON_WITH_PROFILE,
-                PCWSTR::null(),
-                Some(PWSTR(command.as_mut_ptr())),
-                CREATE_UNICODE_ENVIRONMENT,
-                environment_ok.then_some(environment as *const c_void),
-                PCWSTR::null(),
-                &startup,
-                &mut process_info,
-            )
-        };
-
-        if environment_ok && !environment.is_null() {
-            let _ = unsafe { DestroyEnvironmentBlock(environment as *const c_void) };
-        }
-
-        let _ = unsafe { CloseHandle(primary) };
-        let _ = unsafe { CloseHandle(token) };
-        created.context("не удалось запустить программу с правами пользователя")?;
-
-        let _ = unsafe { CloseHandle(process_info.hProcess) };
-        let _ = unsafe { CloseHandle(process_info.hThread) };
-        Ok(())
-    })();
-
-    let _ = unsafe { CloseHandle(process) };
+fn sid_string(sid: windows::Win32::Security::PSID) -> Result<String> {
+    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+    let mut raw = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(sid, &mut raw) }?;
+    let result =
+        unsafe { raw.to_string() }.context("не удалось прочитать идентификатор пользователя");
+    let _ = unsafe { LocalFree(Some(HLOCAL(raw.0.cast()))) };
     result
+}
+
+fn qualified_account(sid: windows::Win32::Security::PSID) -> Result<String> {
+    use windows::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+    let (mut name_len, mut domain_len) = (0, 0);
+    let mut kind = SID_NAME_USE::default();
+    let _ = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            None,
+            &mut name_len,
+            None,
+            &mut domain_len,
+            &mut kind,
+        )
+    };
+    if name_len == 0 || domain_len == 0 || name_len > 4096 || domain_len > 4096 {
+        bail!("не удалось определить полное имя пользователя");
+    }
+    let mut name = vec![0u16; name_len as usize];
+    let mut domain = vec![0u16; domain_len as usize];
+    unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_len,
+            &mut kind,
+        )
+    }?;
+    let name = String::from_utf16_lossy(&name)
+        .trim_end_matches('\0')
+        .to_owned();
+    let domain = String::from_utf16_lossy(&domain)
+        .trim_end_matches('\0')
+        .to_owned();
+    if name.is_empty() || domain.is_empty() {
+        bail!("не удалось определить полное имя пользователя");
+    }
+    Ok(format!("{domain}\\{name}"))
+}
+
+fn token_u32(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<u32> {
+    let mut value = 0u32;
+    let mut length = 0;
+    unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            Some((&mut value as *mut u32).cast()),
+            4,
+            &mut length,
+        )
+    }
+    .context("не удалось прочитать данные токена")?;
+    Ok(value)
+}
+
+fn acceptable_token(
+    same_identity: bool,
+    same_session: bool,
+    elevated: bool,
+    integrity: u32,
+    ui_access: bool,
+) -> bool {
+    same_identity && same_session && !elevated && integrity == 0x2000 && !ui_access
+}
+
+fn integrity_rid(token: HANDLE) -> Result<u32> {
+    let integrity = token_data(token, TokenIntegrityLevel)?;
+    let label = unsafe { &*integrity.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+    let count = unsafe { GetSidSubAuthorityCount(label.Label.Sid).read() };
+    if count == 0 {
+        bail!("не удалось проверить уровень целостности токена");
+    }
+    Ok(unsafe { GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)).read() })
+}
+
+fn verify_medium_shell_token(token: HANDLE) -> Result<()> {
+    let current = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let shell_user = token_data(token, TokenUser)?;
+    let current_user = token_data(current.0, TokenUser)?;
+    // The returned token structures hold SIDs inside their own buffers.
+    let shell_user = unsafe { &*shell_user.as_ptr().cast::<TOKEN_USER>() };
+    let current_user = unsafe { &*current_user.as_ptr().cast::<TOKEN_USER>() };
+    let identical = unsafe { EqualSid(shell_user.User.Sid, current_user.User.Sid) }.is_ok();
+    let same_session = token_u32(token, TokenSessionId)? == token_u32(current.0, TokenSessionId)?;
+    let elevated = token_u32(token, TokenElevation)? != 0;
+    let rid = integrity_rid(token)?;
+    let ui_access = token_u32(token, TokenUIAccess)? != 0;
+    if !acceptable_token(identical, same_session, elevated, rid, ui_access) {
+        bail!(
+            "Нужен обычный токен оболочки текущего пользователя и сеанса со средним уровнем целостности, без UIAccess"
+        );
+    }
+    Ok(())
+}
+
+fn shell_token(access: windows::Win32::Security::TOKEN_ACCESS_MASK) -> Result<OwnedHandle> {
+    let pid = shell_process_id()?;
+    let process = OwnedHandle(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .with_context(|| format!("не удалось открыть процесс оболочки (PID {pid})"))?,
+    );
+    open_token(process.0, access)
+}
+
+/// Require the current process to belong to the same SID and interactive
+/// session as the verified ordinary desktop shell, including elevated callers.
+pub(crate) fn verify_current_interactive_actor() -> Result<()> {
+    let shell = shell_token(TOKEN_QUERY)?;
+    verify_medium_shell_token(shell.0)
+}
+
+/// Reject elevated, low-integrity, UIAccess/medium-plus and cross-user/session
+/// processes before the narrow user-mode UI is initialized.
+pub(crate) fn verify_current_interactive_medium() -> Result<()> {
+    verify_current_interactive_actor()?;
+    let current = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    verify_medium_shell_token(current.0)
+}
+
+pub fn launch(application: &std::path::Path, command_line: &str) -> Result<()> {
+    launch_medium(application, command_line)
+}
+
+pub(crate) fn launch_medium(application: &std::path::Path, command_line: &str) -> Result<()> {
+    if !application.is_absolute() {
+        bail!("путь к деинсталлятору должен быть абсолютным");
+    }
+    let working_dir = application
+        .parent()
+        .context("не удалось определить рабочий каталог")?;
+    let application = crate::win::wide_os(application.as_os_str());
+    let working_dir = crate::win::wide_os(working_dir.as_os_str());
+    let pid = shell_process_id()?;
+    let process = OwnedHandle(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .with_context(|| format!("не удалось открыть процесс оболочки (PID {pid})"))?,
+    );
+    let token = open_token(process.0, TOKEN_DUPLICATE | TOKEN_QUERY)?;
+    verify_medium_shell_token(token.0)?;
+
+    let mut primary = HANDLE::default();
+    unsafe {
+        DuplicateTokenEx(
+            token.0,
+            TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        )
+    }
+    .context("не удалось создать primary-токен пользователя")?;
+    let primary = OwnedHandle(primary);
+    verify_medium_shell_token(primary.0)?;
+
+    let mut environment: *mut c_void = std::ptr::null_mut();
+    unsafe { CreateEnvironmentBlock(&mut environment, Some(primary.0), false) }
+        .context("не удалось создать окружение обычного пользователя")?;
+    let mut command: Vec<u16> = command_line
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let startup = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut process_info = PROCESS_INFORMATION::default();
+    let created = unsafe {
+        CreateProcessWithTokenW(
+            primary.0,
+            LOGON_WITH_PROFILE,
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(command.as_mut_ptr())),
+            CREATE_UNICODE_ENVIRONMENT,
+            Some(environment as *const c_void),
+            PCWSTR(working_dir.as_ptr()),
+            &startup,
+            &mut process_info,
+        )
+    };
+    let _ = unsafe { DestroyEnvironmentBlock(environment as *const c_void) };
+    created.context("не удалось запустить программу с правами пользователя")?;
+    let _process = OwnedHandle(process_info.hProcess);
+    let _thread = OwnedHandle(process_info.hThread);
+    Ok(())
 }
 
 fn shell_process_id() -> Result<u32> {
@@ -107,35 +332,22 @@ fn shell_process_id() -> Result<u32> {
             return Ok(pid);
         }
     }
+    // Never use an arbitrary explorer.exe from another logon session.
+    bail!("не найдена интерактивная оболочка текущего сеанса")
+}
 
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
-        .context("не удалось получить список процессов")?;
-    let result = (|| {
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if unsafe { Process32FirstW(snapshot, &mut entry) }.is_err() {
-            bail!("не удалось прочитать список процессов");
-        }
-        loop {
-            let name = String::from_utf16_lossy(
-                &entry.szExeFile[..entry
-                    .szExeFile
-                    .iter()
-                    .position(|ch| *ch == 0)
-                    .unwrap_or(entry.szExeFile.len())],
-            );
-            if name.eq_ignore_ascii_case("explorer.exe") {
-                return Ok(entry.th32ProcessID);
-            }
-            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
-                break;
-            }
-        }
-        bail!("не найден процесс explorer.exe текущего пользователя");
-    })();
-
-    let _ = unsafe { CloseHandle(snapshot) };
-    result
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_a_matching_non_elevated_token_is_allowed() {
+        assert!(acceptable_token(true, true, false, 0x2000, false));
+        assert!(!acceptable_token(false, true, false, 0x2000, false));
+        assert!(!acceptable_token(true, false, false, 0x2000, false));
+        assert!(!acceptable_token(true, true, true, 0x2000, false));
+        assert!(!acceptable_token(true, true, false, 0x3000, false));
+        assert!(!acceptable_token(true, true, false, 0x1000, false));
+        assert!(!acceptable_token(true, true, false, 0x2100, false));
+        assert!(!acceptable_token(true, true, false, 0x2000, true));
+    }
 }

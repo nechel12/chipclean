@@ -1,51 +1,12 @@
-//! Интеграция с Проводником Windows: контекстное меню для `.reg` файлов.
+//! Status of the legacy Explorer `.reg` context menu integration.
 //!
-//! Регистрирует команду «Предпросмотр в ChipClean» для `.reg` файлов.
-//! При выборе пункта Проводник запускает `chipclean.exe --preview-reg <файл>`,
-//! а приложение открывает предпросмотр импорта разделов.
+//! The old registration used the merged HKCR view and an unverified on-disk
+//! handoff. Do not write, remove or infer ownership of those existing keys.
+//! Direct import remains available inside the registry editor.
 
-use anyhow::{Context, Result};
-use windows_registry::{CLASSES_ROOT, Key};
-
-const REG_SHELL_KEY: &str = r".reg\shell\ChipCleanPreview";
-const REG_COMMAND_KEY: &str = r".reg\shell\ChipCleanPreview\command";
-const MENU_TITLE: &str = "Предпросмотр в ChipClean";
-
-/// Регистрирует пункт контекстного меню для `.reg` файлов.
-pub fn register_reg_preview() -> Result<()> {
-    let exe = std::env::current_exe().context("не удалось получить путь к исполняемому файлу")?;
-    let command = format!("\"{}\" --preview-reg \"%1\"", exe.display());
-    let exe_display = exe.display().to_string();
-
-    let shell = CLASSES_ROOT.create(REG_SHELL_KEY)?;
-    shell.set_string("", MENU_TITLE)?;
-    shell.set_string("Icon", &exe_display)?;
-    shell.set_string("MUIVerb", MENU_TITLE)?;
-
-    let command_key = CLASSES_ROOT.create(REG_COMMAND_KEY)?;
-    command_key.set_string("", &command)?;
-
-    Ok(())
-}
-
-/// Удаляет пункт контекстного меню для `.reg` файлов.
-pub fn unregister_reg_preview() -> Result<()> {
-    CLASSES_ROOT.remove_tree(REG_SHELL_KEY)?;
-    Ok(())
-}
-
-/// Проверяет, зарегистрировано ли контекстное меню.
-pub fn is_reg_preview_registered() -> bool {
-    Key::open(CLASSES_ROOT, REG_COMMAND_KEY).is_ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn command_key_path_is_stable() {
-        assert_eq!(REG_SHELL_KEY, r".reg\shell\ChipCleanPreview");
-        assert_eq!(REG_COMMAND_KEY, r".reg\shell\ChipCleanPreview\command");
-    }
+pub(crate) fn unavailable_reason() -> &'static str {
+    crate::i18n::tr(
+        "Изменение контекстного меню временно недоступно: принадлежность старой записи и безопасная передача файла не подтверждены. Старый пункт меню, если он существует, не изменяется. Откройте редактор реестра ChipClean и выберите импорт файла .reg вручную.",
+        "Context menu changes are temporarily unavailable because ownership of the old entry and safe file handoff are not verified. Any existing entry is left untouched. Open the ChipClean registry editor and select the .reg file for import manually.",
+    )
 }

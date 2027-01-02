@@ -500,6 +500,9 @@ pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
         }
         let path = snapshot_backup_path(name)?;
         let plan = registry_import::preview(&path)?;
+        if plan.cleanup_candidate_backup {
+            bail!(reg_file::cleanup_backup_notice());
+        }
         if plan.hash != meta.backup_hashes[index]
             || plan.provenance != Some(view)
             || plan.skipped_keys > 0
