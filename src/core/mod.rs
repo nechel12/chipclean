@@ -23,6 +23,7 @@ pub mod registry_editor_state;
 pub mod registry_export;
 pub mod registry_import;
 pub mod registry_monitor;
+pub(crate) mod registry_policy;
 pub mod registry_snapshots;
 pub mod registry_snapshots_state;
 pub mod registry_state;

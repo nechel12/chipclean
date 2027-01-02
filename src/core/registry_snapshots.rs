@@ -474,10 +474,39 @@ pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
         .with_context(|| format!("Удалено файлов снимка: {removed}; не удалось обновить индекс."))
 }
 
-pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
+pub(crate) fn snapshot_restore_bound(
+    meta: &SnapshotMeta,
+    actor: super::registry_policy::Actor,
+) -> Result<super::registry_policy::BoundView> {
+    let view =
+        snapshot_view(meta).context("Snapshot has no physical view; restore is unavailable.")?;
+    if meta.roots.is_empty()
+        || meta.roots.iter().any(|root| {
+            parse_hive(&root.hive).map_or(true, |hive| !actor.manual_target(hive, &root.path))
+        })
+    {
+        bail!(super::registry_policy::manual_blocked());
+    }
+    super::registry_policy::BoundView::new(actor, view)
+}
+
+pub(crate) fn restore_snapshot(
+    meta: &SnapshotMeta,
+    bound: &super::registry_policy::BoundView,
+) -> Result<(usize, usize)> {
+    restore_snapshot_with(meta, bound, &super::registry_policy::Actor::current)
+}
+
+fn restore_snapshot_with(
+    meta: &SnapshotMeta,
+    bound: &super::registry_policy::BoundView,
+    read_actor: &dyn Fn() -> Result<super::registry_policy::Actor>,
+) -> Result<(usize, usize)> {
     let Some(view) = snapshot_view(meta) else {
         bail!("Устаревший снимок не содержит представления реестра и проверяемых резервных копий.");
     };
+    bound.verify(read_actor(), view)?;
+    snapshot_restore_bound(meta, bound.actor.clone())?;
     if meta.backups.is_empty()
         || meta.backups.len() != meta.roots.len()
         || meta.backups.len() != meta.backup_hashes.len()
@@ -517,7 +546,8 @@ pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
         let mut has_root = false;
         for key in &plan.keys {
             let path = key.path.to_lowercase();
-            if key.hive != hive
+            if !bound.actor.manual_target(key.hive, &key.path)
+                || key.hive != hive
                 || !(expected.is_empty()
                     || path == expected
                     || path.starts_with(&format!("{expected}\\")))
@@ -555,7 +585,13 @@ pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
     let mut restored = 0;
     let mut errors = 0;
     for plan in plans {
-        match registry_import::restore_existing_at(&plan, &config::backups_dir()) {
+        match registry_import::import_bound_at(
+            &plan,
+            &config::backups_dir(),
+            false,
+            bound,
+            read_actor,
+        ) {
             Ok(_) => restored += 1,
             Err(err) => {
                 tracing::warn!(%err, path = %plan.path.display(), "failed to restore snapshot root");
@@ -948,7 +984,10 @@ mod tests {
         key.set_string("Value", "after").unwrap();
         drop(key);
 
-        let (restored, errors) = restore_snapshot(&meta).unwrap();
+        let actor = super::super::registry_policy::Actor::fixture_user();
+        let bound = snapshot_restore_bound(&meta, actor.clone()).unwrap();
+        let (restored, errors) =
+            restore_snapshot_with(&meta, &bound, &|| Ok(actor.clone())).unwrap();
         assert_eq!(restored, 1);
         assert_eq!(errors, 0);
         let key = CURRENT_USER.open(&path).unwrap();

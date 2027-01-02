@@ -189,6 +189,19 @@ pub(crate) fn open_checked(
     write: bool,
     create: bool,
 ) -> Result<Option<Key>> {
+    open_checked_before_create(root, path, view, write, create, &|| Ok(()))
+}
+
+/// A single .reg path can create several ancestor keys. Each individual
+/// create, not just the first path in a batch, must still be authorized.
+pub(crate) fn open_checked_before_create(
+    root: &Key,
+    path: &str,
+    view: ExportView,
+    write: bool,
+    create: bool,
+    recheck: &dyn Fn() -> Result<()>,
+) -> Result<Option<Key>> {
     if path.is_empty() {
         return open_component(root, "", view, write);
     }
@@ -200,7 +213,10 @@ pub(crate) fn open_checked(
         let write_here = write && (create || parts.peek().is_none());
         let next = match open_component(parent, part, view, write_here)? {
             Some(key) => key,
-            None if create => create_component(parent, part, view, write_here, false)?,
+            None if create => {
+                recheck()?;
+                create_component(parent, part, view, write_here, false)?
+            }
             None => return Ok(None),
         };
         current = Some(next);

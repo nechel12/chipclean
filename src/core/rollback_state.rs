@@ -260,6 +260,26 @@ impl RollbackState {
             self.set_error("Подтвердите восстановление из .reg-бэкапа.".to_owned());
             return;
         }
+        if let RestoreRequest::Registry(backup) = &request {
+            if backup.cleanup_only {
+                self.set_error(crate::core::reg_file::cleanup_backup_notice().to_owned());
+                return;
+            }
+            let Some(bound) = &backup.authority else {
+                self.set_error(super::registry_policy::manual_blocked().to_owned());
+                return;
+            };
+            if let Err(err) = bound.verify(
+                super::registry_policy::Actor::current(),
+                backup
+                    .view
+                    .unwrap_or(super::registry_editor::RegistryView::Native),
+            ) {
+                self.cancel_restore();
+                self.set_error(err.to_string());
+                return;
+            }
+        }
         if self.is_busy() {
             return;
         }

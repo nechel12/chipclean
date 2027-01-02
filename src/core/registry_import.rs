@@ -19,6 +19,7 @@ use crate::{
         journal::Journal,
         reg_file,
         registry_editor::{self, EditorHive, REG_BINARY, REG_DWORD, REG_SZ, RegistryView},
+        registry_policy::{self, Actor, BoundView},
     },
 };
 
@@ -62,6 +63,7 @@ pub struct ImportPreview {
     pub provenance: Option<RegistryView>,
     /// Candidate copies are diagnostics only, not a proof of deletion.
     pub cleanup_candidate_backup: bool,
+    pub(crate) authority: Option<BoundView>,
     pub keys: Vec<ImportKey>,
     pub value_count: usize,
     pub skipped_keys: usize,
@@ -168,6 +170,73 @@ pub(crate) fn preview_at(path: &Path, backups_root: &Path) -> Result<ImportPrevi
     let pinned = pin_local_file(path)
         .with_context(|| format!("не удалось безопасно открыть {}", path.display()))?;
     let bytes = read_pinned_contents(&pinned)?;
+    let candidate_location = reg_file::cleanup_candidate_path(path)
+        || is_numbered_backup_in_store(path, &pinned, backups_root)?;
+    let mut plan = parse_preview(
+        path,
+        &bytes,
+        candidate_location,
+        registry_editor::current_view().concrete(),
+    )?;
+    // A diagnostic preview must remain readable even when its actor cannot write.
+    plan.authority = if plan.cleanup_candidate_backup {
+        None
+    } else {
+        Actor::current()
+            .ok()
+            .and_then(|actor| manual_bound(&plan, actor).ok())
+    };
+    Ok(plan)
+}
+
+fn manual_bound(plan: &ImportPreview, actor: Actor) -> Result<BoundView> {
+    let bound = BoundView::new(actor, plan.view)?;
+    validate_manual_scope(plan, &bound)?;
+    Ok(bound)
+}
+
+fn validate_manual_scope(plan: &ImportPreview, bound: &BoundView) -> Result<()> {
+    if plan.view != bound.view
+        || plan.keys.is_empty()
+        || !plan
+            .keys
+            .iter()
+            .all(|key| bound.actor.manual_target(key.hive, &key.path))
+    {
+        bail!(registry_policy::manual_blocked());
+    }
+    // HKCU and HKU\<same SID> name the same user hive. Do not write a
+    // valid first occurrence and discover the alias only on the next guard.
+    let mut targets = std::collections::BTreeMap::new();
+    for key in &plan.keys {
+        let (hive, path) = match key.hive {
+            EditorHive::Hku => (
+                EditorHive::Hkcu,
+                key.path.split_once('\\').map_or("", |(_, p)| p),
+            ),
+            hive => (hive, key.path.as_str()),
+        };
+        let names = targets
+            .entry((hive.short(), path.to_lowercase()))
+            .or_insert_with(std::collections::BTreeSet::new);
+        for value in &key.values {
+            if !names.insert(value.name.to_lowercase()) {
+                bail!(crate::i18n::tr(
+                    "В файле повторяется одно физическое значение реестра. Импорт отменён до изменений.",
+                    "The file addresses a physical registry value twice. Nothing was changed."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_preview(
+    path: &Path,
+    bytes: &[u8],
+    candidate_location: bool,
+    chosen_view: RegistryView,
+) -> Result<ImportPreview> {
     let encoding = if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         "UTF-16"
     } else if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -175,12 +244,10 @@ pub(crate) fn preview_at(path: &Path, backups_root: &Path) -> Result<ImportPrevi
     } else {
         "UTF-8/ANSI"
     };
-    let text = reg_file::decode_text_checked(&bytes)?;
+    let text = reg_file::decode_text_checked(bytes)?;
     let provenance = parse_view_provenance(&text)?;
-    let cleanup_candidate_backup = reg_file::cleanup_candidate_path(path)
-        || reg_file::cleanup_candidate_text(&text)
-        || is_numbered_backup_in_store(path, &pinned, backups_root)?;
-    let view = provenance.unwrap_or_else(|| registry_editor::current_view().concrete());
+    let cleanup_candidate_backup = candidate_location || reg_file::cleanup_candidate_text(&text);
+    let view = provenance.unwrap_or(chosen_view);
     if !text
         .lines()
         .map(str::trim)
@@ -276,10 +343,11 @@ pub(crate) fn preview_at(path: &Path, backups_root: &Path) -> Result<ImportPrevi
         file_name,
         size: bytes.len() as u64,
         encoding,
-        hash: hash::sha256_bytes(&bytes),
+        hash: hash::sha256_bytes(bytes),
         view,
         provenance,
         cleanup_candidate_backup,
+        authority: None,
         keys,
         value_count,
         skipped_keys,
@@ -557,20 +625,34 @@ fn preview_bytes(bytes: &[u8]) -> String {
 }
 
 pub fn import(preview: &ImportPreview) -> Result<ImportReport> {
-    import_at(preview, &config::backups_dir())
+    // Cleanup copies are never eligible for generic import, even without an actor.
+    if preview.cleanup_candidate_backup {
+        bail!(reg_file::cleanup_backup_notice());
+    }
+    let bound = preview
+        .authority
+        .as_ref()
+        .context(registry_policy::manual_blocked())?;
+    import_bound_at(
+        preview,
+        &config::backups_dir(),
+        true,
+        bound,
+        &Actor::current,
+    )
 }
 
-pub(crate) fn import_at(preview: &ImportPreview, backups_root: &Path) -> Result<ImportReport> {
-    registry_editor::with_view(preview.view, || import_at_view(preview, backups_root, true))
-}
-
-/// Restoration must not recreate missing keys with different ACLs.
-pub(crate) fn restore_existing_at(
+/// Both explicit rollback and editor import must present the original, in-memory
+/// actor/view binding, never a new authorization inferred from disk.
+pub(crate) fn import_bound_at(
     preview: &ImportPreview,
     backups_root: &Path,
+    allow_create: bool,
+    bound: &BoundView,
+    read_actor: &dyn Fn() -> Result<Actor>,
 ) -> Result<ImportReport> {
-    registry_editor::with_view(preview.view, || {
-        import_at_view(preview, backups_root, false)
+    registry_editor::with_view(bound.view, || {
+        import_at_view(preview, backups_root, allow_create, bound, read_actor)
     })
 }
 
@@ -578,6 +660,8 @@ fn import_at_view(
     preview: &ImportPreview,
     backups_root: &Path,
     allow_create: bool,
+    bound: &BoundView,
+    read_actor: &dyn Fn() -> Result<Actor>,
 ) -> Result<ImportReport> {
     // Only the targeted undo worker can use a candidate copy: it verifies
     // the in-memory manifest digest, the deleted flag and current value.
@@ -600,12 +684,29 @@ fn import_at_view(
     if bytes.len() as u64 != preview.size || hash::sha256_bytes(&bytes) != preview.hash {
         bail!("Файл изменился после предпросмотра; выберите его заново");
     }
-    let text = reg_file::decode_text_checked(&bytes)?;
-    if reg_file::cleanup_candidate_text(&text) {
+    // Only the AST parsed from those exact bytes and the originally bound
+    // concrete view may authorize this plan. A forged sibling target with the
+    // correct file hash is not a valid preview.
+    let actual = parse_preview(&preview.path, &bytes, false, bound.view)?;
+    if actual.cleanup_candidate_backup {
         bail!(reg_file::cleanup_backup_notice());
     }
-    drop(text);
+    if actual.view != preview.view
+        || actual.provenance != preview.provenance
+        || actual.keys != preview.keys
+        || actual.skipped_keys != preview.skipped_keys
+        || actual.skipped_values != preview.skipped_values
+    {
+        bail!(crate::i18n::tr(
+            "Содержимое или область файла не соответствует подтверждённому предпросмотру.",
+            "The file contents or physical registry scope do not match the confirmed preview."
+        ));
+    }
+    drop(actual);
     drop(bytes);
+    validate_manual_scope(preview, bound)?;
+    let recheck = || bound.verify(read_actor(), registry_editor::current_view());
+    recheck()?;
 
     if preview.keys.is_empty() {
         bail!("Предпросмотр не содержит разделов");
@@ -663,7 +764,7 @@ fn import_at_view(
         }
     }
 
-    if let Err(err) = apply_keys(&preview.keys, &mut report, allow_create, &guards) {
+    if let Err(err) = apply_keys(&preview.keys, &mut report, allow_create, &guards, &recheck) {
         journal(json!({
             "ts": Utc::now().to_rfc3339(),
             "event": "reg_import_failed",
@@ -717,14 +818,16 @@ fn apply_keys(
     report: &mut ImportReport,
     allow_create: bool,
     guards: &ValueGuards,
+    recheck: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     for key in keys {
         if key.delete {
             bail!("Удаление целого раздела отключено.");
         }
 
+        recheck()?;
         let key_value = (if allow_create {
-            registry_editor::open_or_create_key(key.hive, &key.path)
+            registry_editor::open_or_create_key(key.hive, &key.path, recheck)
         } else {
             registry_editor::open_key_rw(key.hive, &key.path)
         })
@@ -751,6 +854,7 @@ fn apply_keys(
                     key.path
                 )
             };
+            recheck()?;
             if matches!(value.data, ImportData::Delete) {
                 if expected.is_some() {
                     key_value.remove_value(&value.name).with_context(context)?;
@@ -818,12 +922,84 @@ fn journal(event: serde_json::Value) {
     }
 }
 
+// Isolated pre-existing type/backup fixtures exercise the I/O layer without
+// pretending a headless CI worker is a verified interactive Windows user.
+#[cfg(test)]
+pub(crate) fn fixture_import_at(
+    preview: &ImportPreview,
+    root: &Path,
+    allow_create: bool,
+) -> Result<ImportReport> {
+    let actor = Actor::fixture_user();
+    let bound = BoundView::new(actor.clone(), preview.view)?;
+    import_bound_at(preview, root, allow_create, &bound, &|| Ok(actor.clone()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::registry_editor::{EditorHive, REG_EXPAND_SZ, REG_MULTI_SZ, REG_QWORD};
     use std::fs;
     use windows_registry::CURRENT_USER;
+
+    #[test]
+    fn manual_scope_checks_every_hive_and_the_confirmed_view() {
+        let bytes =
+            b"Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\Example]\r\n";
+        let mut plan =
+            parse_preview(Path::new("ordinary.reg"), bytes, false, RegistryView::Wow32).unwrap();
+        let actor = Actor::fixture_user();
+        let bound = manual_bound(&plan, actor.clone()).unwrap();
+        for name in [
+            EditorHive::Hklm,
+            EditorHive::Hkcr,
+            EditorHive::Hkcc,
+            EditorHive::Hku,
+        ] {
+            let mut other = plan.keys[0].clone();
+            other.hive = name;
+            other.path = "SomeoneElse".into();
+            plan.keys.push(other);
+            assert!(validate_manual_scope(&plan, &bound).is_err());
+            plan.keys.pop();
+        }
+        plan.view = RegistryView::Wow64;
+        assert!(validate_manual_scope(&plan, &bound).is_err());
+        plan.view = RegistryView::Wow32;
+        assert!(validate_manual_scope(&plan, &bound).is_ok());
+    }
+
+    #[test]
+    fn manual_preflight_recognises_current_users_hku_alias() {
+        let input = concat!(
+            "Windows Registry Editor Version 5.00\r\n",
+            "[HKEY_CURRENT_USER\\Software\\Example]\r\n\"Value\"=\"one\"\r\n",
+            "[HKEY_USERS\\S-1-5-21-1-2-3-1001\\SOFTWARE\\EXAMPLE]\r\n\"VALUE\"=\"two\"\r\n"
+        );
+        let mut plan = parse_preview(
+            Path::new("ordinary.reg"),
+            input.as_bytes(),
+            false,
+            RegistryView::Wow32,
+        )
+        .unwrap();
+        assert!(manual_bound(&plan, Actor::fixture_user()).is_err());
+        plan.keys[1].values[0].name = "Different".into();
+        assert!(manual_bound(&plan, Actor::fixture_user()).is_ok());
+    }
+
+    #[test]
+    fn parse_keeps_marked_candidates_diagnostic_in_every_view() {
+        let raw = format!(
+            "Windows Registry Editor Version 5.00\r\n{}\r\n[HKEY_CURRENT_USER\\Software\\Example]\r\n",
+            crate::core::reg_file::CLEANUP_BACKUP_MARKER
+        );
+        for view in [RegistryView::Wow32, RegistryView::Wow64] {
+            let plan = parse_preview(Path::new("moved.reg"), raw.as_bytes(), false, view).unwrap();
+            assert!(plan.cleanup_candidate_backup && plan.authority.is_none());
+            assert_eq!(plan.view, view);
+        }
+    }
 
     #[test]
     fn previews_keys_values_and_deletions() {
@@ -876,7 +1052,7 @@ mod tests {
         .unwrap();
 
         let preview = preview(&path).unwrap();
-        let report = import_at(&preview, dir.path()).unwrap();
+        let report = fixture_import_at(&preview, dir.path(), true).unwrap();
 
         assert_eq!(report.backups, 1);
         let key = CURRENT_USER.open(&key_path).unwrap();
@@ -897,7 +1073,7 @@ mod tests {
         .unwrap();
 
         let preview = preview(&path).unwrap();
-        import_at(&preview, dir.path()).unwrap();
+        fixture_import_at(&preview, dir.path(), true).unwrap();
         assert_eq!(
             CURRENT_USER.get_string("ChipCleanRootTest").unwrap(),
             "root-value"
@@ -956,7 +1132,7 @@ mod tests {
         .unwrap();
 
         let preview = preview(&path).unwrap();
-        let report = import_at(&preview, dir.path()).unwrap();
+        let report = fixture_import_at(&preview, dir.path(), true).unwrap();
         assert_eq!(report.applied_values, 6);
 
         let key = CURRENT_USER.open(&key_path).unwrap();
@@ -1016,7 +1192,7 @@ mod tests {
         fs::write(&path, crate::core::registry_export::encode_reg_file(&text)).unwrap();
 
         let preview = preview(&path).unwrap();
-        import_at(&preview, dir.path()).unwrap();
+        fixture_import_at(&preview, dir.path(), true).unwrap();
 
         let key = CURRENT_USER.open(&key_path).unwrap();
         assert_eq!(key.get_string("Long").unwrap(), "L".repeat(150));
@@ -1065,7 +1241,7 @@ mod tests {
             key.set_string(*name, "changed").unwrap();
         }
         let plan = preview(&path).unwrap();
-        restore_existing_at(&plan, directory.path()).unwrap();
+        fixture_import_at(&plan, directory.path(), false).unwrap();
         let exact = fixtures.iter().all(|(name, ty, expected)| {
             let value = key.get_value(*name).unwrap();
             u32::from(value.ty()) == *ty && value.as_ref() == *expected
@@ -1100,7 +1276,7 @@ mod tests {
         .unwrap();
 
         let preview = preview(&path).unwrap();
-        assert!(import_at(&preview, dir.path()).is_err());
+        assert!(fixture_import_at(&preview, dir.path(), true).is_err());
         let key = CURRENT_USER.open(&key_path).unwrap();
         assert_eq!(key.get_string("Gone").unwrap(), "remove me");
         drop(key);
@@ -1128,7 +1304,7 @@ mod tests {
         fs::write(&path, text).unwrap();
 
         let preview = preview(&path).unwrap();
-        import_at(&preview, dir.path()).unwrap();
+        fixture_import_at(&preview, dir.path(), true).unwrap();
 
         let key = CURRENT_USER.open(&key_path).unwrap();
         let values: Vec<_> = key.values().unwrap().collect();
@@ -1163,7 +1339,7 @@ mod tests {
         .unwrap();
 
         let preview = preview(&path).unwrap();
-        let report = import_at(&preview, dir.path()).unwrap();
+        let report = fixture_import_at(&preview, dir.path(), true).unwrap();
         assert_eq!(report.deleted_values, 1);
 
         let key = CURRENT_USER.open(&key_path).unwrap();
@@ -1201,7 +1377,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(import_at(&preview, dir.path()).is_err());
+        assert!(fixture_import_at(&preview, dir.path(), true).is_err());
     }
 
     #[test]

@@ -46,6 +46,7 @@ pub struct RegistryBackup {
     /// confirmation. The inventory intentionally does not hash every file.
     pub hash: Option<hash::Sha256Digest>,
     pub view: Option<RegistryView>,
+    pub(crate) authority: Option<super::registry_policy::BoundView>,
     /// Preserve these artifacts in inventory, but never offer generic restore.
     pub cleanup_only: bool,
     pub targets: Vec<BackupTarget>,
@@ -211,6 +212,7 @@ fn read_backup(root: &Path, path: &Path) -> Result<RegistryBackup> {
         size: metadata.len(),
         hash: None,
         view: None,
+        authority: None,
         cleanup_only,
         targets,
         truncated,
@@ -342,6 +344,7 @@ fn inspect_backup_at(root: &Path, path: &Path) -> Result<RegistryBackup> {
     backup.truncated = false;
     backup.deletes = preview.delete_count();
     backup.value_deletes = preview.deleted_value_count();
+    backup.authority = preview.authority;
     Ok(backup)
 }
 
@@ -349,16 +352,28 @@ fn inspect_backup_at(root: &Path, path: &Path) -> Result<RegistryBackup> {
 /// the cleanup result in memory. Never recalculate authorization from disk.
 pub fn restore_backup_directory(
     dir: &Path,
-    undo_digest: hash::Sha256Digest,
+    receipt: &crate::core::registry::UndoReceipt,
 ) -> Result<(usize, usize)> {
     if !dir.is_dir() {
         bail!("Каталог бэкапа не найден: {}", dir.display());
     }
     ensure_inside_root(dir, &config::backups_dir())?;
-    crate::core::registry::undo_cleanup_directory(dir, undo_digest)
+    crate::core::registry::undo_cleanup_directory(dir, receipt)
 }
 
 fn restore_registry_at(backup: &RegistryBackup, backups_root: &Path) -> Result<RestoreReport> {
+    restore_registry_with(
+        backup,
+        backups_root,
+        &super::registry_policy::Actor::current,
+    )
+}
+
+fn restore_registry_with(
+    backup: &RegistryBackup,
+    backups_root: &Path,
+    read_actor: &dyn Fn() -> Result<super::registry_policy::Actor>,
+) -> Result<RestoreReport> {
     ensure_inside(backup.path.as_path(), backups_root)?;
     let relative = backup
         .path
@@ -393,7 +408,12 @@ fn restore_registry_at(backup: &RegistryBackup, backups_root: &Path) -> Result<R
 
     // One AST determines the scope, deletion counts and exact view for both
     // confirmation and mutation. Import makes the safety copies in that view.
-    let imported = registry_import::restore_existing_at(&preview, backups_root)?;
+    let bound = backup
+        .authority
+        .as_ref()
+        .context(super::registry_policy::manual_blocked())?;
+    let imported =
+        registry_import::import_bound_at(&preview, backups_root, false, bound, read_actor)?;
     let report = RestoreReport {
         safety_backups: imported.backup_paths,
     };
@@ -650,13 +670,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let backup_path =
             registry_editor::backup_key_to(EditorHive::Hkcu, &path, dir.path(), true).unwrap();
-        let backup = inspect_backup_at(dir.path(), &backup_path).unwrap();
+        let mut backup = inspect_backup_at(dir.path(), &backup_path).unwrap();
+        let actor = super::super::registry_policy::Actor::fixture_user();
+        backup.authority = Some(
+            super::super::registry_policy::BoundView::new(actor.clone(), backup.view.unwrap())
+                .unwrap(),
+        );
 
         let key = CURRENT_USER.options().read().write().open(&path).unwrap();
         key.set_string("Value", "after").unwrap();
         drop(key);
 
-        let report = restore_registry_at(&backup, dir.path()).unwrap();
+        let report = restore_registry_with(&backup, dir.path(), &|| Ok(actor.clone())).unwrap();
         assert!(!report.safety_backups.is_empty());
 
         let key = CURRENT_USER.open(&path).unwrap();
@@ -738,13 +763,13 @@ mod tests {
             // this is not cleanup data. Its real file hash remains current.
             preview.cleanup_candidate_backup = false;
             assert_eq!(
-                registry_import::restore_existing_at(&preview, root.path())
+                registry_import::fixture_import_at(&preview, root.path(), false)
                     .unwrap_err()
                     .to_string(),
                 reg_file::cleanup_backup_notice()
             );
             assert_eq!(
-                registry_import::import_at(&preview, root.path())
+                registry_import::fixture_import_at(&preview, root.path(), true)
                     .unwrap_err()
                     .to_string(),
                 reg_file::cleanup_backup_notice()
@@ -767,7 +792,7 @@ mod tests {
         assert!(!preview.cleanup_candidate_backup);
         preview.keys.clear();
         assert_eq!(
-            registry_import::import_at(&preview, root.path())
+            registry_import::fixture_import_at(&preview, root.path(), true)
                 .unwrap_err()
                 .to_string(),
             "Предпросмотр не содержит разделов"
@@ -797,7 +822,7 @@ mod tests {
         key.set_string("Value", "after").unwrap();
         drop(key);
 
-        assert!(restore_backup_directory(&dir, [0; 32]).is_err());
+        assert!(crate::core::registry::legacy_fixture_undo(&dir).is_err());
         let key = CURRENT_USER.open(&path).unwrap();
         assert_eq!(key.get_string("Value").unwrap(), "after");
         drop(key);
@@ -826,6 +851,7 @@ mod tests {
             registry_editor::backup_key_to(EditorHive::Hkcu, &path, dir.path(), true).unwrap();
         let digest = hash::sha256_file(&backup_path).unwrap();
         let backup = RegistryBackup {
+            authority: None,
             path: backup_path.clone(),
             label: "test".to_owned(),
             group: "test".to_owned(),
@@ -857,6 +883,7 @@ mod tests {
         let backup_path = dir.path().join("empty.reg");
         fs::write(&backup_path, "Windows Registry Editor Version 5.00\n").unwrap();
         let backup = RegistryBackup {
+            authority: None,
             path: backup_path,
             label: "empty".to_owned(),
             group: "test".to_owned(),

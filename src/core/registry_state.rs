@@ -19,6 +19,7 @@ use super::{
         self, RegistryCategory, RegistryCategoryId, RegistryCleanEvent, RegistryFinding,
         RegistryScanEvent,
     },
+    registry_policy::Actor,
     rollback,
 };
 
@@ -59,7 +60,7 @@ pub enum RegistryCleanState {
         elapsed: Duration,
         cancelled: bool,
         backup_dir: PathBuf,
-        undo_digest: crate::core::hash::Sha256Digest,
+        receipt: registry::UndoReceipt,
     },
     Failed(String),
 }
@@ -73,6 +74,8 @@ pub struct RegistryState {
     pub scan: RegistryScanState,
     pub clean: RegistryCleanState,
     pub pending_confirmation: bool,
+    pub(crate) scan_actor: Option<Actor>,
+    pending_plan: Option<registry::CleanupPlan>,
     pub confirm_ack: bool,
     pub undo_status: Option<String>,
     undo_rx: Option<Receiver<Result<(usize, usize), String>>>,
@@ -103,6 +106,8 @@ impl RegistryState {
             scan: RegistryScanState::Idle,
             clean: RegistryCleanState::Idle,
             pending_confirmation: false,
+            scan_actor: None,
+            pending_plan: None,
             confirm_ack: false,
             undo_status: None,
             undo_rx: None,
@@ -123,6 +128,8 @@ impl RegistryState {
         }
 
         self.findings.clear();
+        self.scan_actor = None;
+        self.pending_plan = None;
         self.scanned_categories = self.selected.clone();
         self.undo_status = None;
         self.pending_confirmation = false;
@@ -174,6 +181,11 @@ impl RegistryState {
                 .findings
                 .iter()
                 .any(|finding| finding.cleanup_selected())
+            && self
+                .findings
+                .iter()
+                .filter(|f| f.selected && !f.ignored)
+                .all(|f| registry::selection_issue(self.scan_actor.as_ref(), f).is_none())
             && self.selected == self.scanned_categories
             && matches!(
                 self.scan,
@@ -187,7 +199,10 @@ impl RegistryState {
     pub fn selected_count(&self) -> usize {
         self.findings
             .iter()
-            .filter(|finding| finding.cleanup_selected())
+            .filter(|finding| {
+                finding.cleanup_selected()
+                    && registry::selection_issue(self.scan_actor.as_ref(), finding).is_none()
+            })
             .count()
     }
 
@@ -200,7 +215,9 @@ impl RegistryState {
 
     pub fn set_all_selected(&mut self, selected: bool) {
         for finding in &mut self.findings {
-            if !finding.ignored && finding.actionable() {
+            if !finding.ignored
+                && registry::selection_issue(self.scan_actor.as_ref(), finding).is_none()
+            {
                 finding.selected = selected;
             }
         }
@@ -211,7 +228,8 @@ impl RegistryState {
             return;
         };
         finding.ignored = !finding.ignored;
-        finding.selected = !finding.ignored && finding.actionable();
+        finding.selected = !finding.ignored
+            && registry::selection_issue(self.scan_actor.as_ref(), finding).is_none();
         let identity = finding.identity();
         if finding.ignored {
             self.ignored.insert(identity);
@@ -227,7 +245,8 @@ impl RegistryState {
         self.ignored.clear();
         for finding in &mut self.findings {
             finding.ignored = false;
-            finding.selected = finding.actionable();
+            finding.selected =
+                registry::selection_issue(self.scan_actor.as_ref(), finding).is_none();
         }
         if let Err(err) = save_ignored(&self.ignored) {
             tracing::warn!(%err, "failed to save registry ignore list");
@@ -246,16 +265,21 @@ impl RegistryState {
         if self.is_scanning() || self.is_cleaning() || self.is_undoing() {
             return;
         }
-        let Some((dir, digest)) = (match &self.clean {
+        let Some((dir, receipt)) = (match &self.clean {
             RegistryCleanState::Done {
                 backup_dir,
-                undo_digest,
+                receipt,
+                deleted,
                 ..
-            } => Some((backup_dir.clone(), *undo_digest)),
+            } if *deleted > 0 => Some((backup_dir.clone(), receipt.clone())),
             _ => None,
         }) else {
             return;
         };
+        if let Err(err) = receipt.verify_current() {
+            self.undo_status = Some(err.to_string());
+            return;
+        }
         self.undo_status = Some("Откат очистки реестра…".to_owned());
         let (tx, rx) = unbounded();
         self.undo_rx = Some(rx);
@@ -263,7 +287,7 @@ impl RegistryState {
             std::thread::Builder::new()
                 .name("chipclean-registry-undo".to_owned())
                 .spawn(move || {
-                    let result = rollback::restore_backup_directory(&dir, digest)
+                    let result = rollback::restore_backup_directory(&dir, &receipt)
                         .map_err(|err| err.to_string());
                     let _ = tx.send(result);
                 })
@@ -307,12 +331,41 @@ impl RegistryState {
             return false;
         }
 
+        let Some(actor) = self.scan_actor.as_ref() else {
+            return false;
+        };
+        let rows = self
+            .findings
+            .iter()
+            .filter(|f| f.selected && !f.ignored)
+            .cloned()
+            .collect();
+        let plan = registry::CleanupPlan::bind(actor, rows).and_then(|plan| {
+            plan.recheck()?;
+            Ok(plan)
+        });
+        match plan {
+            Ok(plan) => self.pending_plan = Some(plan),
+            Err(err) => {
+                self.pending_plan = None;
+                self.scan_actor = None;
+                self.clean = RegistryCleanState::Failed(err.to_string());
+                return false;
+            }
+        }
         self.pending_confirmation = true;
         self.confirm_ack = false;
         true
     }
 
+    pub(crate) fn confirmation_rows(&self) -> &[RegistryFinding] {
+        self.pending_plan
+            .as_ref()
+            .map_or(&[], registry::CleanupPlan::selected)
+    }
+
     pub fn cancel_confirmation(&mut self) {
+        self.pending_plan = None;
         self.pending_confirmation = false;
         self.confirm_ack = false;
     }
@@ -328,21 +381,32 @@ impl RegistryState {
             return Err("Подтвердите изменение реестра.".to_owned());
         }
 
-        self.pending_confirmation = false;
-        self.confirm_ack = false;
-        self.undo_status = None;
-        let selected: Vec<_> = self
-            .findings
+        let plan = self
+            .pending_plan
+            .take()
+            .ok_or("Откройте подтверждение заново.")?;
+        let same_targets = plan
+            .selected()
             .iter()
-            .filter(|finding| finding.cleanup_selected())
-            .cloned()
-            .collect();
-        if selected.is_empty() {
-            return Err("Не выбрано ни одной записи для удаления.".to_owned());
+            .eq(self.findings.iter().filter(|f| f.selected && !f.ignored));
+        let total = plan.selected().len();
+        let was_presented = self.pending_confirmation;
+        self.cancel_confirmation();
+        if !was_presented || !same_targets {
+            return Err(crate::i18n::tr(
+                "Список записей изменился. Подтвердите новый список.",
+                "The selected values changed. Review the new list.",
+            )
+            .to_owned());
         }
+        if let Err(err) = plan.recheck() {
+            self.scan_actor = None;
+            return Err(err.to_string());
+        }
+        self.undo_status = None;
         self.clean_cancel = Arc::new(AtomicBool::new(false));
         self.clean = RegistryCleanState::Cleaning {
-            total: selected.len(),
+            total,
             done: 0,
             deleted: 0,
             errors: 0,
@@ -351,11 +415,10 @@ impl RegistryState {
             started: Instant::now(),
         };
 
-        let findings = selected;
         let (tx, rx) = unbounded();
         self.clean_rx = Some(rx);
         self.clean_handle = Some(registry::spawn_clean(
-            findings,
+            plan,
             Arc::clone(&self.clean_cancel),
             tx,
         ));
@@ -378,7 +441,8 @@ impl RegistryState {
 
         loop {
             match rx.try_recv() {
-                Ok(RegistryScanEvent::Started { total }) => {
+                Ok(RegistryScanEvent::Started { total, actor }) => {
+                    self.scan_actor = actor;
                     if let RegistryScanState::Scanning {
                         total: current_total,
                         ..
@@ -396,7 +460,9 @@ impl RegistryState {
                     let mut findings = findings;
                     for finding in &mut findings {
                         finding.ignored = self.ignored.contains(&finding.identity());
-                        finding.selected = !finding.ignored && finding.actionable();
+                        finding.selected = !finding.ignored
+                            && registry::selection_issue(self.scan_actor.as_ref(), finding)
+                                .is_none();
                     }
                     self.findings.extend(findings);
                     if let RegistryScanState::Scanning { done, .. } = &mut self.scan {
@@ -404,10 +470,17 @@ impl RegistryState {
                     }
                 }
                 Ok(RegistryScanEvent::Finished {
+                    actor,
                     total_findings,
                     elapsed,
                     cancelled,
                 }) => {
+                    if self.scan_actor != actor {
+                        self.scan_actor = None;
+                        for f in &mut self.findings {
+                            f.selected = false;
+                        }
+                    }
                     self.scan = RegistryScanState::Done {
                         findings: total_findings,
                         elapsed,
@@ -496,7 +569,7 @@ impl RegistryState {
                     elapsed,
                     cancelled,
                     backup_dir,
-                    undo_digest,
+                    receipt,
                 }) => {
                     self.clean = RegistryCleanState::Done {
                         deleted,
@@ -504,7 +577,7 @@ impl RegistryState {
                         elapsed,
                         cancelled,
                         backup_dir,
-                        undo_digest,
+                        receipt,
                     };
                     self.findings.clear();
                     self.scanned_categories.clear();

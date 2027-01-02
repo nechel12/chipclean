@@ -38,6 +38,7 @@ pub struct SnapshotState {
     pub diff: Option<SnapshotDiff>,
     pub pending_delete: Option<SnapshotMeta>,
     pub pending_restore: Option<SnapshotMeta>,
+    restore_bound: Option<super::registry_policy::BoundView>,
     pub restore_ack: bool,
     pub message: Option<Message>,
     loaded: bool,
@@ -65,6 +66,7 @@ impl SnapshotState {
             diff: None,
             pending_delete: None,
             pending_restore: None,
+            restore_bound: None,
             restore_ack: false,
             message: None,
             loaded: false,
@@ -339,12 +341,24 @@ impl SnapshotState {
             );
             return;
         }
+        self.cancel_restore();
+        let authority = super::registry_policy::Actor::current()
+            .and_then(|actor| registry_snapshots::snapshot_restore_bound(meta, actor));
+        let bound = match authority {
+            Ok(bound) => bound,
+            Err(err) => {
+                self.set_error(err.to_string());
+                return;
+            }
+        };
+        self.restore_bound = Some(bound);
         self.pending_restore = Some(meta.clone());
         self.restore_ack = false;
     }
 
     pub fn cancel_restore(&mut self) {
         self.pending_restore = None;
+        self.restore_bound = None;
         self.restore_ack = false;
     }
 
@@ -355,13 +369,17 @@ impl SnapshotState {
         let Some(meta) = self.pending_restore.take() else {
             return;
         };
+        let Some(bound) = self.restore_bound.take() else {
+            self.set_error(super::registry_policy::manual_blocked().to_owned());
+            return;
+        };
         self.restore_ack = false;
         self.busy = Some(Busy::Restore);
         self.job = Some(Job::spawn(
             "chipclean-snapshot-restore",
             move |_cancel, tx| {
-                let result =
-                    registry_snapshots::restore_snapshot(&meta).map_err(|err| err.to_string());
+                let result = registry_snapshots::restore_snapshot(&meta, &bound)
+                    .map_err(|err| err.to_string());
                 let _ = tx.send(Event::Restored(result));
             },
         ));

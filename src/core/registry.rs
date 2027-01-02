@@ -16,7 +16,12 @@ use egui_phosphor::regular as ph;
 use serde_json::json;
 use windows_registry::{CURRENT_USER, Key, LOCAL_MACHINE};
 
-use super::{journal::Journal, model::Risk};
+use super::{
+    journal::Journal,
+    model::Risk,
+    registry_editor::RegistryView,
+    registry_policy::{Actor, BoundView, LiveConsent},
+};
 use crate::config;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -174,7 +179,7 @@ impl RegistryHive {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryAction {
     DeleteValue {
         key_path: String,
@@ -186,7 +191,7 @@ pub enum RegistryAction {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindingRecheck {
     pub executable: PathBuf,
     /// Registry value to read again immediately before deletion.
@@ -200,7 +205,7 @@ pub struct FindingRecheck {
     pub is_directory: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegistryFinding {
     pub category: RegistryCategoryId,
     pub hive: RegistryHive,
@@ -256,10 +261,166 @@ impl RegistryFinding {
     }
 }
 
+/// Reconstruct the automatic scanner's target set. A label, a user's selection
+/// or a path starting with "Software" is not authority to change a value.
+fn catalogued_value(f: &RegistryFinding) -> bool {
+    let RegistryAction::DeleteValue {
+        key_path,
+        value_name,
+    } = &f.action
+    else {
+        return false;
+    };
+    let Some(recheck) = &f.recheck else {
+        return false;
+    };
+    if recheck.value_name != *value_name
+        || crate::core::registry_export::check_value_name(value_name).is_err()
+        || key_path
+            .split('\\')
+            .any(|p| p.is_empty() || matches!(p, "." | "..") || p.contains(['/', '\0', '\r', '\n']))
+    {
+        return false;
+    }
+    let is_key = |keys: &[(RegistryHive, &str)]| {
+        keys.iter()
+            .any(|&(h, k)| h == f.hive && key_path.eq_ignore_ascii_case(k))
+    };
+    match f.category {
+        RegistryCategoryId::Startup => is_key(STARTUP_KEYS),
+        RegistryCategoryId::SharedDlls => is_key(SHARED_DLL_KEYS),
+        RegistryCategoryId::InstallerFolders => is_key(INSTALLER_FOLDER_KEYS),
+        RegistryCategoryId::HelpFiles => is_key(HELP_KEYS),
+        RegistryCategoryId::Fonts => {
+            key_path.eq_ignore_ascii_case(r"Software\Microsoft\Windows NT\CurrentVersion\Fonts")
+        }
+        RegistryCategoryId::AppEvents => {
+            f.hive == RegistryHive::CurrentUser && {
+                let path = key_path.to_ascii_lowercase();
+                path == r"appevents\schemes\apps" || path.starts_with("appevents\\schemes\\apps\\")
+            }
+        }
+        RegistryCategoryId::FileAssociations => {
+            value_name.is_empty()
+                && CLASS_KEYS.iter().any(|&(h, root)| {
+                    if h != f.hive {
+                        return false;
+                    }
+                    let mut pieces = key_path.split('\\');
+                    if !root
+                        .split('\\')
+                        .all(|c| pieces.next().is_some_and(|s| s.eq_ignore_ascii_case(c)))
+                    {
+                        return false;
+                    }
+                    pieces.next().is_some_and(|p| !p.starts_with('?'))
+                        && ["shell", "open", "command"]
+                            .iter()
+                            .all(|c| pieces.next().is_some_and(|s| s.eq_ignore_ascii_case(c)))
+                        && pieces.next().is_none()
+                })
+        }
+        RegistryCategoryId::Uninstall
+        | RegistryCategoryId::AppPaths
+        | RegistryCategoryId::ComServers => false,
+    }
+}
+
+pub(crate) fn selection_issue(actor: Option<&Actor>, f: &RegistryFinding) -> Option<&'static str> {
+    use crate::{core::registry_policy, i18n::tr};
+    if !f.actionable() {
+        return Some(tr(
+            "Удаление раздела отключено: .reg не сохраняет все права и данные.",
+            "Whole-key deletion is disabled: .reg cannot preserve all permissions and data.",
+        ));
+    }
+    let Some(actor) = actor else {
+        return Some(registry_policy::no_actor());
+    };
+    if f.hive != actor.auto_hive() {
+        return Some(registry_policy::no_auto(f.hive));
+    }
+    if !catalogued_value(f) {
+        return Some(tr(
+            "Автоматическое изменение вне проверенного каталога недоступно.",
+            "Automatic changes outside the verified catalogue are unavailable.",
+        ));
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CleanupPlan {
+    authority: BoundView,
+    findings: Vec<RegistryFinding>,
+}
+
+impl CleanupPlan {
+    pub(crate) fn bind(actor: &Actor, findings: Vec<RegistryFinding>) -> Result<Self> {
+        if findings.is_empty() {
+            bail!(crate::i18n::tr(
+                "Не выбрано ни одного значения реестра.",
+                "No registry values selected."
+            ));
+        }
+        let mut identities = std::collections::BTreeSet::new();
+        for f in &findings {
+            if let Some(reason) = selection_issue(Some(actor), f) {
+                bail!(reason);
+            }
+            if !f.cleanup_selected()
+                || !identities.insert((
+                    f.hive,
+                    f.backup_target().1.to_lowercase(),
+                    f.value_name().map(str::to_lowercase),
+                ))
+            {
+                bail!(crate::i18n::tr(
+                    "В выборе есть устаревшие, игнорируемые или повторяющиеся записи.",
+                    "Registry selection is stale, ignored or duplicated."
+                ));
+            }
+        }
+        Ok(Self {
+            authority: BoundView::new(actor.clone(), RegistryView::Native.concrete())?,
+            findings,
+        })
+    }
+    pub(crate) fn selected(&self) -> &[RegistryFinding] {
+        &self.findings
+    }
+    pub(crate) fn recheck(&self) -> Result<()> {
+        self.authority
+            .verify(Actor::current(), RegistryView::Native.concrete())
+    }
+}
+
+/// A digest alone proves the bytes, not who consented to their inverse.
+#[derive(Clone, Debug)]
+pub(crate) struct UndoReceipt {
+    authority: BoundView,
+    digest: crate::core::hash::Sha256Digest,
+}
+
+impl UndoReceipt {
+    pub(crate) fn verify_current(&self) -> Result<()> {
+        self.authority
+            .verify(Actor::current(), RegistryView::Native.concrete())
+    }
+    pub(crate) fn scope_label(&self) -> String {
+        format!(
+            "{} · {}",
+            self.authority.actor.auto_hive().short(),
+            self.authority.view.label()
+        )
+    }
+}
+
 #[derive(Debug)]
 pub enum RegistryScanEvent {
     Started {
         total: usize,
+        actor: Option<Actor>,
     },
     CategoryStarted {
         id: RegistryCategoryId,
@@ -271,6 +432,7 @@ pub enum RegistryScanEvent {
         total_findings: usize,
         elapsed: Duration,
         cancelled: bool,
+        actor: Option<Actor>,
     },
     Failed(String),
 }
@@ -287,7 +449,11 @@ pub fn spawn_scan(
             let total = categories.len();
             let mut total_findings = 0_usize;
 
-            let _ = tx.send(RegistryScanEvent::Started { total });
+            let actor = Actor::current().ok();
+            let _ = tx.send(RegistryScanEvent::Started {
+                total,
+                actor: actor.clone(),
+            });
 
             for id in categories {
                 if cancel.load(Ordering::Relaxed) {
@@ -317,6 +483,7 @@ pub fn spawn_scan(
 
             let _ = tx.send(RegistryScanEvent::Finished {
                 total_findings,
+                actor: actor.filter(|a| a.check_against(Actor::current()).is_ok()),
                 elapsed: started.elapsed(),
                 cancelled: cancel.load(Ordering::Relaxed),
             });
@@ -1483,13 +1650,13 @@ pub enum RegistryCleanEvent {
         elapsed: Duration,
         cancelled: bool,
         backup_dir: PathBuf,
-        undo_digest: crate::core::hash::Sha256Digest,
+        receipt: UndoReceipt,
     },
     Failed(String),
 }
 
-pub fn spawn_clean(
-    findings: Vec<RegistryFinding>,
+pub(crate) fn spawn_clean(
+    plan: CleanupPlan,
     cancel: Arc<AtomicBool>,
     tx: Sender<RegistryCleanEvent>,
 ) -> JoinHandle<()> {
@@ -1497,16 +1664,9 @@ pub fn spawn_clean(
         .name("chipclean-registry-clean".to_owned())
         .spawn(move || {
             let started = Instant::now();
+            let findings = plan.selected();
             let total = findings.len();
             let _ = tx.send(RegistryCleanEvent::Started { total });
-            if findings.iter().any(|finding| !finding.actionable()) {
-                let _ = tx.send(RegistryCleanEvent::Failed(
-                    "Удаление целых разделов отключено: .reg не сохраняет все права и данные."
-                        .to_owned(),
-                ));
-                return;
-            }
-
             let _mutation = match crate::core::registry_editor::mutation_guard() {
                 Ok(guard) => guard,
                 Err(err) => {
@@ -1514,6 +1674,14 @@ pub fn spawn_clean(
                     return;
                 }
             };
+            // Revalidate after the worker acquires the mutation lock, before
+            // creating a journal/backup or making any registry change.
+            let live = LiveConsent::new(&plan.authority, &Actor::current);
+            let recheck = || live.check(RegistryView::Native.concrete());
+            if let Err(err) = recheck() {
+                let _ = tx.send(RegistryCleanEvent::Failed(err.to_string()));
+                return;
+            }
             if cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(RegistryCleanEvent::Failed("Очистка отменена до изменения реестра.".to_owned()));
                 return;
@@ -1539,7 +1707,7 @@ pub fn spawn_clean(
                 return;
             }
 
-            let mut backup = match create_backup(&findings, &config::backups_dir()) {
+            let mut backup = match create_backup(findings, &config::backups_dir()) {
                 Ok(backup) => backup,
                 Err(err) => {
                     let _ = journal.record(json!({
@@ -1584,7 +1752,7 @@ pub fn spawn_clean(
                     .guards
                     .get(&finding.identity())
                     .ok_or_else(|| anyhow!("нет проверенной копии {}", finding.key_display))
-                    .and_then(|guard| delete_finding(finding, guard));
+                    .and_then(|guard| delete_finding_with(finding, guard, &recheck));
                 match &result {
                     Ok(()) => {
                         deleted += 1;
@@ -1638,6 +1806,10 @@ pub fn spawn_clean(
                     current: finding.key_display.clone(),
                     backup_dir: backup.dir.clone(),
                 });
+                if live.revoked() {
+                    cancelled = true;
+                    break;
+                }
             }
 
             let _ = journal.record(json!({
@@ -1663,7 +1835,7 @@ pub fn spawn_clean(
                 elapsed: started.elapsed(),
                 cancelled,
                 backup_dir: backup.dir,
-                undo_digest,
+                receipt: UndoReceipt { authority: plan.authority, digest: undo_digest },
             });
         })
         .expect("не удалось создать поток очистки реестра")
@@ -1753,10 +1925,29 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
 
 /// A cleanup-specific inverse, limited to successfully deleted values.
 /// Do not infer completion from file existence or from missing registry data.
-pub(crate) fn undo_cleanup_directory(
+pub(crate) fn undo_cleanup_directory(dir: &Path, receipt: &UndoReceipt) -> Result<(usize, usize)> {
+    undo_cleanup_with(dir, receipt, &Actor::current)
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_fixture_undo(dir: &Path) -> Result<(usize, usize)> {
+    let actor = Actor::fixture_user();
+    let receipt = UndoReceipt {
+        authority: BoundView::new(actor.clone(), RegistryView::Native.concrete())?,
+        digest: [0; 32],
+    };
+    undo_cleanup_with(dir, &receipt, &|| Ok(actor.clone()))
+}
+
+fn undo_cleanup_with(
     dir: &Path,
-    expected_digest: crate::core::hash::Sha256Digest,
+    receipt: &UndoReceipt,
+    read_actor: &dyn Fn() -> Result<Actor>,
 ) -> Result<(usize, usize)> {
+    let view = RegistryView::Native.concrete();
+    let live = LiveConsent::new(&receipt.authority, read_actor);
+    let recheck = || live.check(view);
+    recheck()?;
     let _mutation = crate::core::registry_editor::mutation_guard()?;
     let path = dir.join(UNDO_MANIFEST);
     let pinned = crate::core::registry_import::pin_local_file(&path).context(
@@ -1768,10 +1959,10 @@ pub(crate) fn undo_cleanup_directory(
     }
     let mut raw = Vec::new();
     std::io::Read::read_to_end(
-        &mut std::io::Read::take(fs::File::open(&path)?, 32 * 1024 * 1024 + 1),
+        &mut std::io::Read::take(pinned.file(), 32 * 1024 * 1024 + 1),
         &mut raw,
     )?;
-    if raw.len() > 32 * 1024 * 1024 || crate::core::hash::sha256_bytes(&raw) != expected_digest {
+    if raw.len() > 32 * 1024 * 1024 || crate::core::hash::sha256_bytes(&raw) != receipt.digest {
         bail!("Журнал отката изменился после завершения очистки; автоматический откат отменён.");
     }
     let manifest: CleanupUndoManifest = serde_json::from_slice(&raw)?;
@@ -1785,18 +1976,29 @@ pub(crate) fn undo_cleanup_directory(
         "wow64" => crate::core::registry_editor::RegistryView::Wow64,
         _ => bail!("неизвестное представление журнала отката"),
     };
-    let mut seen = std::collections::BTreeSet::new();
+    if view != receipt.authority.view {
+        bail!(crate::i18n::tr(
+            "Представление журнала не соответствует подтверждённой очистке.",
+            "The recorded registry view does not match the authorized cleanup."
+        ));
+    }
+    validate_undo_scope(&manifest.entries, receipt.authority.actor.auto_hive())?;
     let mut restored = 0;
     let mut errors = 0;
     for entry in manifest.deleted_entries() {
-        if !seen.insert(entry.id.as_str()) {
-            errors += 1;
-            continue;
-        }
-        let result = undo_entry(dir, entry, view);
+        let result = undo_entry(dir, entry, view, &recheck);
         match result {
             Ok(()) => restored += 1,
             Err(err) => {
+                if live.revoked() {
+                    return Err(err.context(format!(
+                        "{}: {restored}",
+                        crate::i18n::tr(
+                            "Откат остановлен; уже восстановлено",
+                            "Undo stopped; already restored"
+                        )
+                    )));
+                }
                 tracing::warn!(%err, "cleanup undo conflict or invalid backup");
                 errors += 1;
             }
@@ -1810,11 +2012,35 @@ pub(crate) fn undo_cleanup_directory(
     Ok((restored, errors))
 }
 
+/// Validate the whole manifest, including never-applied candidates, before
+/// the first restoration. An allowed prefix must not make a mixed batch valid.
+fn validate_undo_scope(entries: &[UndoEntry], hive: RegistryHive) -> Result<()> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut targets = std::collections::BTreeSet::new();
+    for entry in entries {
+        if entry.hive != hive.reg_name()
+            || !ids.insert(&entry.id)
+            || !targets.insert((
+                entry.key_path.to_lowercase(),
+                entry.value_name.to_lowercase(),
+            ))
+        {
+            bail!(crate::i18n::tr(
+                "В журнале отката другой куст или повторяющаяся запись.",
+                "The undo manifest contains a different hive or a duplicate target."
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn undo_entry(
     dir: &Path,
     entry: &UndoEntry,
     view: crate::core::registry_editor::RegistryView,
+    recheck: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    recheck()?;
     use crate::core::{
         reg_file, registry_editor,
         registry_import::{self, ImportData},
@@ -1872,6 +2098,7 @@ fn undo_entry(
             }
             Ok(_) => bail!("значение создано или изменено после очистки; не перезаписываем его"),
             Err(err) if err.code().0 == 0x8007_0002_u32 as i32 => {
+                recheck()?;
                 registry_import::apply_raw_value(&key, &entry.value_name, *ty, bytes)
             }
             Err(err) => Err(err.into()),
@@ -1911,7 +2138,12 @@ fn capture_precondition(finding: &RegistryFinding) -> Result<RegistryPreconditio
     }
 }
 
-fn delete_finding(finding: &RegistryFinding, guard: &RegistryPrecondition) -> Result<()> {
+fn delete_finding_with(
+    finding: &RegistryFinding,
+    guard: &RegistryPrecondition,
+    recheck: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    recheck()?;
     match &finding.action {
         RegistryAction::DeleteValue {
             key_path,
@@ -1933,6 +2165,7 @@ fn delete_finding(finding: &RegistryFinding, guard: &RegistryPrecondition) -> Re
                     finding.key_display
                 );
             }
+            recheck()?;
             key.remove_value(value_name)
                 .map_err(|err| anyhow!("не удалось удалить значение: {err}"))?;
         }
@@ -2107,9 +2340,108 @@ fn timestamp() -> String {
 
 #[cfg(test)]
 mod tests {
+    fn delete_finding(f: &RegistryFinding, g: &RegistryPrecondition) -> Result<()> {
+        delete_finding_with(f, g, &|| Ok(()))
+    }
+
+    fn fixture_undo(backup: &RegistryBackup) -> Result<(usize, usize)> {
+        let actor = Actor::fixture_user();
+        let receipt = UndoReceipt {
+            authority: BoundView::new(actor.clone(), RegistryView::Native.concrete())?,
+            digest: backup.undo_digest()?,
+        };
+        undo_cleanup_with(&backup.dir, &receipt, &|| Ok(actor.clone()))
+    }
+
     use super::*;
     use windows_registry::CURRENT_USER;
 
+    fn policy_sample(hive: RegistryHive, key: &str) -> RegistryFinding {
+        value_finding(
+            RegistryCategoryId::Startup,
+            hive,
+            key,
+            "Example",
+            PathBuf::from(r"C:\mock\missing.exe"),
+            r"C:\mock\missing.exe".into(),
+            None,
+            false,
+            "example".into(),
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn automatic_selection_requires_the_entire_catalogued_single_hive_batch() {
+        let user = Actor::fixture_user();
+        let admin = Actor::fixture_admin();
+        let cu = policy_sample(RegistryHive::CurrentUser, STARTUP_KEYS[0].1);
+        let lm = policy_sample(RegistryHive::LocalMachine, STARTUP_KEYS[2].1);
+        assert!(selection_issue(None, &cu).is_some());
+        assert!(CleanupPlan::bind(&user, vec![cu.clone()]).is_ok());
+        assert!(CleanupPlan::bind(&admin, vec![lm.clone()]).is_ok());
+        for actor in [&user, &admin] {
+            assert!(CleanupPlan::bind(actor, vec![cu.clone(), lm.clone()]).is_err());
+            assert!(CleanupPlan::bind(actor, vec![lm.clone(), cu.clone()]).is_err());
+        }
+        assert!(CleanupPlan::bind(&user, vec![lm]).is_err());
+        assert!(CleanupPlan::bind(&admin, vec![cu.clone()]).is_err());
+        assert!(CleanupPlan::bind(&user, vec![cu.clone(), cu.clone()]).is_err());
+        for path in [
+            r"Software\Other",
+            r"Software\Microsoft\Windows\CurrentVersion\Run\\",
+            r"Software\..\Run",
+        ] {
+            assert!(
+                CleanupPlan::bind(&user, vec![policy_sample(RegistryHive::CurrentUser, path)])
+                    .is_err()
+            );
+        }
+        let mut changed = cu.clone();
+        changed.recheck.as_mut().unwrap().value_name = "Different".into();
+        assert!(CleanupPlan::bind(&user, vec![changed]).is_err());
+        let mut unchecked = cu;
+        unchecked.recheck = None;
+        assert!(CleanupPlan::bind(&user, vec![unchecked]).is_err());
+    }
+
+    #[test]
+    fn whole_undo_manifest_rejects_mixed_or_duplicate_targets_before_restoration() {
+        let first = UndoEntry {
+            id: "a".into(),
+            hive: "HKEY_CURRENT_USER".into(),
+            key_path: "Software\\Example".into(),
+            value_name: "a".into(),
+            file: "a.reg".into(),
+            digest: [0; 32],
+            deleted: true,
+        };
+        let mut other = UndoEntry {
+            id: "b".into(),
+            value_name: "b".into(),
+            deleted: false,
+            ..first.clone()
+        };
+        assert!(
+            validate_undo_scope(&[first.clone(), other.clone()], RegistryHive::CurrentUser).is_ok()
+        );
+        for hive in [
+            "HKEY_LOCAL_MACHINE",
+            "HKEY_CLASSES_ROOT",
+            "HKEY_USERS",
+            "HKCU",
+        ] {
+            other.hive = hive.into();
+            assert!(
+                validate_undo_scope(&[first.clone(), other.clone()], RegistryHive::CurrentUser)
+                    .is_err()
+            );
+        }
+        other.hive.clone_from(&first.hive);
+        other.key_path = first.key_path.to_uppercase();
+        other.value_name = first.value_name.to_uppercase();
+        assert!(validate_undo_scope(&[first, other], RegistryHive::CurrentUser).is_err());
+    }
     #[test]
     fn extracts_executable_from_startup_command() {
         let parsed = executable_path(r#""C:\Program Files\App\app.exe" --min"#);
@@ -2404,14 +2736,11 @@ mod tests {
         delete_finding(&finding, guard).unwrap();
         backup.mark_deleted(&finding).unwrap();
         key.set_string("Neighbor", "new").unwrap();
-        assert_eq!(
-            undo_cleanup_directory(&backup.dir, backup.undo_digest().unwrap()).unwrap(),
-            (1, 0)
-        );
+        assert_eq!(fixture_undo(&backup).unwrap(), (1, 0));
         assert_eq!(key.get_string("Entry").unwrap(), "before");
         assert_eq!(key.get_string("Neighbor").unwrap(), "new");
         key.set_string("Entry", "unrelated replacement").unwrap();
-        assert!(undo_cleanup_directory(&backup.dir, backup.undo_digest().unwrap()).is_err());
+        assert!(fixture_undo(&backup).is_err());
         assert_eq!(key.get_string("Entry").unwrap(), "unrelated replacement");
         drop(key);
         CURRENT_USER.remove_tree(&path).unwrap();
