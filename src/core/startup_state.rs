@@ -1,6 +1,7 @@
 use super::{
     job::{self, Job},
     services::{self, ServiceEntry},
+    source_list::SourceList,
     startup::{self, StartupEntry},
     tasks::{self, TaskEntry},
 };
@@ -40,12 +41,9 @@ pub struct PendingToggle {
 
 pub struct StartupState {
     pub tab: StartupTab,
-    pub entries: Vec<StartupEntry>,
-    pub tasks: Vec<TaskEntry>,
-    pub services: Vec<ServiceEntry>,
-    pub loaded_run: bool,
-    pub loaded_tasks: bool,
-    pub loaded_services: bool,
+    pub run: SourceList<StartupEntry>,
+    pub tasks: SourceList<TaskEntry>,
+    pub services: SourceList<ServiceEntry>,
     pub message: Option<Message>,
     pub pending: Option<PendingToggle>,
     run_job: Option<Job<Result<Vec<StartupEntry>, String>>>,
@@ -58,12 +56,9 @@ impl StartupState {
     pub fn new() -> Self {
         Self {
             tab: StartupTab::Run,
-            entries: Vec::new(),
-            tasks: Vec::new(),
-            services: Vec::new(),
-            loaded_run: false,
-            loaded_tasks: false,
-            loaded_services: false,
+            run: SourceList::NotRead,
+            tasks: SourceList::NotRead,
+            services: SourceList::NotRead,
             message: None,
             pending: None,
             run_job: None,
@@ -74,18 +69,21 @@ impl StartupState {
     }
 
     pub fn ensure_loaded(&mut self) {
-        if !self.loaded_run {
+        if matches!(self.run, SourceList::NotRead) {
             self.reload_run();
         }
-        if !self.loaded_tasks {
+        if matches!(self.tasks, SourceList::NotRead) {
             self.reload_tasks();
         }
-        if !self.loaded_services {
+        if matches!(self.services, SourceList::NotRead) {
             self.reload_services();
         }
     }
 
     pub fn refresh(&mut self) {
+        if self.toggle_job.is_some() {
+            return;
+        }
         self.reload_run();
         self.reload_tasks();
         self.reload_services();
@@ -106,6 +104,8 @@ impl StartupState {
         if self.run_job.is_some() {
             return;
         }
+        self.run = SourceList::Loading;
+        self.pending = None;
         self.run_job = Some(Job::spawn("chipclean-startup-run", |_cancel, tx| {
             let _ = tx.send(startup::scan_entries().map_err(|err| format!("{err:#}")));
         }));
@@ -115,6 +115,8 @@ impl StartupState {
         if self.tasks_job.is_some() {
             return;
         }
+        self.tasks = SourceList::Loading;
+        self.pending = None;
         self.tasks_job = Some(Job::spawn("chipclean-startup-tasks", |_cancel, tx| {
             let _ = tx.send(tasks::scan_tasks().map_err(|err| format!("{err:#}")));
         }));
@@ -124,106 +126,25 @@ impl StartupState {
         if self.services_job.is_some() {
             return;
         }
+        self.services = SourceList::Loading;
+        self.pending = None;
         self.services_job = Some(Job::spawn("chipclean-startup-services", |_cancel, tx| {
             let _ = tx.send(services::scan_services().map_err(|err| format!("{err:#}")));
         }));
     }
 
     pub fn poll(&mut self) {
-        self.poll_run();
-        self.poll_tasks();
-        self.poll_services();
+        self.run.poll(&mut self.run_job);
+        self.tasks.poll(&mut self.tasks_job);
+        self.services.poll(&mut self.services_job);
         self.poll_toggle();
     }
 
-    fn poll_run(&mut self) {
-        let (events, disconnected) = job::drain(&self.run_job);
-        let mut finished = false;
-        for event in events {
-            match event {
-                Ok(entries) => {
-                    self.entries = entries;
-                    self.loaded_run = true;
-                }
-                Err(err) => {
-                    self.entries.clear();
-                    self.loaded_run = true;
-                    self.set_error(format!("Не удалось загрузить автозагрузку: {err}"));
-                }
-            }
-            finished = true;
-        }
-        if !finished && !disconnected {
-            return;
-        }
-        if let Some(mut job) = self.run_job.take() {
-            job.finish();
-        }
-        if !finished {
-            self.loaded_run = true;
-            self.set_error("Не удалось загрузить автозагрузку: поток завершился.".to_owned());
-        }
-    }
-
-    fn poll_tasks(&mut self) {
-        let (events, disconnected) = job::drain(&self.tasks_job);
-        let mut finished = false;
-        for event in events {
-            match event {
-                Ok(entries) => {
-                    self.tasks = entries;
-                    self.loaded_tasks = true;
-                }
-                Err(err) => {
-                    self.tasks.clear();
-                    self.loaded_tasks = true;
-                    self.set_error(format!("Не удалось загрузить задачи планировщика: {err}"));
-                }
-            }
-            finished = true;
-        }
-        if !finished && !disconnected {
-            return;
-        }
-        if let Some(mut job) = self.tasks_job.take() {
-            job.finish();
-        }
-        if !finished {
-            self.loaded_tasks = true;
-            self.set_error(
-                "Не удалось загрузить задачи планировщика: поток завершился.".to_owned(),
-            );
-        }
-    }
-
-    fn poll_services(&mut self) {
-        let (events, disconnected) = job::drain(&self.services_job);
-        let mut finished = false;
-        for event in events {
-            match event {
-                Ok(entries) => {
-                    tracing::info!(count = entries.len(), "services scanned");
-                    self.services = entries;
-                    self.loaded_services = true;
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "failed to scan services");
-                    self.services.clear();
-                    self.loaded_services = true;
-                    self.set_error(format!("Не удалось загрузить службы: {err}"));
-                }
-            }
-            finished = true;
-        }
-        if !finished && !disconnected {
-            return;
-        }
-        if let Some(mut job) = self.services_job.take() {
-            job.finish();
-        }
-        if !finished {
-            self.loaded_services = true;
-            self.set_error("Не удалось загрузить службы: поток завершился.".to_owned());
+    pub fn unavailable_message(&self, tab: StartupTab) -> Option<String> {
+        match tab {
+            StartupTab::Run => self.run.unavailable_message(),
+            StartupTab::Tasks => self.tasks.unavailable_message(),
+            StartupTab::Services => self.services.unavailable_message(),
         }
     }
 
@@ -248,21 +169,26 @@ impl StartupState {
             return;
         }
         let pending = match self.tab {
-            StartupTab::Run => self.entries.get(index).map(|entry| PendingToggle {
-                tab: StartupTab::Run,
-                index,
-                identifier: entry.title.clone(),
-                title: entry.title.clone(),
-                command: entry.command.clone(),
-                enabling: !entry.enabled,
-                manual_restore: false,
-                system: false,
-                task_snapshot: None,
-                service_snapshot: None,
-            }),
+            StartupTab::Run => self
+                .run
+                .rows()
+                .and_then(|rows| rows.get(index))
+                .map(|entry| PendingToggle {
+                    tab: StartupTab::Run,
+                    index,
+                    identifier: entry.title.clone(),
+                    title: entry.title.clone(),
+                    command: entry.command.clone(),
+                    enabling: !entry.enabled,
+                    manual_restore: false,
+                    system: false,
+                    task_snapshot: None,
+                    service_snapshot: None,
+                }),
             StartupTab::Tasks => self
                 .tasks
-                .get(index)
+                .rows()
+                .and_then(|rows| rows.get(index))
                 .filter(|entry| entry.can_toggle())
                 .map(|entry| PendingToggle {
                     tab: StartupTab::Tasks,
@@ -278,7 +204,8 @@ impl StartupState {
                 }),
             StartupTab::Services => self
                 .services
-                .get(index)
+                .rows()
+                .and_then(|rows| rows.get(index))
                 .filter(|entry| entry.can_toggle())
                 .map(|entry| PendingToggle {
                     tab: StartupTab::Services,
@@ -312,11 +239,15 @@ impl StartupState {
         }
         let matched = match pending.tab {
             StartupTab::Run => {
-                let unchanged = self.entries.get(pending.index).is_some_and(|entry| {
-                    entry.title == pending.title
-                        && entry.command == pending.command
-                        && entry.enabled != pending.enabling
-                });
+                let unchanged = self
+                    .run
+                    .rows()
+                    .and_then(|rows| rows.get(pending.index))
+                    .is_some_and(|entry| {
+                        entry.title == pending.title
+                            && entry.command == pending.command
+                            && entry.enabled != pending.enabling
+                    });
                 if unchanged {
                     self.toggle_run(pending.index);
                 }
@@ -326,7 +257,9 @@ impl StartupState {
                 if let Some(expected) = pending.task_snapshot
                     && self
                         .tasks
-                        .iter()
+                        .rows()
+                        .into_iter()
+                        .flatten()
                         .any(|entry| expected.same_reviewed_action(entry, pending.enabling))
                 {
                     self.toggle_task(expected, pending.enabling);
@@ -339,7 +272,9 @@ impl StartupState {
                 if let Some(expected) = pending.service_snapshot
                     && self
                         .services
-                        .iter()
+                        .rows()
+                        .into_iter()
+                        .flatten()
                         .any(|entry| expected.same_reviewed_action(entry, pending.enabling))
                 {
                     self.toggle_service(expected, pending.enabling);
@@ -355,7 +290,7 @@ impl StartupState {
     }
 
     fn toggle_run(&mut self, index: usize) {
-        let Some(entry) = self.entries.get(index).cloned() else {
+        let Some(entry) = self.run.rows().and_then(|rows| rows.get(index)).cloned() else {
             return;
         };
         self.toggle_job = Some(Job::spawn(
@@ -431,29 +366,21 @@ impl StartupState {
         }
     }
 
-    pub fn total_count(&self, tab: StartupTab) -> usize {
+    pub fn total_count(&self, tab: StartupTab) -> Option<usize> {
         match tab {
-            StartupTab::Run => self.entries.len(),
-            StartupTab::Tasks => self.tasks.len(),
-            StartupTab::Services => self.services.len(),
+            StartupTab::Run => self.run.rows().map(<[_]>::len),
+            StartupTab::Tasks => self.tasks.rows().map(<[_]>::len),
+            StartupTab::Services => self.services.rows().map(<[_]>::len),
         }
     }
 
-    pub fn counts(&self, tab: StartupTab) -> (usize, usize) {
-        match tab {
-            StartupTab::Run => (
-                self.entries.iter().filter(|entry| entry.enabled).count(),
-                self.entries.iter().filter(|entry| !entry.enabled).count(),
-            ),
-            StartupTab::Tasks => (
-                self.tasks.iter().filter(|entry| entry.enabled).count(),
-                self.tasks.iter().filter(|entry| !entry.enabled).count(),
-            ),
-            StartupTab::Services => (
-                self.services.iter().filter(|entry| entry.enabled).count(),
-                self.services.iter().filter(|entry| !entry.enabled).count(),
-            ),
-        }
+    pub fn counts(&self, tab: StartupTab) -> Option<(usize, usize)> {
+        let active = match tab {
+            StartupTab::Run => self.run.rows()?.iter().filter(|e| e.enabled).count(),
+            StartupTab::Tasks => self.tasks.rows()?.iter().filter(|e| e.enabled).count(),
+            StartupTab::Services => self.services.rows()?.iter().filter(|e| e.enabled).count(),
+        };
+        Some((active, self.total_count(tab)? - active))
     }
 
     fn set_ok(&mut self, text: String) {
@@ -496,7 +423,7 @@ mod tests {
     #[test]
     fn run_toggle_requires_confirmation() {
         let mut state = StartupState::new();
-        state.entries.push(run_entry());
+        state.run = SourceList::Ready(vec![run_entry()]);
 
         state.request_toggle(0);
 
@@ -509,9 +436,11 @@ mod tests {
     #[test]
     fn run_toggle_is_dropped_when_the_entry_changed() {
         let mut state = StartupState::new();
-        state.entries.push(run_entry());
+        state.run = SourceList::Ready(vec![run_entry()]);
         state.request_toggle(0);
-        state.entries[0].title = "Other".to_owned();
+        let mut changed = run_entry();
+        changed.title = "Other".to_owned();
+        state.run = SourceList::Ready(vec![changed]);
 
         state.confirm_toggle();
 
@@ -527,7 +456,7 @@ mod tests {
     fn replaced_task_definition_never_starts_a_toggle_worker() {
         let mut state = StartupState::new();
         state.tab = StartupTab::Tasks;
-        state.tasks.push(TaskEntry {
+        let mut task = TaskEntry {
             title: "Fixture".into(),
             path: r"\Fixture".into(),
             command: "fixture.exe /old".into(),
@@ -535,7 +464,8 @@ mod tests {
             enabled: true,
             system: false,
             definition: Some([1; 32]),
-        });
+        };
+        state.tasks = SourceList::Ready(vec![task.clone()]);
         state.request_toggle(0);
         assert!(
             state
@@ -543,12 +473,14 @@ mod tests {
                 .as_ref()
                 .is_some_and(|pending| !pending.enabling && pending.command.contains("/old"))
         );
-        state.tasks[0].definition = Some([2; 32]);
+        task.definition = Some([2; 32]);
+        state.tasks = SourceList::Ready(vec![task.clone()]);
         state.confirm_toggle();
         assert!(!state.has_active_jobs());
         assert!(state.message.as_ref().is_some_and(|msg| msg.is_error));
         state.request_toggle(0);
-        state.tasks[0].enabled = false;
+        task.enabled = false;
+        state.tasks = SourceList::Ready(vec![task]);
         state.confirm_toggle();
         assert!(!state.has_active_jobs());
         assert!(state.message.as_ref().is_some_and(|msg| msg.is_error));

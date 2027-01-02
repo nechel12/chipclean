@@ -14,7 +14,7 @@ use crate::{
         tasks::TaskEntry,
     },
     theme::*,
-    ui::{common, format, widgets},
+    ui::{common, widgets},
 };
 
 pub fn show(ui: &mut Ui, state: &mut StartupState) {
@@ -83,7 +83,7 @@ fn tab_button(
     width: f32,
     icon: &str,
     label: &str,
-    count: usize,
+    count: Option<usize>,
     selected: bool,
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
@@ -118,7 +118,7 @@ fn tab_button(
     ui.painter().text(
         rect.right_center() - Vec2::new(12.0, 0.0),
         Align2::RIGHT_CENTER,
-        count.to_string(),
+        count.map_or_else(|| "—".into(), |n| n.to_string()),
         font_semibold(10.0),
         if selected { ACCENT } else { TEXT_DIM },
     );
@@ -132,7 +132,6 @@ fn tab_button(
 }
 
 fn summary(ui: &mut Ui, state: &mut StartupState) {
-    let (active, disabled) = state.counts(state.tab);
     let total = state.total_count(state.tab);
 
     Frame::new()
@@ -144,16 +143,26 @@ fn summary(ui: &mut Ui, state: &mut StartupState) {
             ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new(summary_title(state.tab, total))
-                            .font(font_semibold(15.0))
-                            .color(TEXT),
+                        RichText::new(match total {
+                            Some(n) => summary_title(state.tab, n),
+                            None => state.unavailable_message(state.tab).unwrap_or_default(),
+                        })
+                        .font(font_semibold(15.0))
+                        .color(TEXT),
                     );
                     ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!("Активно: {active} · Отключено: {disabled}"))
+                    if let Some((active, disabled)) = state.counts(state.tab) {
+                        ui.label(
+                            RichText::new(crate::trf!(
+                                "Среди прочитанных: включено {} · отключено {}",
+                                "Read entries: enabled {} · disabled {}",
+                                active,
+                                disabled
+                            ))
                             .font(font(10.5))
                             .color(TEXT_MUTED),
-                    );
+                        );
+                    }
 
                     if let Some(message) = &state.message {
                         ui.add_space(4.0);
@@ -192,27 +201,13 @@ fn summary(ui: &mut Ui, state: &mut StartupState) {
 
 fn summary_title(tab: StartupTab, total: usize) -> String {
     match tab {
-        StartupTab::Run => {
-            if total == 0 {
-                "Автозагрузка пуста".to_owned()
-            } else {
-                format!("Найдено {}", format::records(total as u64))
-            }
-        }
-        StartupTab::Tasks => {
-            if total == 0 {
-                "Задачи не найдены".to_owned()
-            } else {
-                format!("Задач: {total}")
-            }
-        }
-        StartupTab::Services => {
-            if total == 0 {
-                "Службы не найдены".to_owned()
-            } else {
-                format!("Служб: {total}")
-            }
-        }
+        StartupTab::Run => crate::trf!(
+            "Прочитано записей автозагрузки: {}",
+            "Startup entries read: {}",
+            total
+        ),
+        StartupTab::Tasks => crate::trf!("Прочитано задач: {}", "Scheduled tasks read: {}", total),
+        StartupTab::Services => crate::trf!("Прочитано служб: {}", "Services read: {}", total),
     }
 }
 
@@ -232,7 +227,9 @@ fn hint(tab: StartupTab) -> &'static str {
 }
 
 fn list(ui: &mut Ui, state: &mut StartupState) {
-    let total = state.total_count(state.tab);
+    let Some(total) = state.total_count(state.tab) else {
+        return;
+    };
     if total == 0 {
         empty_state(ui, state.tab);
         return;
@@ -245,7 +242,7 @@ fn list(ui: &mut Ui, state: &mut StartupState) {
         .auto_shrink([false, false])
         .show(ui, |ui| match state.tab {
             StartupTab::Run => {
-                for (index, entry) in state.entries.iter().enumerate() {
+                for (index, entry) in state.run.rows().into_iter().flatten().enumerate() {
                     if startup_row(ui, entry, index) {
                         toggle_index = Some(index);
                     }
@@ -253,7 +250,7 @@ fn list(ui: &mut Ui, state: &mut StartupState) {
                 }
             }
             StartupTab::Tasks => {
-                for (index, entry) in state.tasks.iter().enumerate() {
+                for (index, entry) in state.tasks.rows().into_iter().flatten().enumerate() {
                     if task_row(ui, entry, index) {
                         toggle_index = Some(index);
                     }
@@ -261,7 +258,7 @@ fn list(ui: &mut Ui, state: &mut StartupState) {
                 }
             }
             StartupTab::Services => {
-                for (index, entry) in state.services.iter().enumerate() {
+                for (index, entry) in state.services.rows().into_iter().flatten().enumerate() {
                     if service_row(ui, entry, index) {
                         toggle_index = Some(index);
                     }
@@ -407,9 +404,18 @@ fn modal_header(ui: &mut Ui, icon: &str, title: &str, subtitle: &str, color: Col
 
 fn empty_state(ui: &mut Ui, tab: StartupTab) {
     let text = match tab {
-        StartupTab::Run => "Записи автозагрузки не найдены.",
-        StartupTab::Tasks => "Задачи планировщика не найдены.",
-        StartupTab::Services => "Службы не найдены.",
+        StartupTab::Run => crate::i18n::tr(
+            "В доступных источниках нет записей автозагрузки.",
+            "No startup entries in the readable sources.",
+        ),
+        StartupTab::Tasks => crate::i18n::tr(
+            "В доступных папках нет записей планировщика.",
+            "No task entries in the readable folders.",
+        ),
+        StartupTab::Services => crate::i18n::tr(
+            "Нет доступных для просмотра записей служб.",
+            "No readable service entries.",
+        ),
     };
 
     Frame::new()
@@ -620,5 +626,38 @@ fn source_color(source: StartupSource) -> Color32 {
         | StartupSource::HkcuRunOnce
         | StartupSource::HklmRunOnce => ACCENT,
         StartupSource::UserFolder | StartupSource::CommonFolder => WARNING,
+    }
+}
+
+#[cfg(test)]
+mod source_status_tests {
+    use super::*;
+    use crate::core::source_list::SourceList;
+
+    #[test]
+    fn unavailable_task_list_does_not_inherit_run_count_or_report_empty() {
+        let mut state = StartupState::new();
+        state.run = SourceList::Ready(vec![]);
+        state.services = SourceList::Loading;
+        state.tasks = SourceList::Failed("task-reader-denied-fixture".into());
+        state.tab = StartupTab::Tasks;
+        let empty =
+            |s: &str| s.contains("No task entries") || s.contains("нет записей планировщика");
+        let labels = crate::ui::painted_labels(|ui| {
+            summary(ui, &mut state);
+            list(ui, &mut state);
+        });
+        assert!(labels.contains("task-reader-denied-fixture"));
+        assert!(!empty(&labels));
+        assert_eq!(state.total_count(StartupTab::Tasks), None);
+        assert_eq!(state.counts(StartupTab::Run), Some((0, 0)));
+        assert_eq!(state.counts(StartupTab::Services), None);
+        state.tasks = SourceList::Ready(vec![]);
+        let labels = crate::ui::painted_labels(|ui| {
+            summary(ui, &mut state);
+            list(ui, &mut state);
+        });
+        assert!(empty(&labels));
+        assert!(!labels.contains("task-reader-denied-fixture"));
     }
 }

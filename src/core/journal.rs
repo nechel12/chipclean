@@ -75,6 +75,17 @@ impl Journal {
     }
 
     fn open_at_with_limit(path: PathBuf, max_bytes: u64) -> Result<Self> {
+        Self::open_at_with_operations(path, max_bytes, File::sync_all, |parent, name| {
+            parent.open_journal_child(name, true)
+        })
+    }
+
+    fn open_at_with_operations(
+        path: PathBuf,
+        max_bytes: u64,
+        sync_before_rotation: impl FnOnce(&File) -> std::io::Result<()>,
+        create_after_rotation: impl FnOnce(&GuardedPath, &OsStr) -> std::io::Result<File>,
+    ) -> Result<Self> {
         let directory = path.parent().context("journal parent missing")?;
         let name = path.file_name().context("journal file name missing")?;
         path_guard::validate_child_name(name)?;
@@ -96,6 +107,14 @@ impl Journal {
             }
         }
 
+        // Retain a failure flag even if opening a new generation does not
+        // produce a Writer. The map lock excludes another opener during the
+        // rotation, including the interval after the original name is gone.
+        let entry = open.entry(key).or_insert_with(|| OpenEntry {
+            writer: Weak::new(),
+            failed: Arc::new(AtomicBool::new(false)),
+        });
+        let failed = Arc::clone(&entry.failed);
         let mut file = parent
             .open_journal_child(name, false)
             .with_context(|| format!("не удалось открыть {}", path.display()))?;
@@ -103,7 +122,11 @@ impl Journal {
         if file.metadata()?.len() >= max_bytes {
             let backup = rotated_name(name);
             let expected_archive = archive_stamp(&parent, &backup)?;
-            file.sync_all()?;
+            // From the first sync through publication of the fresh handle,
+            // any failure is significant. Do not retry on a new path occupant
+            // in this process after an unsuccessful or indeterminate rotation.
+            failed.store(true, Ordering::Release);
+            sync_before_rotation(&file)?;
             if archive_stamp(&parent, &backup)? != expected_archive {
                 bail!("Journal archive changed while preparing rotation");
             }
@@ -120,21 +143,16 @@ impl Journal {
             drop(file);
             // If another process installed a new journal meanwhile, leave it
             // untouched. Do not silently append to that replacement.
-            file = parent.open_journal_child(name, true)?;
+            file = create_after_rotation(&parent, name)?;
         }
-        let failed = Arc::new(AtomicBool::new(false));
         let writer = Arc::new(Mutex::new(Writer {
             _parent: parent,
             file,
             failed: Arc::clone(&failed),
         }));
-        open.insert(
-            key,
-            OpenEntry {
-                writer: Arc::downgrade(&writer),
-                failed,
-            },
-        );
+        entry.writer = Arc::downgrade(&writer);
+        // Only a fully constructed, published generation clears the latch.
+        failed.store(false, Ordering::Release);
         Ok(Self { writer, path })
     }
 
@@ -478,6 +496,56 @@ mod tests {
         assert!(old.contains("\"C\""));
         assert_eq!(active.lines().count(), 1);
         assert!(active.contains("\"D\""));
+    }
+
+    #[test]
+    fn pre_rotation_sync_failure_is_latched_and_preserves_both_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.jsonl");
+        let archive = rotated_path(&path);
+        let old = b"{\"event\":\"old\"}\n";
+        let previous = b"{\"event\":\"previous\"}\n";
+        fs::write(&path, old).unwrap();
+        fs::write(&archive, previous).unwrap();
+
+        let failed = Journal::open_at_with_operations(
+            path.clone(),
+            4,
+            |_| Err(std::io::Error::other("fixture rotation sync failure")),
+            |_, _| panic!("must not create a replacement"),
+        );
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(fs::read(&archive).unwrap(), previous);
+        // The default larger limit would otherwise append successfully.
+        assert!(Journal::open_at(path.clone()).is_err());
+    }
+
+    #[test]
+    fn collision_after_rotation_is_latched_and_preserves_both_generations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.jsonl");
+        let archive = rotated_path(&path);
+        let old = b"{\"event\":\"old\"}\n";
+        let newcomer = b"{\"event\":\"externally replaced\"}\n";
+        fs::write(&path, old).unwrap();
+
+        let failed =
+            Journal::open_at_with_operations(path.clone(), 4, File::sync_all, |parent, name| {
+                // Model a separate creator after the held source was renamed.
+                // All writes here are to our isolated temporary fixture.
+                let mut competing = parent.create_file_child(name)?;
+                competing.write_all(newcomer)?;
+                competing.sync_all()?;
+                drop(competing);
+                parent.open_journal_child(name, true)
+            });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&archive).unwrap(), old);
+        assert_eq!(fs::read(&path).unwrap(), newcomer);
+        assert!(Journal::open_at(path.clone()).is_err());
+        assert_eq!(fs::read(&archive).unwrap(), old);
+        assert_eq!(fs::read(&path).unwrap(), newcomer);
     }
 
     #[test]
