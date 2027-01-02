@@ -1,0 +1,150 @@
+{
+  "missing_package_roots": {
+    "accesskit@0.24.1": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+    "accesskit_consumer@0.35.0": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+    "accesskit_windows@0.32.1": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+    "accesskit_winit@0.32.2": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+    "clipboard-win@5.4.3": "ed27008ae5d1f10cfbb266de039f0fb35fd05a56",
+    "ecolor@0.36.2": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+    "eframe@0.36.2": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+    "egui-winit@0.36.2": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+    "egui@0.36.2": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+    "egui_glow@0.36.2": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+    "emath@0.36.2": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+    "epaint@0.36.2": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+    "epaint_default_fonts@0.36.2": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+    "gl_generator@0.14.0": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+    "khronos_api@3.1.0": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+    "profiling@1.0.18": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "single-instance@0.3.3": "ffb5879e1e031e7ea0e14bba2c6e33f8bcf7dece"
+  },
+  "phosphor": {
+    "font_sha256": "06b91e022b7ee899a63efced879392a74f0bacbda54e4467e9f663220d173a10",
+    "git_blob": "7c1b8a7ad06519d3e61ddb1ef128dfce7df3b9d9",
+    "package": "egui-phosphor@0.14.0",
+    "path": "src/regular/Phosphor.ttf",
+    "ref": "9634e6f3bccabbc1bf2c59dc283abd283d00946d"
+  },
+  "sources": [
+    {
+      "git_blob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+      "local": "1b5ec8b78e23-license-apache",
+      "path": "LICENSE-APACHE",
+      "ref": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "repo": "AccessKit/accesskit",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    },
+    {
+      "git_blob": "31aa79387f27e730e33d871925e152e35e428031",
+      "local": "31aa79387f27-license-mit",
+      "path": "LICENSE-MIT",
+      "ref": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "repo": "AccessKit/accesskit",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    },
+    {
+      "git_blob": "a32e00ce6be3620adca152e53734f7de8fda38cf",
+      "local": "a32e00ce6be3-license.chromium",
+      "path": "LICENSE.chromium",
+      "ref": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "repo": "AccessKit/accesskit",
+      "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+    },
+    {
+      "git_blob": "11069edd79019f7dafbe3138841cf289209270dd",
+      "local": "11069edd7901-license-apache",
+      "path": "LICENSE-APACHE",
+      "ref": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "repo": "emilk/egui",
+      "sha256": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90"
+    },
+    {
+      "git_blob": "673ea5f0505d6fa65c6a2b6a753c93b8e19d11b9",
+      "local": "673ea5f0505d-license-mit",
+      "path": "LICENSE-MIT",
+      "ref": "49682f8baa058bf49e011035cfbd6e825f88a5ef",
+      "repo": "emilk/egui",
+      "sha256": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
+    },
+    {
+      "git_blob": "36b7cd93cdfbac762f5be4c6ce276df2ea6305c2",
+      "local": "36b7cd93cdfb-license",
+      "path": "LICENSE",
+      "ref": "ed27008ae5d1f10cfbb266de039f0fb35fd05a56",
+      "repo": "DoumanAsh/clipboard-win",
+      "sha256": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+    },
+    {
+      "git_blob": "c8e607495264f2a3430d63d4b0d947d05077dde0",
+      "local": "c8e607495264-license",
+      "path": "LICENSE",
+      "ref": "ffb5879e1e031e7ea0e14bba2c6e33f8bcf7dece",
+      "repo": "WLBF/single-instance",
+      "sha256": "0f6934ae137e8dc014384bf1adb46dbc95453f56a269c54bb2d552a810fb6e96"
+    },
+    {
+      "git_blob": "139dce95d473c201a8561ef17536314d8b8cda65",
+      "local": "139dce95d473-license-apache",
+      "path": "LICENSE-APACHE",
+      "ref": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "repo": "aclysma/profiling",
+      "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551"
+    },
+    {
+      "git_blob": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d",
+      "local": "6a84e059ad8b-license-mit",
+      "path": "LICENSE-MIT",
+      "ref": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "repo": "aclysma/profiling",
+      "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+    },
+    {
+      "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+      "local": "d64569567334-license",
+      "path": "LICENSE",
+      "ref": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+      "repo": "rust-windowing/gl-rs",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+      "local": "d64569567334-license",
+      "path": "LICENSE",
+      "ref": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+      "repo": "rust-windowing/gl-rs",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "git_blob": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+      "local": "1b5ec8b78e23-license-apache",
+      "path": "LICENSE-APACHE",
+      "ref": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+      "repo": "AccessKit/accesskit",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    },
+    {
+      "git_blob": "31aa79387f27e730e33d871925e152e35e428031",
+      "local": "31aa79387f27-license-mit",
+      "path": "LICENSE-MIT",
+      "ref": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+      "repo": "AccessKit/accesskit",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    },
+    {
+      "git_blob": "a32e00ce6be3620adca152e53734f7de8fda38cf",
+      "local": "a32e00ce6be3-license.chromium",
+      "path": "LICENSE.chromium",
+      "ref": "1bbcf100942bac96c2c3a4a91cb67b0b20201a24",
+      "repo": "AccessKit/accesskit",
+      "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+    },
+    {
+      "git_blob": "c04a19d147cbb5beb3e4c3ae9b88904a59dd4f30",
+      "local": "c04a19d147cb-license",
+      "path": "LICENSE",
+      "ref": "9634e6f3bccabbc1bf2c59dc283abd283d00946d",
+      "repo": "phosphor-icons/web",
+      "sha256": "687fbe52d0eb5c2353eca27a4037e889145ee0b584d3b1abf67581c4a4a4e47c"
+    }
+  ]
+}

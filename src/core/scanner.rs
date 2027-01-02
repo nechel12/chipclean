@@ -509,6 +509,38 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn plan_budget_accepts_exact_limits_and_never_resumes_after_rejection() {
+        // ASCII fixture, so the path's encoded length is exactly eight bytes.
+        let path = Path::new("one.file");
+        let cost = std::mem::size_of::<PlannedFile>() + 8;
+        let mut exact = PlanBudget::new(1, cost);
+        assert!(exact.add(path));
+
+        // Isolate each cap: relaxing one must not disable the other.
+        let mut bytes_only = PlanBudget::new(8, cost - 1);
+        assert!(!bytes_only.add(path));
+        let mut records_only = PlanBudget::new(1, usize::MAX);
+        assert!(records_only.add(path));
+        assert!(!records_only.add(path));
+
+        // Even if capacity is raised after failure the partial plan stays invalid.
+        bytes_only.max_bytes = usize::MAX;
+        records_only.max_records = usize::MAX;
+        assert!(!bytes_only.add(path));
+        assert!(!records_only.add(path));
+    }
+
+    #[test]
+    fn scan_age_refuses_future_times_and_distinguishes_either_side_of_a_week() {
+        let now = SystemTime::now();
+        let week = Duration::from_secs(7 * 86_400);
+        let margin = Duration::from_secs(3_600);
+        assert!(!is_older_than(Some(now + week), 0));
+        assert!(!is_older_than(Some(now - week + margin), 7));
+        assert!(is_older_than(Some(now - week - margin), 7));
+    }
+
+    #[test]
     fn age_filter_keeps_recent_files() {
         let now = SystemTime::now();
         assert!(!is_older_than(Some(now), 1));

@@ -826,6 +826,57 @@ mod tests {
     use windows_registry::CURRENT_USER;
 
     #[test]
+    fn view_metadata_is_unique_known_and_confined_to_the_header() {
+        let prefix = crate::core::registry_export::VIEW_PREFIX;
+        for (marker, expected) in [
+            ("wow32", RegistryView::Wow32),
+            ("wow64", RegistryView::Wow64),
+        ] {
+            let header = format!("{prefix}{marker}\r\n");
+            assert_eq!(parse_view_provenance(&header).unwrap(), Some(expected));
+            assert!(parse_view_provenance(&format!("{header}{header}")).is_err());
+        }
+        assert!(parse_view_provenance(&format!("{prefix}wow32\n{prefix}wow64")).is_err());
+        assert!(parse_view_provenance(&format!("{prefix}native")).is_err());
+        assert_eq!(
+            parse_view_provenance(&format!("[HKCU\\Fixture]\n{prefix}wow64")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn value_parser_keeps_the_default_name_and_rejects_malformed_or_reserved_input() {
+        let default = parse_value_line("@=hex(13):fe,00,2a").unwrap();
+        assert_eq!(default.name, "");
+        assert_eq!(
+            default.data,
+            ImportData::Bytes {
+                ty: 0x13,
+                bytes: vec![0xfe, 0, 0x2a]
+            }
+        );
+        assert_eq!(parse_value_line("@=-").unwrap().data, ImportData::Delete);
+        let quoted = parse_value_line("@=\"-\"").unwrap();
+        assert_eq!(
+            quoted.data,
+            ImportData::Bytes {
+                ty: REG_SZ,
+                bytes: vec![b'-', 0, 0, 0]
+            }
+        );
+        for line in [
+            "\"sYmBoLiClInKvAlUe\"=-",
+            "\"bad\\0name\"=\"text\"",
+            "@=\"ok\" extra",
+            "@=dword:100000000",
+            "@=hex(b):01,02",
+            "@=hex(13)01",
+        ] {
+            assert!(parse_value_line(line).is_err(), "{line}");
+        }
+    }
+
+    #[test]
     fn previews_keys_values_and_deletions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sample.reg");

@@ -4,7 +4,7 @@ This release workflow is manually dispatched from the protected `main` branch af
 
 ## Prepare the version
 
-1. Use a pull request to update the ChipClean package version in both `Cargo.toml` and `Cargo.lock`. Move the corresponding entries out of **Unreleased** in [CHANGELOG.md](CHANGELOG.md). Review licenses and any required notices for data, fonts and other bundled material.
+1. Use a pull request to update the ChipClean package version in both `Cargo.toml` and `Cargo.lock`. Move the corresponding entries out of **Unreleased** in [CHANGELOG.md](CHANGELOG.md). Review licenses and any required notices for data, fonts and other bundled material. Regenerate the Windows native dependency graph record and notice after Cargo.toml or Cargo.lock changes.
 2. Let Windows CI, dependency checks and code scanning finish on the reviewed change. Do not count skipped or unavailable checks as a pass. Merge the reviewed commit into `main`.
 3. Tag that exact reviewed commit from the current `main` history, including the updated manually dispatched release workflow, with the release signing key. Use an annotated SSH signature. A version must match the `vMAJOR.MINOR.PATCH` form, optionally with a prerelease suffix such as `-rc.1`; it must agree with Cargo. Do not move an existing release tag.
 
@@ -36,10 +36,12 @@ A valid historical signature is not proof of version consistency: v0.1.1 was sig
 
 In **Actions → Release → Run workflow**, select **main** and enter the signed tag. The verification job checks the annotation, signer from the release workflow's immutable dispatch commit, ancestry to that same commit and Cargo versions before building; it does not execute code from the tag. The signed commit is then tested and built on Windows x64, checked on the declared minimum Rust toolchain (1.95.0), and the normal and build dependencies for its Windows x64 target are audited using the policy from the immutable dispatch commit, not an earlier version of the script from the source tag. The complete lockfile, including other targets and test-only dependencies, remains visible in the report. Only the final publishing job receives write permission. It rechecks the tag object and checksum before creating the release. A prerelease tag produces a GitHub **Pre-release**.
 
-The release contains `chipclean-x64.exe` and `SHA256SUMS.txt`. A regular CI run also provides a short-lived Windows build as an Actions artifact; it is **not** a published release. Download the assets from the new release and compare the entire SHA-256 from PowerShell:
+Before packaging, Windows CI regenerates and compares the [third-party notices](docs/third-party/README.md) using the exact locked dependency graph and verified crate archives. It refuses to package stale notices. The principal release download is `chipclean-windows-x64.zip`, containing `chipclean-x64.exe`, `LICENSE.txt` and `THIRD_PARTY_NOTICES.txt`. All three files are also available individually. The archive uses fixed metadata and no compression for reproducibility given the same binary and license bytes; this does not assert a reproducible Rust executable build. `SHA256SUMS.txt` covers the ZIP and all three separate files. The publishing job uses the immutable dispatch commit's verifier, checks the exact file list, hashes and ZIP contents without extracting or running the application, and compares both license files with the signed source commit. A regular CI run provides the same package as a short-lived Actions artifact; it is **not** a published release.
+
+Download the new release assets and compare the entire SHA-256 from PowerShell:
 
 ```powershell
-Get-FileHash .\chipclean-x64.exe -Algorithm SHA256
+Get-FileHash .\chipclean-windows-x64.zip -Algorithm SHA256
 ```
 
 The checksum checks the published download. The source tag signature is not an Authenticode signature on the Windows executable.

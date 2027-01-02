@@ -44,6 +44,10 @@ impl<T: Send + 'static> Job<T> {
         self.cancel.store(true, Ordering::Relaxed);
     }
 
+    pub(crate) fn cancel_requested(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     pub fn finish(&mut self) {
         self.rx = None;
         if let Some(handle) = self.handle.take() {
