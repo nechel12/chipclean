@@ -88,10 +88,9 @@ pub struct ChipCleanApp {
 const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 impl ChipCleanApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
         theme::install(&cc.egui_ctx);
 
-        let settings = config::load();
         i18n::set_lang_force(i18n::Lang::from_code(&settings.lang));
         let cleanup = CleanupState::new(&settings);
         let registry = RegistryState::new();

@@ -102,7 +102,7 @@ fn t_in(lang: Lang, key: &str) -> &'static str {
             "Download database from the internet",
         ),
         "restore_point" => ("Точка восстановления", "Restore point"),
-        "open_guide" => ("Открыть руководство в браузере", "Open guide in browser"),
+        "open_guide" => ("Создать HTML-руководство", "Create HTML guide"),
         "express_check" => ("Экспресс-проверка", "Express check"),
         "disk_analysis" => ("Анализ диска", "Disk analysis"),
         "tweaks" => ("Твики", "Tweaks"),

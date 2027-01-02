@@ -2,7 +2,7 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
 use crate::{
     app::Page,
-    i18n::{Lang, current, t},
+    i18n::{Lang, current, t, tr},
     theme::*,
     ui::common,
 };
@@ -93,13 +93,63 @@ pub fn show(ui: &mut Ui) {
     card(ui, license_title, &license_lines);
 
     ui.add_space(6.0);
-    if ui.button(t("open_guide")).clicked()
-        && let Err(err) = crate::core::guide::open_guide()
-    {
-        tracing::warn!(%err, "failed to open guide");
-    }
+    guide_action(ui);
 
         });
+}
+
+type GuideFeedback = (Option<std::path::PathBuf>, String, bool);
+
+fn guide_action(ui: &mut Ui) {
+    let id = egui::Id::new("help-guide-feedback");
+    if ui.button(t("open_guide")).clicked() {
+        let feedback: GuideFeedback = match crate::core::guide::generate_guide() {
+            Ok(guide) => guide_open_feedback(guide.open_folder()),
+            Err(err) => (
+                None,
+                crate::trf!(
+                    "Не удалось создать руководство: {}",
+                    "Could not create the guide: {}",
+                    err
+                ),
+                true,
+            ),
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(id, feedback));
+    }
+    if let Some((path, message, error)) = ui.ctx().data(|data| data.get_temp::<GuideFeedback>(id)) {
+        ui.colored_label(if error { ERROR_TEXT } else { TEXT_MUTED }, message);
+        if let Some(path) = path {
+            let display = path.display().to_string();
+            ui.label(&display);
+            if ui.button(tr("Скопировать путь", "Copy path")).clicked() {
+                ui.ctx().copy_text(display);
+            }
+        }
+    }
+}
+
+fn guide_open_feedback(result: anyhow::Result<std::path::PathBuf>) -> GuideFeedback {
+    match result {
+        Ok(actual_path) => (
+            Some(actual_path),
+            tr(
+                "Руководство создано. Откройте HTML-файл в папке.",
+                "Guide created. Open the HTML file from its folder.",
+            )
+            .to_owned(),
+            false,
+        ),
+        Err(err) => (
+            None,
+            crate::trf!(
+                "Руководство записано, но передать проверенную папку Проводнику не удалось: {}",
+                "The guide was written, but its verified folder could not be opened: {}",
+                err
+            ),
+            true,
+        ),
+    }
 }
 
 fn card(ui: &mut Ui, title: &str, lines: &[&str]) {
@@ -126,4 +176,14 @@ fn card(ui: &mut Ui, title: &str, lines: &[&str]) {
             }
         });
     ui.add_space(12.0);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn failed_guide_handoff_does_not_offer_a_path_to_copy() {
+        let (path, _, is_error) = super::guide_open_feedback(Err(anyhow::anyhow!("fixture")));
+        assert!(is_error);
+        assert!(path.is_none());
+    }
 }

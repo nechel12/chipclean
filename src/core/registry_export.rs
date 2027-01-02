@@ -618,6 +618,29 @@ mod tests {
     use windows_registry::CURRENT_USER;
 
     #[test]
+    fn typed_backup_payloads_require_exact_widths_and_complete_terminators() {
+        for (ty, width) in [(4, 4), (11, 8)] {
+            assert!(validate_raw_value(ty, &vec![0; width]).is_ok());
+            for wrong in [width - 1, width + 1] {
+                assert!(validate_raw_value(ty, &vec![0; wrong]).is_err());
+            }
+        }
+        for ty in [1, 2] {
+            assert!(validate_raw_value(ty, &[0x41, 0, 0, 0]).is_ok());
+            for bad in [&[][..], &[0x41, 0], &[0x41, 0, 0]] {
+                assert!(validate_raw_value(ty, bad).is_err());
+            }
+        }
+        // Empty MULTI_SZ can be a single NUL; a nonempty one needs two.
+        for good in [&[0, 0][..], &[0, 0, 0, 0], &[0x41, 0, 0, 0, 0, 0]] {
+            assert!(validate_raw_value(7, good).is_ok());
+        }
+        for bad in [&[][..], &[0x41, 0, 0, 0], &[0x41, 0, 0, 0, 0]] {
+            assert!(validate_raw_value(7, bad).is_err());
+        }
+    }
+
+    #[test]
     fn refuses_merged_hive_mutations_and_reserved_value_names() {
         use crate::core::registry_editor::{EditorHive, ensure_writable_hive};
         assert!(ensure_writable_hive(EditorHive::Hkcr).is_err());
