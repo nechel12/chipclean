@@ -9,6 +9,7 @@ use crate::{
         registry_snapshots::{SnapshotMeta, SnapshotRoot, SnapshotValue},
         registry_snapshots_state::SnapshotState,
     },
+    i18n::{self, Lang, tr},
     theme::*,
     ui::{common, format, widgets},
 };
@@ -73,6 +74,21 @@ fn info_card(ui: &mut Ui) {
     );
 }
 
+// Preserve persisted names and registry paths. Translate only built-in display labels.
+fn root_label(lang: Lang, original: &str) -> &str {
+    if lang == Lang::Ru {
+        return original;
+    }
+    match original {
+        "Настройки пользователя" => "User settings",
+        "Настройки программ" => "Application settings",
+        "Службы" => "Services",
+        "Весь улей" => "Entire hive",
+        "Своя ветка" => "Custom registry path",
+        _ => original,
+    }
+}
+
 fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
     Frame::new()
         .fill(SURFACE)
@@ -81,7 +97,7 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.label(
-                RichText::new("Новый снимок")
+                RichText::new(tr("Новый снимок", "New snapshot"))
                     .font(font_semibold(13.0))
                     .color(TEXT),
             );
@@ -90,11 +106,11 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
                 ui.add_enabled(
                     !state.is_busy(),
                     egui::TextEdit::singleline(&mut state.name)
-                        .hint_text("Название снимка (необязательно)")
+                        .hint_text(tr("Название снимка (необязательно)", "Snapshot name (optional)"))
                         .desired_width(320.0),
                 );
                 ui.add_space(8.0);
-                if widgets::primary_button(ui, "Создать снимок", ph::CAMERA, !state.is_busy())
+                if widgets::primary_button(ui, tr("Создать снимок", "Create snapshot"), ph::CAMERA, !state.is_busy())
                     .clicked()
                 {
                     state.create();
@@ -103,14 +119,14 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
                     ui.add_space(8.0);
                     ui.spinner();
                     ui.label(RichText::new(label).font(font(9.5)).color(TEXT_MUTED));
-                    if widgets::secondary_button(ui, "Отмена").clicked() {
+                    if widgets::secondary_button(ui, tr("Отмена", "Cancel")).clicked() {
                         state.cancel();
                     }
                 }
             });
             ui.add_space(8.0);
             ui.label(
-                RichText::new("Что включить")
+                RichText::new(tr("Что включить", "Roots to include"))
                     .font(font(9.5))
                     .color(TEXT_DIM),
             );
@@ -120,7 +136,7 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
                 if widgets::confirmation_checkbox(
                     ui,
                     &mut checked,
-                    &format!("{} · {}", root.label, root.display()),
+                    &format!("{} · {}", root_label(i18n::current(), root.label.as_str()), root.display()),
                 ) {
                     state.toggle_root(root);
                 }
@@ -129,7 +145,7 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
             ui.add_space(6.0);
             widgets::line(ui);
             ui.add_space(6.0);
-            ui.label(RichText::new("Своя ветка").font(font(9.5)).color(TEXT_DIM));
+            ui.label(RichText::new(tr("Своя ветка", "Custom registry path")).font(font(9.5)).color(TEXT_DIM));
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("snapshot-custom-hive")
                     .selected_text(state.custom_hive.label())
@@ -153,10 +169,10 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
                 ui.add_enabled(
                     !state.is_busy(),
                     egui::TextEdit::singleline(&mut state.custom_path)
-                        .hint_text("Путь или полный путь; пусто — весь улей")
+                        .hint_text(tr("Путь или полный путь; пусто — весь улей", "Key path or full path; blank = entire hive"))
                         .desired_width(330.0),
                 );
-                if widgets::secondary_button_icon(ui, "Добавить", ph::PLUS).clicked() {
+                if widgets::secondary_button_icon(ui, tr("Добавить", "Add"), ph::PLUS).clicked() {
                     state.add_custom_root();
                 }
             });
@@ -166,11 +182,11 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
                     if widgets::confirmation_checkbox(
                         ui,
                         &mut checked,
-                        &format!("{} · {}", root.label, root.display()),
+                        &format!("{} · {}", root_label(i18n::current(), root.label.as_str()), root.display()),
                     ) {
                         state.toggle_root(&root);
                     }
-                    if widgets::secondary_button(ui, "Убрать").clicked() {
+                    if widgets::secondary_button(ui, tr("Убрать", "Remove")).clicked() {
                         state.remove_custom_root(&root);
                     }
                 });
@@ -179,7 +195,7 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
             widgets::inline_hint(
                 ui,
                 ph::INFO,
-                "Большие ветки могут создаваться несколько секунд; полный улей может занять минуты. Лимит — 120 000 разделов.",
+                tr("Большие ветки могут создаваться несколько секунд; полный улей может занять минуты. Лимит — 120 000 разделов.", "Large branches may take seconds to capture; a full hive may take minutes. Limit: 120,000 keys."),
                 TEXT_DIM,
             );
             if let Some(message) = &state.message {
@@ -202,14 +218,14 @@ fn list_card(ui: &mut Ui, state: &mut SnapshotState) {
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("Сохранённые снимки")
+                    RichText::new(tr("Сохранённые снимки", "Saved snapshots"))
                         .font(font_semibold(13.0))
                         .color(TEXT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     widgets::badge(ui, &state.snapshots.len().to_string(), TEXT_DIM);
                     ui.add_space(8.0);
-                    if widgets::secondary_button(ui, "Сравнить").clicked() {
+                    if widgets::secondary_button(ui, tr("Сравнить", "Compare")).clicked() {
                         state.compare();
                     }
                     ui.add_space(8.0);
@@ -246,9 +262,12 @@ fn list_card(ui: &mut Ui, state: &mut SnapshotState) {
 
             if state.snapshots.is_empty() {
                 ui.label(
-                    RichText::new("Снимков пока нет. Создайте первый снимок перед изменениями.")
-                        .font(font(10.0))
-                        .color(TEXT_DIM),
+                    RichText::new(tr(
+                        "Снимков пока нет. Создайте первый снимок перед изменениями.",
+                        "No saved snapshots. Create one before making changes.",
+                    ))
+                    .font(font(10.0))
+                    .color(TEXT_DIM),
                 );
                 return;
             }
@@ -368,58 +387,132 @@ fn diff_card(ui: &mut Ui, state: &mut SnapshotState) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Изменения после снимка")
+                    RichText::new(tr("Изменения после снимка", "Changes since snapshot"))
                         .font(font_semibold(13.0))
                         .color(TEXT),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if widgets::secondary_button(ui, "Закрыть").clicked() {
+                    if widgets::secondary_button(ui, tr("Закрыть", "Close")).clicked() {
                         state.diff = None;
                     }
                 });
             });
             if diff.is_empty() {
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Реестр не изменился с момента снимка.")
-                        .font(font(10.5))
-                        .color(SUCCESS),
-                );
+                let (message, color) =
+                    empty_comparison_copy(i18n::current(), diff.truncated || diff.lists_truncated);
+                ui.label(RichText::new(message).font(font(10.5)).color(color));
                 return;
             }
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                diff_stat(ui, "Разделы +", diff.added_keys.len(), SUCCESS);
-                diff_stat(ui, "Разделы −", diff.removed_keys.len(), ACCENT);
-                diff_stat(ui, "Значения +", diff.added_values.len(), SUCCESS);
-                diff_stat(ui, "Значения −", diff.removed_values.len(), ACCENT);
-                diff_stat(ui, "Изменено", diff.changed_values.len(), WARNING);
+                diff_stat(
+                    ui,
+                    tr("Разделы +", "Keys +"),
+                    diff.added_keys.len(),
+                    SUCCESS,
+                );
+                diff_stat(
+                    ui,
+                    tr("Разделы −", "Keys −"),
+                    diff.removed_keys.len(),
+                    ACCENT,
+                );
+                diff_stat(
+                    ui,
+                    tr("Значения +", "Values +"),
+                    diff.added_values.len(),
+                    SUCCESS,
+                );
+                diff_stat(
+                    ui,
+                    tr("Значения −", "Values −"),
+                    diff.removed_values.len(),
+                    ACCENT,
+                );
+                diff_stat(
+                    ui,
+                    tr("Изменено", "Changed"),
+                    diff.changed_values.len(),
+                    WARNING,
+                );
             });
             if diff.truncated {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Снимок или сравнение обрезаны лимитом.")
-                        .font(font(9.0))
-                        .color(WARNING),
+                    RichText::new(tr(
+                        "Результат сравнения неполный: возможны ошибки чтения или достигнут лимит.",
+                        "The comparison is incomplete: some data may be unreadable or a limit was reached.",
+                    ))
+                    .font(font(9.0))
+                    .color(WARNING),
                 );
             }
             if diff.lists_truncated {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Списки изменений сокращены до 5000 в категории.")
-                        .font(font(9.0))
-                        .color(WARNING),
+                    RichText::new(tr(
+                        "Списки изменений сокращены до 5000 в категории.",
+                        "Change lists are limited to 5,000 per category.",
+                    ))
+                    .font(font(9.0))
+                    .color(WARNING),
                 );
             }
 
             ui.add_space(8.0);
-            diff_section(ui, "Добавленные разделы", &diff.added_keys);
-            diff_section(ui, "Удалённые разделы", &diff.removed_keys);
-            diff_values_section(ui, "Добавленные значения", &diff.added_values);
-            diff_values_section(ui, "Удалённые значения", &diff.removed_values);
-            diff_values_section(ui, "Изменённые значения", &diff.changed_values);
+            diff_section(
+                ui,
+                "added-keys",
+                tr("Добавленные разделы", "Added keys"),
+                &diff.added_keys,
+            );
+            diff_section(
+                ui,
+                "removed-keys",
+                tr("Удалённые разделы", "Removed keys"),
+                &diff.removed_keys,
+            );
+            diff_values_section(
+                ui,
+                "added-values",
+                tr("Добавленные значения", "Added values"),
+                &diff.added_values,
+            );
+            diff_values_section(
+                ui,
+                "removed-values",
+                tr("Удалённые значения", "Removed values"),
+                &diff.removed_values,
+            );
+            diff_values_section(
+                ui,
+                "changed-values",
+                tr("Изменённые значения", "Changed values"),
+                &diff.changed_values,
+            );
         });
+}
+
+fn empty_comparison_copy(lang: Lang, incomplete: bool) -> (&'static str, Color32) {
+    if incomplete {
+        (
+            lang.pick(
+                "Среди просмотренных данных изменений не найдено. Сравнение неполное.",
+                "No changes were found in the data examined. The comparison is incomplete.",
+            ),
+            WARNING,
+        )
+    } else {
+        (
+            lang.pick(
+                "Изменений с момента снимка не обнаружено.",
+                "No changes detected since the snapshot.",
+            ),
+            SUCCESS,
+        )
+    }
 }
 
 fn diff_stat(ui: &mut Ui, label: &str, count: usize, color: Color32) {
@@ -434,15 +527,15 @@ fn diff_stat(ui: &mut Ui, label: &str, count: usize, color: Color32) {
     ui.add_space(18.0);
 }
 
-fn diff_section(ui: &mut Ui, title: &str, items: &[String]) {
+fn diff_section(ui: &mut Ui, id: &str, title: &str, items: &[String]) {
     if items.is_empty() {
         return;
     }
     egui::CollapsingHeader::new(format!("{title} · {}", items.len()))
-        .id_salt(title)
+        .id_salt(id)
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .id_salt(format!("{title}-list"))
+                .id_salt(format!("{id}-list"))
                 .max_height(150.0)
                 .show(ui, |ui| {
                     for item in items.iter().take(500) {
@@ -458,6 +551,7 @@ fn diff_section(ui: &mut Ui, title: &str, items: &[String]) {
 
 fn diff_values_section(
     ui: &mut Ui,
+    id: &str,
     title: &str,
     items: &[crate::core::registry_snapshots::ValueDiff],
 ) {
@@ -465,10 +559,10 @@ fn diff_values_section(
         return;
     }
     egui::CollapsingHeader::new(format!("{title} · {}", items.len()))
-        .id_salt(title)
+        .id_salt(id)
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .id_salt(format!("{title}-list"))
+                .id_salt(format!("{id}-list"))
                 .max_height(180.0)
                 .show(ui, |ui| {
                     for item in items.iter().take(400) {
@@ -477,7 +571,7 @@ fn diff_values_section(
                                 "{}\\{}",
                                 item.path,
                                 if item.name.is_empty() {
-                                    "(По умолчанию)"
+                                    tr("(По умолчанию)", "(Default)")
                                 } else {
                                     &item.name
                                 }
@@ -487,16 +581,24 @@ fn diff_values_section(
                         );
                         if let Some(before) = &item.before {
                             ui.label(
-                                RichText::new(format!("было: {}", value_preview(before)))
-                                    .font(font(8.0))
-                                    .color(TEXT_DIM),
+                                RichText::new(crate::trf!(
+                                    "было: {}",
+                                    "before: {}",
+                                    value_preview(before)
+                                ))
+                                .font(font(8.0))
+                                .color(TEXT_DIM),
                             );
                         }
                         if let Some(after) = &item.after {
                             ui.label(
-                                RichText::new(format!("стало: {}", value_preview(after)))
-                                    .font(font(8.0))
-                                    .color(SUCCESS),
+                                RichText::new(crate::trf!(
+                                    "стало: {}",
+                                    "after: {}",
+                                    value_preview(after)
+                                ))
+                                .font(font(8.0))
+                                .color(SUCCESS),
                             );
                         }
                         ui.add_space(3.0);
@@ -506,8 +608,9 @@ fn diff_values_section(
 }
 
 fn value_preview(value: &SnapshotValue) -> String {
-    format!(
+    crate::trf!(
         "{} · {} байт · {}",
+        "{} · {} bytes · {}",
         crate::core::registry_editor::type_label(value.ty),
         value.size,
         value.preview
@@ -579,7 +682,7 @@ fn delete_modal(ctx: &egui::Context, state: &mut SnapshotState) {
         .show(ctx, |ui| {
             ui.set_min_width(460.0);
             ui.label(
-                RichText::new("Удалить снимок?")
+                RichText::new(tr("Удалить снимок?", "Delete snapshot?"))
                     .font(font_semibold(16.0))
                     .color(TEXT),
             );
@@ -592,16 +695,16 @@ fn delete_modal(ctx: &egui::Context, state: &mut SnapshotState) {
             widgets::inline_hint(
                 ui,
                 ph::WARNING,
-                "Файл снимка будет удалён. Сравнение с ним станет недоступно.",
+                tr("Файл снимка будет удалён. Сравнение с ним станет недоступно.", "The snapshot file will be deleted. You will no longer be able to compare against it."),
                 WARNING,
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if widgets::secondary_button(ui, "Отмена").clicked() {
+                    if widgets::secondary_button(ui, tr("Отмена", "Cancel")).clicked() {
                         action = DeleteAction::Cancel;
                     }
-                    if widgets::danger_button(ui, "Удалить снимок", true).clicked() {
+                    if widgets::danger_button(ui, tr("Удалить снимок", "Delete snapshot"), true).clicked() {
                         action = DeleteAction::Confirm;
                     }
                 });
@@ -634,7 +737,7 @@ fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
         .show(ctx, |ui| {
             ui.set_min_width(560.0);
             ui.label(
-                RichText::new("Восстановить из снимка?")
+                RichText::new(tr("Восстановить из снимка?", "Restore from snapshot?"))
                     .font(font_semibold(16.0))
                     .color(TEXT),
             );
@@ -646,8 +749,8 @@ fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
                 widgets::inline_hint(
                     ui,
                     ph::WARNING,
-                    &format!(
-                        "Полная копия не была создана: {}",
+                    &crate::trf!(
+                        "Полная копия не была создана: {}", "A full backup was not created: {}",
                         meta.backup_error.as_deref().unwrap_or_default()
                     ),
                     WARNING,
@@ -657,7 +760,7 @@ fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
                     ui.add(egui::Label::new(
                         RichText::new(format!(
                             "{} · {}",
-                            root.label,
+                            root_label(i18n::current(), root.label.as_str()),
                             root.display()
                         ))
                         .font(FontId::new(11.0, FontFamily::Monospace))
@@ -669,23 +772,23 @@ fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
             widgets::inline_hint(
                 ui,
                 ph::WARNING,
-                "Текущие значения выбранных веток будут заменены данными снимка. Перед импортом создаются страховые .reg-копии.",
+                tr("Текущие значения выбранных веток будут заменены данными снимка. Перед импортом создаются страховые .reg-копии.", "Current values in the selected branches will be replaced with snapshot data. Safety .reg backups are created before import."),
                 WARNING,
             );
             ui.add_space(8.0);
             widgets::confirmation_checkbox(
                 ui,
                 &mut state.restore_ack,
-                "Я понимаю, что реестр будет изменён",
+                tr("Я понимаю, что реестр будет изменён", "I understand that the registry will be modified"),
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.horizontal_wrapped(|ui| {
-if widgets::secondary_button(ui, "Отмена").clicked() {
+if widgets::secondary_button(ui, tr("Отмена", "Cancel")).clicked() {
                         action = RestoreAction::Cancel;
                     }
 let ready = state.restore_ack && !state.is_busy();
-                    if widgets::primary_button(ui, "Восстановить", ph::CLOCK_COUNTER_CLOCKWISE, ready)
+                    if widgets::primary_button(ui, tr("Восстановить", "Restore"), ph::CLOCK_COUNTER_CLOCKWISE, ready)
                         .clicked()
                         && ready
                     {
@@ -718,4 +821,39 @@ enum DeleteAction {
     None,
     Cancel,
     Confirm,
+}
+
+#[cfg(test)]
+mod localization_tests {
+    use super::*;
+
+    #[test]
+    fn built_in_snapshot_labels_translate_without_changing_paths_or_user_labels() {
+        for root in crate::core::registry_snapshots::root_options() {
+            let path = root.display();
+            assert_eq!(root_label(Lang::Ru, &root.label), root.label);
+            assert!(
+                !root_label(Lang::En, &root.label)
+                    .chars()
+                    .any(|c| ('А'..='я').contains(&c) || matches!(c, 'ё' | 'Ё'))
+            );
+            assert_eq!(root.display(), path);
+        }
+        let custom = "Мой собственный раздел";
+        assert_eq!(root_label(Lang::En, custom), custom);
+        assert_eq!(root_label(Lang::En, "Своя ветка"), "Custom registry path");
+        assert_eq!(root_label(Lang::En, "Весь улей"), "Entire hive");
+    }
+
+    #[test]
+    fn incomplete_empty_comparison_is_not_success_in_either_language() {
+        for lang in [Lang::Ru, Lang::En] {
+            let (complete, complete_color) = empty_comparison_copy(lang, false);
+            let (incomplete, incomplete_color) = empty_comparison_copy(lang, true);
+            assert_ne!(complete, incomplete);
+            assert_eq!(complete_color, SUCCESS);
+            assert_eq!(incomplete_color, WARNING);
+            assert!(incomplete.contains(lang.pick("неполное", "incomplete")));
+        }
+    }
 }

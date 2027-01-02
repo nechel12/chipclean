@@ -23,13 +23,13 @@ pub fn show(ui: &mut Ui) {
             vec![
                 "Очистка системы: временные файлы, кэши, логи, отчёты об ошибках, обновления Windows, корзина, загрузки.",
                 "Реестр: проверка, редактор с поиском и заменой, импорт .reg с предпросмотром, снимки и откат.",
-                "Автозагрузка: Run/RunOnce, папки автозагрузки, задачи планировщика, службы — с отключением и карантином.",
-                "Личные данные: история браузеров, недавние документы и списки файлов.",
-                "Чистка сообществом: правила winapp2.ini с обновлением базы из интернета.",
-                "Твики: настройки Windows и резервные копии .reg.",
-                "Фоновая очистка: ежедневная задача и проверка при входе через Планировщик.",
-                "Экспресс-проверка: один запуск всех сканов.",
-                "Анализ диска: крупнейшие доступные файлы и оценка объёма.",
+                "Автозагрузка: Run/RunOnce и папки автозагрузки доступны для просмотра в окне администратора. Изменения задач и служб требуют проверки точной конфигурации.",
+                "Личные данные: проверка истории браузеров, недавних документов и списков файлов. История Firefox и записи реестра здесь доступны только для просмотра.",
+                "Правила сообщества: проверка по дополнительной базе winapp2.ini. Поддерживаются не все правила; проверяйте список найденных объектов.",
+                "Твики: просмотр настроек Windows. Изменяйте только поддерживаемые и проверенные параметры.",
+                "Фоновая очистка: необязательная задача планировщика без интерактивного подтверждения при каждом запуске. Область ограничена временными файлами профиля старше семи дней и проверенными кэшами.",
+                "Экспресс-проверка: запуск проверки файлов системы, личных данных и автозагрузки одной кнопкой.",
+                "Анализ диска: крупнейшие доступные файлы; итог — сумма размеров прочитанных файлов, а не занятое место.",
             ],
         ),
         Lang::En => (
@@ -37,13 +37,13 @@ pub fn show(ui: &mut Ui) {
             vec![
                 "System cleanup: temporary files, caches, logs, error reports, Windows updates, Recycle Bin, downloads.",
                 "Registry: check, editor with search and replace, .reg import with preview, snapshots and rollback.",
-                "Startup: Run/RunOnce, startup folders, Task Scheduler tasks, services — disable with quarantine.",
-                "Privacy: browser history, recent documents and file lists.",
-                "Community cleanup: winapp2.ini rules with online database updates.",
-                "Tweaks: Windows settings and .reg backups.",
-                "Background cleanup: daily task and logon check via Task Scheduler.",
-                "Express check: run all scans with one button.",
-                "Disk analysis: largest accessible files and estimated size.",
+                "Startup: Run/RunOnce and startup folders are read-only in the administrator window. Task and service changes require an exact configuration review.",
+                "Privacy: inspect browser history, recent documents and file lists. Firefox history and registry records are read-only here.",
+                "Community rules: scan using the optional winapp2.ini database. Not all rules are supported; review the reported items.",
+                "Tweaks: inspect Windows settings. Change only supported, reviewed parameters.",
+                "Background cleanup: an optional scheduled task without an interactive confirmation at each run. Its scope is limited to profile temporary files older than seven days and reviewed caches.",
+                "Express check: scan system files, privacy data and startup together.",
+                "Disk analysis: largest readable files; totals sum all readable file sizes, not allocated disk space.",
             ],
         ),
     };
@@ -53,18 +53,18 @@ pub fn show(ui: &mut Ui) {
             "Меры безопасности",
             vec![
                 "Проверяйте журнал операций после изменений реестра и файлов.",
-                "Перед применением твиков проверьте, что резервная копия доступна.",
+                "Файл .reg не восстанавливает личные файлы или исходные права разделов. Перед изменениями проверьте доступность и назначение резервной копии.",
                 "Перед ручной очисткой проверяйте предпросмотр и подтверждение. Фоновая очистка выполняется без участия пользователя.",
-                "База правил скачивается при обновлении. Проверьте происхождение правил перед использованием.",
+                "Только проверка не удаляет данные. Результат эвристического поиска не доказывает, что объект безопасно удалить.",
             ],
         ),
         Lang::En => (
             "Safety controls",
             vec![
                 "Review the operations journal after registry and file changes.",
-                "Check that a backup is available before applying tweaks.",
+                ".reg files do not restore personal files or original registry key permissions. Check the backup and its scope before applying changes.",
                 "Review the preview and confirmation before manual cleanup. Background cleanup is unattended.",
-                "Rule updates download the database. Review the source of the rules before using them.",
+                "A scan alone does not delete data. A heuristic match does not prove that an item is safe to remove.",
             ],
         ),
     };
@@ -73,7 +73,7 @@ pub fn show(ui: &mut Ui) {
         Lang::Ru => (
             "Лицензия",
             vec![
-                "ChipClean — свободная программа (Apache-2.0).",
+                "Собственный код ChipClean распространяется по Apache-2.0.",
                 "Происхождение и условия использования сторонних правил требуют отдельной проверки.",
                 "Используйте на свой риск; проверяйте выбранные секции очистки.",
             ],
@@ -81,7 +81,7 @@ pub fn show(ui: &mut Ui) {
         Lang::En => (
             "License",
             vec![
-                "ChipClean is free software (Apache-2.0).",
+                "ChipClean's own code is licensed under Apache-2.0.",
                 "The provenance and usage terms of third-party rules require separate review.",
                 "Use at your own risk; review selected cleanup sections.",
             ],
