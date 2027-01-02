@@ -1039,10 +1039,11 @@ pub(crate) mod tests {
             r"C:\trailing \child",
             "C:\\nul\0unit",
         ] {
+            let result = checked_prefixes(Path::new(value));
             assert_eq!(
-                checked_prefixes(Path::new(value)).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput,
-                "{value:?}"
+                result.as_ref().err().map(io::Error::kind),
+                Some(io::ErrorKind::InvalidInput),
+                "{value:?}: {result:?}"
             );
         }
     }
