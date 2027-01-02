@@ -1003,6 +1003,22 @@ impl EditorState {
             }
             return;
         }
+        let checked = preview
+            .authority
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!(crate::core::registry_policy::manual_blocked()))
+            .and_then(|bound| {
+                bound.verify(
+                    crate::core::registry_policy::Actor::current(),
+                    preview.provenance.unwrap_or(self.view.concrete()),
+                )
+            });
+        if let Err(err) = checked {
+            if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
+                *error = Some(err.to_string());
+            }
+            return;
+        }
         if let Some(EditorDialog::Import { error, .. }) = &mut self.dialog {
             *error = None;
         }
@@ -1697,6 +1713,7 @@ mod tests {
             view: registry_editor::RegistryView::Wow64,
             provenance: None,
             cleanup_candidate_backup: false,
+            authority: None,
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),
@@ -1772,6 +1789,7 @@ mod tests {
             view: registry_editor::RegistryView::Wow64,
             provenance: None,
             cleanup_candidate_backup: false,
+            authority: None,
             keys: vec![ImportKey {
                 hive: EditorHive::Hkcu,
                 path: r"Software\ChipCleanImportAck".to_owned(),

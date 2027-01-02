@@ -255,6 +255,44 @@ pub(crate) fn verify_current_interactive_medium() -> Result<()> {
     verify_medium_shell_token(current.0)
 }
 
+/// Capture the *effective* interactive identity for registry consent. Registry
+/// calls on an impersonating thread must not be authorized by its process token.
+pub(crate) fn registry_actor_identity() -> Result<(String, u32, bool)> {
+    use windows::Win32::Foundation::ERROR_NO_TOKEN;
+    use windows::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    let mut impersonation = HANDLE::default();
+    match unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut impersonation) } {
+        Ok(()) => {
+            drop(OwnedHandle(impersonation));
+            bail!("A registry write requires the process identity, not an impersonation token.");
+        }
+        Err(err) if err.code() == ERROR_NO_TOKEN.to_hresult() => {}
+        Err(err) => return Err(err.into()),
+    }
+    let current = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    let elevated = token_u32(current.0, TokenElevation)? != 0;
+    if elevated {
+        verify_current_interactive_actor()?;
+        if integrity_rid(current.0)? != 0x3000
+            || token_u32(current.0, TokenUIAccess)? != 0
+            || !crate::win::elevation::is_elevated()
+        {
+            bail!(
+                "A machine registry write requires the interactive user's normal elevated administrator token."
+            );
+        }
+    } else {
+        verify_current_interactive_medium()?;
+    }
+    let data = token_data(current.0, TokenUser)?;
+    let user = unsafe { &*data.as_ptr().cast::<TOKEN_USER>() };
+    Ok((
+        sid_string(user.User.Sid)?,
+        token_u32(current.0, TokenSessionId)?,
+        elevated,
+    ))
+}
+
 pub fn launch(application: &std::path::Path, command_line: &str) -> Result<()> {
     launch_medium(application, command_line)
 }

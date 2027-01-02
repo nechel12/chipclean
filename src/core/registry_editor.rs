@@ -194,10 +194,21 @@ pub(crate) fn open_key_rw(hive: EditorHive, path: &str) -> Result<Key> {
 }
 
 /// Открывает (или создаёт) ключ для записи, не переходя по ссылкам.
-pub(crate) fn open_or_create_key(hive: EditorHive, path: &str) -> Result<Key> {
+pub(crate) fn open_or_create_key(
+    hive: EditorHive,
+    path: &str,
+    recheck: &dyn Fn() -> Result<()>,
+) -> Result<Key> {
     ensure_writable_hive(hive)?;
-    crate::core::registry_export::open_checked(hive.root(), path, export_view(), true, true)?
-        .with_context(|| format!("не удалось создать {}", full_path(hive, path)))
+    crate::core::registry_export::open_checked_before_create(
+        hive.root(),
+        path,
+        export_view(),
+        true,
+        true,
+        recheck,
+    )?
+    .with_context(|| format!("не удалось создать {}", full_path(hive, path)))
 }
 
 pub fn list_subkeys(hive: EditorHive, path: &str) -> Result<Vec<String>> {

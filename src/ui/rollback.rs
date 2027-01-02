@@ -685,7 +685,10 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
     };
     let mut action = Action::None;
     let cleanup_only = matches!(&request, RestoreRequest::Registry(backup) if backup.cleanup_only);
-    let read_only = cleanup_only || !matches!(&request, RestoreRequest::Registry(_));
+    let actor_blocked =
+        matches!(&request, RestoreRequest::Registry(backup) if backup.authority.is_none());
+    let read_only =
+        cleanup_only || actor_blocked || !matches!(&request, RestoreRequest::Registry(_));
 
     let modal = egui::Modal::new(egui::Id::new("rollback-confirm")).show(ctx, |ui| {
         ui.set_min_width(560.0);
@@ -742,12 +745,15 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RollbackState) {
         if cleanup_only {
             ui.add_space(10.0);
             warning_box(ui, WARNING, crate::core::reg_file::cleanup_backup_notice());
+        } else if actor_blocked {
+            ui.add_space(10.0);
+            warning_box(ui, WARNING, crate::core::registry_policy::manual_blocked());
         } else if let RestoreRequest::Registry(backup) = &request {
             ui.add_space(10.0);
             warning_box(
                 ui,
                 WARNING,
-                "Импорт .reg перезапишет существующие значения и создаст отсутствующие разделы. Перед импортом ChipClean автоматически сохранит страховые копии затронутых разделов в каталог бэкапов.",
+                crate::i18n::tr("Восстановление изменит только значения в существующих разделах. Подтверждённое представление реестра сохраняется; недостающие разделы не создаются.", "Restore changes values in existing keys only. It uses the confirmed registry view and does not recreate missing keys."),
             );
             if backup.deletes > 0 || backup.value_deletes > 0 {
                 ui.add_space(8.0);

@@ -474,10 +474,57 @@ pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
         .with_context(|| format!("Удалено файлов снимка: {removed}; не удалось обновить индекс."))
 }
 
-pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
+pub(crate) fn snapshot_restore_bound(
+    meta: &SnapshotMeta,
+    actor: super::registry_policy::Actor,
+) -> Result<super::registry_policy::BoundView> {
+    let view =
+        snapshot_view(meta).context("Snapshot has no physical view; restore is unavailable.")?;
+    if meta.roots.is_empty() || meta.roots.len() > 32 {
+        bail!(super::registry_policy::manual_blocked());
+    }
+    let mut scopes: Vec<(EditorHive, &str)> = Vec::new();
+    for root in &meta.roots {
+        let hive = parse_hive(&root.hive)?;
+        let path = root.path.trim_matches('\\');
+        if !actor.manual_target(hive, path) {
+            bail!(super::registry_policy::manual_blocked());
+        }
+        registry_export::check_key_path(path)?;
+        let (hive, path) = registry_import::physical_scope(hive, path);
+        for (previous_hive, previous_path) in &scopes {
+            if hive == *previous_hive
+                && (registry_import::registry_path_may_contain(previous_path, path)?
+                    || registry_import::registry_path_may_contain(path, previous_path)?)
+            {
+                bail!(crate::i18n::tr(
+                    "Корни снимка пересекаются в физическом реестре. Восстановление отменено до изменений.",
+                    "Snapshot roots overlap in the physical registry. Nothing was changed.",
+                ));
+            }
+        }
+        scopes.push((hive, path));
+    }
+    super::registry_policy::BoundView::new(actor, view)
+}
+
+pub(crate) fn restore_snapshot(
+    meta: &SnapshotMeta,
+    bound: &super::registry_policy::BoundView,
+) -> Result<(usize, usize)> {
+    restore_snapshot_with(meta, bound, &super::registry_policy::Actor::current)
+}
+
+fn restore_snapshot_with(
+    meta: &SnapshotMeta,
+    bound: &super::registry_policy::BoundView,
+    read_actor: &dyn Fn() -> Result<super::registry_policy::Actor>,
+) -> Result<(usize, usize)> {
     let Some(view) = snapshot_view(meta) else {
         bail!("Устаревший снимок не содержит представления реестра и проверяемых резервных копий.");
     };
+    bound.verify(read_actor(), view)?;
+    snapshot_restore_bound(meta, bound.actor.clone())?;
     if meta.backups.is_empty()
         || meta.backups.len() != meta.roots.len()
         || meta.backups.len() != meta.backup_hashes.len()
@@ -513,18 +560,16 @@ pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
             bail!("Резервная копия снимка изменена или неполна: {name}");
         }
         let hive = parse_hive(&root.hive)?;
-        let expected = root.path.trim_matches('\\').to_lowercase();
+        let expected = root.path.trim_matches('\\');
         let mut has_root = false;
         for key in &plan.keys {
-            let path = key.path.to_lowercase();
-            if key.hive != hive
-                || !(expected.is_empty()
-                    || path == expected
-                    || path.starts_with(&format!("{expected}\\")))
+            if !bound.actor.manual_target(key.hive, &key.path)
+                || key.hive != hive
+                || !registry_import::registry_path_contains(expected, &key.path)?
             {
                 bail!("Снимок содержит раздел вне заявленной области: {name}");
             }
-            if path == expected {
+            if registry_import::registry_path_contains(&key.path, expected)? {
                 has_root = true;
             }
         }
@@ -538,6 +583,7 @@ pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
         plans.push(plan);
     }
 
+    registry_import::validate_manual_scope_batch(&plans, bound)?;
     registry_editor::with_view(view, || -> Result<()> {
         for plan in &plans {
             for key in &plan.keys {
@@ -555,7 +601,13 @@ pub fn restore_snapshot(meta: &SnapshotMeta) -> Result<(usize, usize)> {
     let mut restored = 0;
     let mut errors = 0;
     for plan in plans {
-        match registry_import::restore_existing_at(&plan, &config::backups_dir()) {
+        match registry_import::import_bound_at(
+            &plan,
+            &config::backups_dir(),
+            false,
+            bound,
+            read_actor,
+        ) {
             Ok(_) => restored += 1,
             Err(err) => {
                 tracing::warn!(%err, path = %plan.path.display(), "failed to restore snapshot root");
@@ -843,6 +895,54 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_scope_rejects_overlapping_physical_roots() {
+        use crate::core::registry_policy::Actor;
+        let root = |hive: &str, path: &str| SnapshotRoot {
+            hive: hive.into(),
+            path: path.into(),
+            label: String::new(),
+        };
+        let mut meta = meta_with("snapshot-test", "snapshot-test.json");
+        meta.view = Some("wow64".into());
+        let first = root("HKCU", r"Software\Demo");
+        let second = root("HKCU", r"SOFTWARE\Demo\Child");
+        let alias = root("HKU", r"S-1-5-21-1-2-3-1001\software\demo");
+        let other = root("HKCU", r"Software\Demo2");
+        for conflict in [second, alias] {
+            for roots in [
+                vec![first.clone(), conflict.clone()],
+                vec![conflict, first.clone()],
+            ] {
+                meta.roots = roots;
+                assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_err());
+            }
+        }
+        meta.roots = vec![first.clone(), other];
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_ok());
+        meta.roots = vec![first, root("HKLM", r"Software\Demo")];
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_admin()).is_ok());
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_err());
+    }
+
+    #[test]
+    fn snapshot_scope_vetoes_ambiguous_unicode_roots_but_accepts_distinct_roots() {
+        use crate::core::registry_policy::Actor;
+        let root = |hive: &str, path: &str| SnapshotRoot {
+            hive: hive.into(),
+            path: path.into(),
+            label: String::new(),
+        };
+        let mut meta = meta_with("snapshot-test", "snapshot-test.json");
+        meta.view = Some("wow64".into());
+        let first = root("HKCU", r"Software\Σ");
+        let alias = root("HKU", r"S-1-5-21-1-2-3-1001\software\ς\Child");
+        meta.roots = vec![first.clone(), alias];
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_err());
+        meta.roots = vec![first, root("HKCU", r"Software\τ")];
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_ok());
+    }
+
+    #[test]
     fn validates_snapshot_file_names() {
         let valid = meta_with("snapshot-ok", "snapshot-ok.json");
         assert_eq!(snapshot_file_name(&valid).unwrap(), "snapshot-ok.json");
@@ -948,7 +1048,10 @@ mod tests {
         key.set_string("Value", "after").unwrap();
         drop(key);
 
-        let (restored, errors) = restore_snapshot(&meta).unwrap();
+        let actor = super::super::registry_policy::Actor::fixture_user();
+        let bound = snapshot_restore_bound(&meta, actor.clone()).unwrap();
+        let (restored, errors) =
+            restore_snapshot_with(&meta, &bound, &|| Ok(actor.clone())).unwrap();
         assert_eq!(restored, 1);
         assert_eq!(errors, 0);
         let key = CURRENT_USER.open(&path).unwrap();

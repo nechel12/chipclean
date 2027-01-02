@@ -234,9 +234,9 @@ fn summary(ui: &mut Ui, state: &mut RegistryState) {
                     if widgets::secondary_button(ui, "Открыть папку").clicked() {
                         open_dir(&dir);
                     }
-                    if matches!(state.clean, RegistryCleanState::Done { .. })
-                        && !state.is_undoing()
-                        && widgets::secondary_button(ui, "Отменить очистку").clicked()
+                    if let RegistryCleanState::Done { deleted, receipt, .. } = &state.clean
+                        && *deleted > 0 && !state.is_undoing()
+                        && widgets::secondary_button(ui, crate::i18n::tr("Отменить очистку", "Undo cleanup")).on_hover_text(receipt.scope_label()).clicked()
                     {
                         state.start_undo();
                     }
@@ -532,7 +532,9 @@ fn findings(ui: &mut Ui, state: &mut RegistryState) {
         .show(ui, |ui| {
             for (index, finding) in state.findings.iter().enumerate() {
                 let mut selected = finding.selected;
-                let ignore = finding_row(ui, finding, &mut selected);
+                let reason =
+                    crate::core::registry::selection_issue(state.scan_actor.as_ref(), finding);
+                let ignore = finding_row(ui, finding, &mut selected, reason);
                 if selected != finding.selected {
                     selection_changes.push((index, selected));
                 }
@@ -545,7 +547,7 @@ fn findings(ui: &mut Ui, state: &mut RegistryState) {
     for (index, selected) in selection_changes {
         if let Some(finding) = state.findings.get_mut(index)
             && !finding.ignored
-            && finding.actionable()
+            && crate::core::registry::selection_issue(state.scan_actor.as_ref(), finding).is_none()
         {
             finding.selected = selected;
         }
@@ -555,7 +557,12 @@ fn findings(ui: &mut Ui, state: &mut RegistryState) {
     }
 }
 
-fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> bool {
+fn finding_row(
+    ui: &mut Ui,
+    finding: &RegistryFinding,
+    selected: &mut bool,
+    reason: Option<&str>,
+) -> bool {
     let risk = category_risk(finding.category);
     let mut ignore_clicked = false;
     let text_color = if finding.ignored { TEXT_DIM } else { TEXT };
@@ -567,9 +574,16 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
         .inner_margin(Margin::same(11))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!finding.ignored && finding.actionable(), |ui| {
-                    let checkbox=ui.checkbox(selected, "");
-                    checkbox.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::Checkbox,!finding.ignored && finding.actionable(),*selected,&finding.key_display));
+                ui.add_enabled_ui(!finding.ignored && reason.is_none(), |ui| {
+                    let checkbox = ui.checkbox(selected, "");
+                    checkbox.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Checkbox,
+                            !finding.ignored && reason.is_none(),
+                            *selected,
+                            &finding.key_display,
+                        )
+                    });
                     // The caller commits the changed selection after the immutable loop.
                 });
                 ui.label(
@@ -593,18 +607,16 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
                         if finding.ignored {
                             widgets::badge(ui, "игнорируется", TEXT_DIM);
                         }
-                        if !finding.actionable() {
-                            widgets::badge(ui, crate::i18n::tr("только проверка", "Scan only"), WARNING);
+                        if reason.is_some() {
+                            widgets::badge(
+                                ui,
+                                crate::i18n::tr("только проверка", "Scan only"),
+                                WARNING,
+                            );
                         }
                     });
-                    if !finding.actionable() {
-                        ui.label(
-                            RichText::new(
-                                crate::i18n::tr("Удаление раздела отключено: .reg не сохраняет все права и данные.", "Whole-key deletion is disabled: .reg cannot preserve all permissions and data."),
-                            )
-                            .font(font(9.5))
-                            .color(WARNING),
-                        );
+                    if let Some(reason) = reason {
+                        ui.label(RichText::new(reason).font(font(9.5)).color(WARNING));
                     }
                     ui.label(
                         RichText::new(&finding.detail)
@@ -639,12 +651,7 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
 }
 
 fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
-    let findings: Vec<_> = state
-        .findings
-        .iter()
-        .filter(|finding| finding.cleanup_selected())
-        .cloned()
-        .collect();
+    let findings = state.confirmation_rows().to_vec();
     let finding_categories = findings
         .iter()
         .map(|finding| finding.category)
@@ -669,6 +676,10 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
+                if let Some(actor) = state.scan_actor.as_ref() {
+                    let view = crate::core::registry_editor::RegistryView::Native.concrete();
+                    modal_stat(ui, crate::i18n::tr("Область", "Scope"), &format!("{} · {}", actor.auto_hive().short(), view.label()), TEXT);
+                }
                 modal_stat(ui, "Записей", &findings.len().to_string(), TEXT);
                 ui.add_space(24.0);
                 modal_stat(ui, "Разделов", &finding_categories.to_string(), TEXT);
@@ -957,21 +968,21 @@ mod source_status_tests {
     fn new_scan_failure_is_visible_while_earlier_cleanup_remains_recoverable() {
         let mut state = RegistryState::with_ignored(Default::default());
         let backup = std::path::PathBuf::from("fixture-backup-do-not-open");
-        let digest = [0xa5; 32];
+        let receipt = crate::core::registry::UndoReceipt::fixture([0xa5; 32]);
         state.clean = RegistryCleanState::Done {
             deleted: 1,
             errors: 0,
             elapsed: Default::default(),
             cancelled: false,
             backup_dir: backup.clone(),
-            undo_digest: digest,
+            receipt: receipt.clone(),
         };
         state.scan = RegistryScanState::Failed("second-scan-incomplete-fixture".into());
         let labels = crate::ui::painted_labels(|ui| summary(ui, &mut state));
         assert!(labels.contains("second-scan-incomplete-fixture"));
         assert!(labels.contains("fixture-backup-do-not-open"));
         assert!(
-            matches!(&state.clean,RegistryCleanState::Done{backup_dir,undo_digest,..} if backup_dir==&backup && undo_digest==&digest)
+            matches!(&state.clean,RegistryCleanState::Done{backup_dir,receipt: actual,..} if backup_dir==&backup && actual==&receipt)
         );
         state.clean = RegistryCleanState::Failed("previous-cleanup-failed-fixture".into());
         let labels = crate::ui::painted_labels(|ui| status_line(ui, &state));

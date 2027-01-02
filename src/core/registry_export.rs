@@ -67,8 +67,19 @@ fn key_access(view: ExportView, write: bool) -> REG_SAM_FLAGS {
         }
 }
 
+/// Conservative Unicode ambiguity key, for rejection only. Windows exposes
+/// multiple uppercase tables and they can disagree across APIs/versions;
+/// Unicode expansion may also conflate truly distinct names (e.g. ß/SS).
+/// Never use this key to grant access, rewrite a name, or select a target.
+pub(crate) fn conservative_name(name: &str) -> String {
+    name.to_lowercase().to_uppercase()
+}
+
 pub(crate) fn check_value_name(name: &str) -> Result<()> {
-    if name.contains('\0') || name.eq_ignore_ascii_case("SymbolicLinkValue") {
+    if name.contains('\0')
+        || conservative_name(name) == "SYMBOLICLINKVALUE"
+        || name.encode_utf16().count() > 16_383
+    {
         bail!(crate::i18n::tr(
             "Недопустимое или зарезервированное имя значения реестра.",
             "Invalid or reserved registry value name."
@@ -78,13 +89,28 @@ pub(crate) fn check_value_name(name: &str) -> Result<()> {
 }
 
 fn checked_component(name: &str) -> Result<Vec<u16>> {
-    if name.is_empty() || name.contains(['\\', '\0', '\r', '\n']) || matches!(name, "." | "..") {
+    if name.is_empty()
+        || name.contains(['\\', '\0', '\r', '\n'])
+        || matches!(name, "." | "..")
+        || name.encode_utf16().count() > 255
+    {
         bail!(crate::i18n::tr(
             "Недопустимый компонент пути реестра.",
             "Invalid registry path component."
         ));
     }
     Ok(crate::win::wide(name))
+}
+
+/// Validate the complete relative path without opening any registry handle.
+/// An absent ancestor must not hide an invalid suffix until creation.
+pub(crate) fn check_key_path(path: &str) -> Result<()> {
+    if !path.is_empty() {
+        for component in path.split('\\') {
+            checked_component(component)?;
+        }
+    }
+    Ok(())
 }
 
 /// A registry link has the reserved SymbolicLinkValue value. Query only its
@@ -189,6 +215,20 @@ pub(crate) fn open_checked(
     write: bool,
     create: bool,
 ) -> Result<Option<Key>> {
+    open_checked_before_create(root, path, view, write, create, &|| Ok(()))
+}
+
+/// A single .reg path can create several ancestor keys. Each individual
+/// create, not just the first path in a batch, must still be authorized.
+pub(crate) fn open_checked_before_create(
+    root: &Key,
+    path: &str,
+    view: ExportView,
+    write: bool,
+    create: bool,
+    recheck: &dyn Fn() -> Result<()>,
+) -> Result<Option<Key>> {
+    check_key_path(path)?;
     if path.is_empty() {
         return open_component(root, "", view, write);
     }
@@ -200,7 +240,10 @@ pub(crate) fn open_checked(
         let write_here = write && (create || parts.peek().is_none());
         let next = match open_component(parent, part, view, write_here)? {
             Some(key) => key,
-            None if create => create_component(parent, part, view, write_here, false)?,
+            None if create => {
+                recheck()?;
+                create_component(parent, part, view, write_here, false)?
+            }
             None => return Ok(None),
         };
         current = Some(next);
@@ -612,6 +655,8 @@ mod tests {
         assert!(ensure_writable_hive(EditorHive::Hkcc).is_err());
         assert!(ensure_writable_hive(EditorHive::Hkcu).is_ok());
         assert!(check_value_name("sYmBoLiClInKvAlUe").is_err());
+        assert!(check_value_name("ſymbolicLinkValue").is_err());
+        assert!(check_value_name("Σ").is_ok());
         assert!(checked_component("x\\y").is_err());
         assert!(checked_component("x\0y").is_err());
     }
