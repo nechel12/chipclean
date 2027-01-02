@@ -494,8 +494,8 @@ pub(crate) fn snapshot_restore_bound(
         let (hive, path) = registry_import::physical_scope(hive, path);
         for (previous_hive, previous_path) in &scopes {
             if hive == *previous_hive
-                && (registry_import::registry_path_contains(previous_path, path)?
-                    || registry_import::registry_path_contains(path, previous_path)?)
+                && (registry_import::registry_path_may_contain(previous_path, path)?
+                    || registry_import::registry_path_may_contain(path, previous_path)?)
             {
                 bail!(crate::i18n::tr(
                     "Корни снимка пересекаются в физическом реестре. Восстановление отменено до изменений.",
@@ -922,6 +922,24 @@ mod tests {
         meta.roots = vec![first, root("HKLM", r"Software\Demo")];
         assert!(snapshot_restore_bound(&meta, Actor::fixture_admin()).is_ok());
         assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_err());
+    }
+
+    #[test]
+    fn snapshot_scope_vetoes_ambiguous_unicode_roots_but_accepts_distinct_roots() {
+        use crate::core::registry_policy::Actor;
+        let root = |hive: &str, path: &str| SnapshotRoot {
+            hive: hive.into(),
+            path: path.into(),
+            label: String::new(),
+        };
+        let mut meta = meta_with("snapshot-test", "snapshot-test.json");
+        meta.view = Some("wow64".into());
+        let first = root("HKCU", r"Software\Σ");
+        let alias = root("HKU", r"S-1-5-21-1-2-3-1001\software\ς\Child");
+        meta.roots = vec![first.clone(), alias];
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_err());
+        meta.roots = vec![first, root("HKCU", r"Software\τ")];
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_ok());
     }
 
     #[test]

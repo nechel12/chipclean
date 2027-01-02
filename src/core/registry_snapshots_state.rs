@@ -223,6 +223,12 @@ impl SnapshotState {
         }
     }
 
+    pub fn cancel_comparison_for_close(&mut self) {
+        if self.busy == Some(Busy::Compare) {
+            self.cancel();
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.busy.is_some()
     }
@@ -527,5 +533,41 @@ mod tests {
                 .as_ref()
                 .is_some_and(|message| message.is_error)
         );
+    }
+}
+
+#[cfg(test)]
+mod close_guard_tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+    #[test]
+    fn close_cancels_snapshot_comparison_but_not_creation_or_restore() {
+        for kind in [Busy::Compare, Busy::Create, Busy::Restore] {
+            let mut s = SnapshotState::new();
+            let (go, wait) = mpsc::channel();
+            let (ack, result) = mpsc::channel();
+            s.busy = Some(kind);
+            s.job = Some(Job::spawn("test-snapshot-close", move |cancel, tx| {
+                wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                let event = match kind {
+                    Busy::Compare => Event::Compared(Err("compare fixture".into())),
+                    Busy::Create => Event::Created(Err("write fixture".into())),
+                    Busy::Restore => Event::Restored(Err("restore fixture".into())),
+                };
+                tx.send(event).unwrap();
+                ack.send(cancel.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap();
+            }));
+            s.cancel_comparison_for_close();
+            assert!(s.is_busy() && s.job.is_some());
+            go.send(()).unwrap();
+            assert_eq!(
+                result.recv_timeout(Duration::from_secs(5)).unwrap(),
+                kind == Busy::Compare
+            );
+            s.poll();
+            assert!(!s.is_busy() && s.job.is_none());
+            assert!(s.message.as_ref().is_some_and(|m| m.is_error));
+        }
     }
 }

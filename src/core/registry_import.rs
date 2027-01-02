@@ -211,8 +211,8 @@ pub(crate) fn physical_scope(hive: EditorHive, path: &str) -> (EditorHive, &str)
     }
 }
 
-/// Registry names are case-insensitive, not linguistic. Use the OS ordinal
-/// uppercase table rather than Rust's Unicode lowercase expansions.
+/// Use the OS ordinal comparison for strict path authorization; a separate
+/// conservative Unicode key below is only a veto for ambiguous duplicates.
 fn ordinal_compare(left: &[u16], right: &[u16]) -> Result<std::cmp::Ordering> {
     use std::cmp::Ordering;
     use windows::Win32::Globalization::{
@@ -229,7 +229,19 @@ fn ordinal_compare(left: &[u16], right: &[u16]) -> Result<std::cmp::Ordering> {
     }
 }
 
-pub(crate) fn registry_path_contains(parent: &str, path: &str) -> Result<bool> {
+fn ordinal_equal(left: &str, right: &str) -> Result<bool> {
+    Ok(ordinal_compare(
+        &left.encode_utf16().collect::<Vec<_>>(),
+        &right.encode_utf16().collect::<Vec<_>>(),
+    )?
+    .is_eq())
+}
+
+fn path_contains_by(
+    parent: &str,
+    path: &str,
+    equal: impl Fn(&str, &str) -> Result<bool>,
+) -> Result<bool> {
     if parent.is_empty() {
         return Ok(true);
     }
@@ -238,16 +250,29 @@ pub(crate) fn registry_path_contains(parent: &str, path: &str) -> Result<bool> {
         let Some(child) = child_parts.next() else {
             return Ok(false);
         };
-        if !ordinal_compare(
-            &piece.encode_utf16().collect::<Vec<_>>(),
-            &child.encode_utf16().collect::<Vec<_>>(),
-        )?
-        .is_eq()
-        {
+        if !equal(piece, child)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub(crate) fn registry_path_contains(parent: &str, path: &str) -> Result<bool> {
+    path_contains_by(parent, path, ordinal_equal)
+}
+
+/// A possibly overlapping path must be rejected, even when the ordinal
+/// table disagrees with a conservative Unicode mapping. This predicate is
+/// NOT for authorizing a contained target. It is not a sorting comparator.
+pub(crate) fn registry_path_may_contain(parent: &str, path: &str) -> Result<bool> {
+    use crate::core::registry_export::conservative_name;
+    path_contains_by(parent, path, |left, right| {
+        if conservative_name(left) == conservative_name(right) {
+            Ok(true)
+        } else {
+            ordinal_equal(left, right)
+        }
+    })
 }
 
 fn duplicate_target_notice() -> &'static str {
@@ -255,6 +280,36 @@ fn duplicate_target_notice() -> &'static str {
         "Повторяется одно физическое значение или раздел реестра в нескольких копиях. Импорт отменён до изменений.",
         "A physical registry value is repeated, or several backups address the same key. Nothing was changed.",
     )
+}
+
+type ScopeKey<'a> = (&'static str, Vec<u16>, String, usize, &'a ImportKey);
+
+fn reject_group_duplicates(
+    group: &[ScopeKey<'_>],
+    compare: &impl Fn(&[u16], &[u16]) -> std::cmp::Ordering,
+) -> Result<()> {
+    use crate::core::registry_export::conservative_name;
+    // Independent backup files may describe the same physical key at
+    // different points in time, so reject their shared key outright.
+    if group.iter().any(|entry| entry.3 != group[0].3) {
+        bail!(duplicate_target_notice());
+    }
+    let mut names = Vec::<Vec<u16>>::new();
+    let mut conservative = std::collections::BTreeSet::new();
+    for value in group.iter().flat_map(|entry| &entry.4.values) {
+        if !conservative.insert(conservative_name(&value.name)) {
+            bail!(duplicate_target_notice());
+        }
+        names.push(value.name.encode_utf16().collect());
+    }
+    names.sort_unstable_by(|a, b| compare(a, b));
+    if names
+        .windows(2)
+        .any(|pair| compare(&pair[0], &pair[1]).is_eq())
+    {
+        bail!(duplicate_target_notice());
+    }
+    Ok(())
 }
 
 /// Validate all paths and targets, including the last file of a multi-root
@@ -265,8 +320,8 @@ pub(crate) fn validate_manual_scope_batch(
     plans: &[ImportPreview],
     bound: &BoundView,
 ) -> Result<()> {
-    use crate::core::registry_export::{check_key_path, check_value_name};
-    let mut keys = Vec::new();
+    use crate::core::registry_export::{check_key_path, check_value_name, conservative_name};
+    let mut keys: Vec<ScopeKey<'_>> = Vec::new();
     if plans.is_empty() {
         bail!(registry_policy::manual_blocked());
     }
@@ -286,6 +341,7 @@ pub(crate) fn validate_manual_scope_batch(
             keys.push((
                 hive.short(),
                 path.encode_utf16().collect::<Vec<_>>(),
+                conservative_name(path),
                 index,
                 key,
             ));
@@ -307,24 +363,16 @@ pub(crate) fn validate_manual_scope_batch(
     }
 
     for group in keys.chunk_by(|a, b| a.0 == b.0 && compare(&a.1, &b.1).is_eq()) {
-        // Several header blocks in a single .reg are allowed only if their
-        // physical value names do not overlap. Multiple backup files are
-        // independent captures, so reject their shared key outright.
-        if group.iter().any(|entry| entry.2 != group[0].2) {
-            bail!(duplicate_target_notice());
-        }
-        let mut names: Vec<Vec<u16>> = group
-            .iter()
-            .flat_map(|entry| &entry.3.values)
-            .map(|value| value.name.encode_utf16().collect())
-            .collect();
-        names.sort_unstable_by(|a, b| compare(a, b));
-        if names
-            .windows(2)
-            .any(|pair| compare(&pair[0], &pair[1]).is_eq())
-        {
-            bail!(duplicate_target_notice());
-        }
+        reject_group_duplicates(group, &compare)?;
+    }
+
+    // A second independent *total* ordering catches conservative Unicode
+    // collisions without OR-ing equivalences inside a sort comparator.
+    // Test both value comparators inside each key group: the two name
+    // mappings need not agree on either the key path or the value name.
+    keys.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.2.cmp(&b.2)));
+    for group in keys.chunk_by(|a, b| a.0 == b.0 && a.2 == b.2) {
+        reject_group_duplicates(group, &compare)?;
     }
     if failed.get() {
         bail!("Registry name comparison failed.");
@@ -1169,6 +1217,52 @@ mod tests {
                 .to_string(),
             duplicate_target_notice()
         );
+    }
+
+    #[test]
+    fn ambiguous_unicode_names_are_rejected_without_retargeting_distinct_names() {
+        let plan = |file: &str, body: &str| {
+            let raw = format!("Windows Registry Editor Version 5.00\r\n{body}");
+            parse_preview(Path::new(file), raw.as_bytes(), false, RegistryView::Wow64).unwrap()
+        };
+        let original = plan("one.reg", "[HKCU\\Software\\Σ]\r\n\"Straße\"=\"one\"\r\n");
+        let other_case = plan(
+            "two.reg",
+            "[HKU\\S-1-5-21-1-2-3-1001\\software\\ς]\r\n\"DIFFERENT\"=\"two\"\r\n",
+        );
+        let distinct = plan(
+            "three.reg",
+            "[HKCU\\Software\\τ]\r\n\"STRASSE\"=\"three\"\r\n",
+        );
+        let bound = manual_bound(&original, Actor::fixture_user()).unwrap();
+        assert_eq!(
+            validate_manual_scope_batch(&[original.clone(), other_case], &bound)
+                .unwrap_err()
+                .to_string(),
+            duplicate_target_notice()
+        );
+        assert!(validate_manual_scope_batch(&[original.clone(), distinct], &bound).is_ok());
+
+        let ambiguous_values = plan(
+            "ambiguous.reg",
+            "[HKCU\\Software\\Σ]\r\n\"Straße\"=\"one\"\r\n\"STRASSE\"=\"two\"\r\n",
+        );
+        assert_eq!(
+            manual_bound(&ambiguous_values, Actor::fixture_user())
+                .unwrap_err()
+                .to_string(),
+            duplicate_target_notice()
+        );
+        let distinct_values = plan(
+            "distinct.reg",
+            "[HKCU\\Software\\Σ]\r\n\"Σ\"=\"one\"\r\n\"τ\"=\"two\"\r\n",
+        );
+        assert!(manual_bound(&distinct_values, Actor::fixture_user()).is_ok());
+        // Unicode equivalence is deliberately a veto only. An ordinary
+        // sibling prefix must not become an authorized descendant.
+        assert!(!registry_path_contains(r"Software\Demo", r"Software\Demo2").unwrap());
+        assert!(registry_path_may_contain(r"Software\Σ", r"software\ς\Child").unwrap());
+        assert!(!registry_path_may_contain(r"Software\Σ", r"software\τ\Child").unwrap());
     }
 
     #[test]

@@ -396,13 +396,22 @@ impl CleanupPlan {
 }
 
 /// A digest alone proves the bytes, not who consented to their inverse.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UndoReceipt {
     authority: BoundView,
     digest: crate::core::hash::Sha256Digest,
 }
 
 impl UndoReceipt {
+    #[cfg(test)]
+    pub(crate) fn fixture(digest: crate::core::hash::Sha256Digest) -> Self {
+        Self {
+            authority: BoundView::new(Actor::fixture_user(), RegistryView::Native.concrete())
+                .unwrap(),
+            digest,
+        }
+    }
+
     pub(crate) fn verify_current(&self) -> Result<()> {
         self.authority
             .verify(Actor::current(), RegistryView::Native.concrete())

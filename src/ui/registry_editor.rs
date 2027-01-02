@@ -414,8 +414,8 @@ fn values_card(ui: &mut Ui, state: &mut EditorState, height: f32) {
                 }
                 if small_button(
                     ui,
-                    crate::i18n::tr("Удалить раздел", "Delete key"),
-                    ph::TRASH,
+                    crate::i18n::tr("Сведения о разделе", "Key details"),
+                    ph::INFO,
                     !state.selected.is_empty(),
                 )
                 .clicked()

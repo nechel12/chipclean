@@ -67,9 +67,17 @@ fn key_access(view: ExportView, write: bool) -> REG_SAM_FLAGS {
         }
 }
 
+/// Conservative Unicode ambiguity key, for rejection only. Windows exposes
+/// multiple uppercase tables and they can disagree across APIs/versions;
+/// Unicode expansion may also conflate truly distinct names (e.g. ß/SS).
+/// Never use this key to grant access, rewrite a name, or select a target.
+pub(crate) fn conservative_name(name: &str) -> String {
+    name.to_lowercase().to_uppercase()
+}
+
 pub(crate) fn check_value_name(name: &str) -> Result<()> {
     if name.contains('\0')
-        || name.eq_ignore_ascii_case("SymbolicLinkValue")
+        || conservative_name(name) == "SYMBOLICLINKVALUE"
         || name.encode_utf16().count() > 16_383
     {
         bail!(crate::i18n::tr(
@@ -647,6 +655,8 @@ mod tests {
         assert!(ensure_writable_hive(EditorHive::Hkcc).is_err());
         assert!(ensure_writable_hive(EditorHive::Hkcu).is_ok());
         assert!(check_value_name("sYmBoLiClInKvAlUe").is_err());
+        assert!(check_value_name("ſymbolicLinkValue").is_err());
+        assert!(check_value_name("Σ").is_ok());
         assert!(checked_component("x\\y").is_err());
         assert!(checked_component("x\0y").is_err());
     }

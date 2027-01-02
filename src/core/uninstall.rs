@@ -1,3 +1,6 @@
+use crate::win::launch_path::{
+    local_drive_root, normalized_image, verify_local_executable, verify_local_object,
+};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -164,7 +167,14 @@ fn program_from_values(
         .map(|path| path.trim().trim_matches('"').trim().to_owned())
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let product_code = get_string("ProductCode").filter(|s| !s.trim().is_empty());
+    // A missing value is optional. A present value is evidence and cannot
+    // be silently substituted for the physical registration or ignored when
+    // malformed. Require literal REG_SZ rather than expandable data.
+    let product_code = match value("ProductCode") {
+        None => Some(None),
+        Some(raw) if raw.ty() == Type::String => get_string("ProductCode").map(Some),
+        Some(_) => None,
+    };
     let uninstall = get_string("UninstallString").filter(|s| !s.trim().is_empty());
     let quiet_uninstall = get_string("QuietUninstallString").filter(|s| !s.trim().is_empty());
     // Protected/eligibility markers that exist but are malformed are not an
@@ -175,12 +185,15 @@ fn program_from_values(
         .iter()
         .all(|name| valid_marker(name))
     {
-        build_program_command(
-            get_u32("WindowsInstaller") == Some(1),
-            product_code.as_deref(),
-            uninstall.as_deref(),
-            quiet_uninstall.as_deref(),
-        )
+        product_code.and_then(|product_code| {
+            build_program_command(
+                subkey_name,
+                one("WindowsInstaller"),
+                product_code.as_deref(),
+                uninstall.as_deref(),
+                quiet_uninstall.as_deref(),
+            )
+        })
     } else {
         None
     };
@@ -188,7 +201,11 @@ fn program_from_values(
         Some((command, display, quiet)) => (Some(command), display, quiet),
         None => (
             None,
-            "Штатный деинсталлятор не найден или не подтверждён".into(),
+            crate::i18n::tr(
+                "Штатный деинсталлятор не найден или не подтверждён",
+                "Registered uninstaller unavailable or unverified",
+            )
+            .into(),
             false,
         ),
     };
@@ -277,107 +294,6 @@ fn verify_registration(entry: &ProgramEntry) -> Result<()> {
     verify_registration_with(entry, read_registered_program)
 }
 
-/// No registry-derived install path may cause an elevated probe of an arbitrary
-/// device or remote share. Only ordinary local drive-letter paths are accepted.
-fn local_drive_root(path: &Path) -> Result<PathBuf> {
-    use std::path::{Component, Prefix};
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        bail!(
-            "{}",
-            crate::i18n::tr(
-                "Указан не локальный абсолютный путь",
-                "The path is not a local absolute path"
-            )
-        )
-    };
-    if !matches!(prefix.kind(), Prefix::Disk(_))
-        || !matches!(components.next(), Some(Component::RootDir))
-    {
-        bail!(
-            "{}",
-            crate::i18n::tr(
-                "Указан не локальный абсолютный путь",
-                "The path is not a local absolute path"
-            )
-        );
-    }
-    for component in components {
-        let Component::Normal(name) = component else {
-            bail!(
-                "{}",
-                crate::i18n::tr(
-                    "Указан некорректный путь установки",
-                    "Invalid installation path"
-                )
-            );
-        };
-        let base = name
-            .to_string_lossy()
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .trim_end()
-            .to_ascii_uppercase();
-        if matches!(
-            base.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || ["COM", "LPT"].iter().any(|prefix| {
-            base.strip_prefix(prefix).is_some_and(|suffix| {
-                matches!(
-                    suffix,
-                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                )
-            })
-        }) {
-            bail!(
-                "{}",
-                crate::i18n::tr(
-                    "Указано зарезервированное имя Windows",
-                    "Reserved Windows device name"
-                )
-            );
-        }
-    }
-    let prefixes = crate::core::path_guard::checked_prefixes(path)?;
-    if prefixes.len() < 2 {
-        bail!(
-            "{}",
-            crate::i18n::tr(
-                "Не указана папка установки",
-                "No installation folder specified"
-            )
-        );
-    }
-    prefixes
-        .into_iter()
-        .next()
-        .context(crate::i18n::tr("Не указан диск", "No drive specified"))
-}
-
-fn verify_local_object(path: &Path) -> Result<crate::core::path_guard::GuardedPath> {
-    let root = local_drive_root(path)?;
-    let root = crate::win::wide_os(root.as_os_str());
-    // DRIVE_REMOVABLE=2, DRIVE_FIXED=3, DRIVE_CDROM=5. Reject network,
-    // unknown and device paths *before* opening any registry-derived path.
-    if !matches!(
-        unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(root.as_ptr())) },
-        2 | 3 | 5
-    ) {
-        bail!(
-            "{}",
-            crate::i18n::tr(
-                "Сетевой или неподдерживаемый путь недоступен",
-                "Network or unsupported path is unavailable"
-            )
-        );
-    }
-    crate::core::path_guard::GuardedPath::pin(path).context(crate::i18n::tr(
-        "Объект не существует, недоступен или содержит перенаправление",
-        "Object missing, inaccessible or redirected",
-    ))
-}
-
 fn verify_install_directory(path: &Path) -> Result<crate::core::path_guard::GuardedPath> {
     let guard = verify_local_object(path)?;
     if !guard.metadata()?.is_dir() {
@@ -386,24 +302,6 @@ fn verify_install_directory(path: &Path) -> Result<crate::core::path_guard::Guar
             crate::i18n::tr(
                 "Указанный путь не является папкой",
                 "The path is not a folder"
-            )
-        );
-    }
-    Ok(guard)
-}
-
-fn verify_local_executable(path: &Path) -> Result<crate::core::path_guard::GuardedPath> {
-    let guard = verify_local_object(path)?;
-    if !guard.metadata()?.is_file()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        bail!(
-            "{}",
-            crate::i18n::tr(
-                "Требуется существующий локальный .exe",
-                "An existing local .exe is required"
             )
         );
     }
@@ -539,11 +437,7 @@ fn prepare_verified_uninstall(entry: &ProgramEntry) -> Result<PreparedUninstall>
         .command
         .as_ref()
         .context("Штатный деинсталлятор не найден")?;
-    let (application, command_line) = prepare_launch(command)?;
-    let guard = verify_local_executable(&application).context(crate::i18n::tr(
-        "Не удалось проверить локальный деинсталлятор; используйте штатные настройки Windows",
-        "Cannot verify a local uninstaller; use Windows Settings",
-    ))?;
+    let (guard, application, command_line) = open_reviewed_command(command)?;
     let stamp = guard.stamp()?;
     Ok(PreparedUninstall {
         entry: entry.clone(),
@@ -571,7 +465,15 @@ fn verify_prepared_executable(
     prepared: &PreparedUninstall,
 ) -> Result<crate::core::path_guard::GuardedPath> {
     let stamp = prepared.stamp.context("Файл деинсталлятора не проверен")?;
-    let guard = verify_local_executable(&prepared.application)?;
+    let command = prepared
+        .entry
+        .command
+        .as_ref()
+        .context("Uninstaller registration is missing")?;
+    let (guard, application, command_line) = open_reviewed_command(command)?;
+    if application != prepared.application || command_line != prepared.command_line {
+        bail!("{}", unsupported_command());
+    }
     if guard.stamp()? != stamp {
         bail!(
             "{}",
@@ -629,40 +531,151 @@ fn valid_product_code(code: &str) -> bool {
             })
 }
 
-fn resolve_executable(executable: &str) -> Result<PathBuf> {
-    let path = Path::new(executable);
-    let extension = path
-        .extension()
-        .and_then(|part| part.to_str())
-        .unwrap_or("");
-    if !extension.eq_ignore_ascii_case("exe") {
-        bail!(
-            "Запуск скриптов и других типов деинсталляторов из ChipClean отключён; используйте настройки Windows."
-        );
-    }
-    if path.is_absolute() {
-        local_drive_root(path)?;
-        return Ok(path.to_path_buf());
-    }
-    // Only known system executables can be resolved without an absolute path.
-    if executable.eq_ignore_ascii_case("msiexec.exe")
-        || executable.eq_ignore_ascii_case("rundll32.exe")
-    {
-        let system =
-            crate::win::paths::windows_dir().context("не найден системный каталог Windows")?;
-        return Ok(system.join("System32").join(executable));
-    }
-    bail!("Путь к деинсталлятору должен быть абсолютным.");
+fn prohibited_host(path: &Path) -> bool {
+    let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+        return true;
+    };
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "cmd"
+            | "powershell"
+            | "powershell_ise"
+            | "pwsh"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+            | "rundll32"
+            | "regsvr32"
+            | "msiexec"
+            | "wsl"
+            | "bash"
+            | "sh"
+            | "reg"
+            | "sc"
+            | "schtasks"
+            | "wmic"
+            | "control"
+            | "explorer"
+            | "conhost"
+            | "dotnet"
+            | "msbuild"
+            | "installutil"
+            | "regasm"
+            | "regsvcs"
+            | "msdt"
+            | "cmstp"
+            | "forfiles"
+            | "pcalua"
+            | "hh"
+            | "node"
+            | "nodejs"
+            | "java"
+            | "javaw"
+            | "py"
+            | "pyw"
+            | "python"
+            | "pythonw"
+            | "perl"
+            | "ruby"
+    ) || name.strip_prefix("python").is_some_and(|version| {
+        !version.is_empty()
+            && version
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'w'))
+    })
 }
 
-fn prepare_launch(command: &ProgramCommand) -> Result<(PathBuf, String)> {
+fn unsupported_command() -> &'static str {
+    crate::i18n::tr(
+        "Эта команда не является отдельным деинсталлятором. Используйте раздел «Приложения» в параметрах Windows.",
+        "This command is not a standalone uninstaller. Use Apps in Windows Settings.",
+    )
+}
+
+fn resolve_executable(executable: &str) -> Result<PathBuf> {
+    let path = Path::new(executable);
+    local_drive_root(path)?;
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        || prohibited_host(path)
+    {
+        bail!("{}", unsupported_command());
+    }
+    Ok(path.to_owned())
+}
+
+fn verify_vendor_location(
+    held: &crate::core::path_guard::GuardedPath,
+    windows_directory: &Path,
+) -> Result<()> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+    };
+    // Ordinary product registrations must not delegate to a Windows component.
+    // Check ancestry by identity, not a path string, and refuse a file with
+    // other names rather than assuming an alias denotes a standalone vendor EXE.
+    let system = verify_install_directory(windows_directory)?;
+    let mut info = FILE_STANDARD_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            held.handle(),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    }?;
+    if info.NumberOfLinks != 1 || held.within_root(system.identity()?)? {
+        bail!("{}", unsupported_command());
+    }
+    Ok(())
+}
+
+fn open_reviewed_command(
+    command: &ProgramCommand,
+) -> Result<(crate::core::path_guard::GuardedPath, PathBuf, String)> {
+    let (requested, args) = launch_parts(command)?;
+    // The preview and execution both use the fully resolved spelling. The
+    // immutable file/ancestor handles stay live across registration recheck
+    // and CreateProcessWithTokenW.
+    let requested_guard = verify_local_executable(&requested).context(crate::i18n::tr(
+        "Не удалось проверить локальный деинсталлятор; используйте штатные настройки Windows",
+        "Cannot verify a local uninstaller; use Windows Settings",
+    ))?;
+    let actual = normalized_image(&requested_guard)?;
+    let allowed = match command {
+        ProgramCommand::Msi { .. } => actual
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("msiexec.exe")),
+        ProgramCommand::Command { .. } => !prohibited_host(&actual),
+    };
+    if !allowed {
+        bail!("{}", unsupported_command());
+    }
+    if matches!(command, ProgramCommand::Command { .. }) {
+        let windows = crate::win::paths::windows_dir().context("Windows directory unavailable")?;
+        verify_vendor_location(&requested_guard, &windows)?;
+    }
+    let guard = verify_local_executable(&actual)?;
+    if guard.identity()? != requested_guard.identity()? {
+        bail!("{}", unsupported_command());
+    }
+    let command_line = executable_line(&actual, &args);
+    Ok((guard, actual, command_line))
+}
+
+fn launch_parts(command: &ProgramCommand) -> Result<(PathBuf, Vec<String>)> {
     let (application, arguments) = match command {
         ProgramCommand::Msi { product_code } => {
             if !valid_product_code(product_code) {
                 bail!("Неверный код продукта MSI.");
             }
             (
-                resolve_executable("msiexec.exe")?,
+                crate::win::paths::windows_dir()
+                    .context("Windows system directory is unavailable")?
+                    .join("System32")
+                    .join("msiexec.exe"),
                 vec!["/X".to_owned(), product_code.clone()],
             )
         }
@@ -671,8 +684,7 @@ fn prepare_launch(command: &ProgramCommand) -> Result<(PathBuf, String)> {
             arguments,
         } => (resolve_executable(executable)?, arguments.clone()),
     };
-    let command_line = executable_line(&application, &arguments);
-    Ok((application, command_line))
+    Ok((application, arguments))
 }
 
 fn executable_line(application: &Path, arguments: &[String]) -> String {
@@ -685,6 +697,7 @@ fn executable_line(application: &Path, arguments: &[String]) -> String {
 }
 
 fn build_program_command(
+    subkey_name: &str,
     windows_installer: bool,
     product_code: Option<&str>,
     uninstall: Option<&str>,
@@ -701,13 +714,19 @@ fn build_program_command(
     let expanded = expand_env(command);
     let (executable, arguments) = split_command_line(&expanded).ok()?;
     if is_msi_executable(&executable, crate::win::paths::windows_dir().as_deref()) {
-        let code = extract_msi_product_code(&arguments)?;
-        if windows_installer
-            && let Some(expected) = product_code
-            && (!valid_product_code(expected) || !expected.eq_ignore_ascii_case(&code))
+        let requested_code = extract_msi_product_code(&arguments)?;
+        // Windows Installer's ARP subkey itself is identified by its product
+        // code. Never remove the product named in a different command, even
+        // when there is no optional ProductCode value to corroborate it.
+        if !valid_product_code(subkey_name)
+            || !requested_code.eq_ignore_ascii_case(subkey_name)
+            || product_code.is_some_and(|value| {
+                !valid_product_code(value) || !value.eq_ignore_ascii_case(subkey_name)
+            })
         {
             return None;
         }
+        let code = subkey_name.to_ascii_uppercase();
         return Some((
             ProgramCommand::Msi {
                 product_code: code.clone(),
@@ -716,13 +735,19 @@ fn build_program_command(
             false,
         ));
     }
+    // A record explicitly marked as MSI cannot bypass the fixed, verified
+    // MSI route by supplying a generic command instead.
+    if windows_installer {
+        return None;
+    }
     parse_command(command).map(|(command, display)| (command, display, quiet))
 }
 
 fn parse_command(command: &str) -> Option<(ProgramCommand, String)> {
     let expanded = expand_env(command);
     let (executable, arguments) = split_command_line(&expanded).ok()?;
-    let display = executable_line(Path::new(&executable), &arguments);
+    let application = resolve_executable(&executable).ok()?;
+    let display = executable_line(&application, &arguments);
 
     Some((
         ProgramCommand::Command {
@@ -734,6 +759,9 @@ fn parse_command(command: &str) -> Option<(ProgramCommand, String)> {
 }
 
 fn split_command_line(command: &str) -> Result<(String, Vec<String>)> {
+    if command.is_empty() || command.chars().any(char::is_control) {
+        bail!("Invalid uninstall command");
+    }
     let wide: Vec<u16> = command.encode_utf16().chain(std::iter::once(0)).collect();
     let mut argc = 0_i32;
     let argv = unsafe { CommandLineToArgvW(PCWSTR(wide.as_ptr()), &mut argc) };
@@ -749,7 +777,9 @@ fn split_command_line(command: &str) -> Result<(String, Vec<String>)> {
         let mut args = Vec::with_capacity(argc as usize);
         for index in 0..argc as usize {
             let argument = unsafe { *argv.add(index) };
-            args.push(unsafe { argument.to_string() }.unwrap_or_default());
+            args.push(
+                unsafe { argument.to_string() }.context("Invalid uninstall command encoding")?,
+            );
         }
 
         let executable = args.remove(0);
@@ -903,8 +933,9 @@ mod tests {
             executable: r"C:\Program Files\App\uninstall.exe".to_owned(),
             arguments: vec!["/S".to_owned()],
         };
+        let (path, args) = launch_parts(&command).unwrap();
         assert_eq!(
-            prepare_launch(&command).unwrap().1,
+            executable_line(&path, &args),
             r#""C:\Program Files\App\uninstall.exe" /S"#
         );
     }
@@ -918,8 +949,52 @@ mod tests {
     }
 
     #[test]
+    fn known_hosts_do_not_become_vendor_uninstallers() {
+        for name in [
+            "cmd",
+            "PwSh",
+            "PowerShell",
+            "powershell_ise",
+            "mshta",
+            "wscript",
+            "cscript",
+            "rundll32",
+            "regsvr32",
+            "msiexec",
+            "dotnet",
+            "python3.13",
+            "explorer",
+        ] {
+            let path = format!(r"C:\Tools\{name}.exe");
+            assert!(resolve_executable(&path).is_err(), "{name}");
+            assert!(
+                build_program_command(
+                    "Fixture",
+                    false,
+                    None,
+                    Some(&format!("{path} /ignored")),
+                    None
+                )
+                .is_none()
+            );
+        }
+        let code = "{11111111-2222-3333-4444-555555555555}";
+        assert!(
+            build_program_command(
+                code,
+                false,
+                None,
+                Some(&format!("msiexec.exe /X {code} CUSTOM=1")),
+                None
+            )
+            .is_none()
+        );
+        assert!(resolve_executable(r"C:\Vendor\uninstaller.exe").is_ok());
+    }
+    #[test]
     fn builds_msi_uninstall_command() {
         let (command, display, quiet) = build_program_command(
+            "{11111111-2222-3333-4444-555555555555}",
             true,
             Some("{11111111-2222-3333-4444-555555555555}"),
             Some(r#"MsiExec.exe /I{11111111-2222-3333-4444-555555555555}"#),
@@ -935,6 +1010,7 @@ mod tests {
     #[test]
     fn builds_msi_from_uninstall_string_without_flag() {
         let (command, display, quiet) = build_program_command(
+            "{11111111-2222-3333-4444-555555555555}",
             false,
             None,
             Some(r"MsiExec.exe /I{11111111-2222-3333-4444-555555555555}"),
@@ -968,10 +1044,10 @@ mod tests {
         assert!(extract_msi_product_code(&["/I{ABC}".into()]).is_none());
         assert!(extract_msi_product_code(&["/install".into(), code.into()]).is_none());
         assert!(extract_msi_product_code(&[format!("/I{code}"), format!("/X{code}")]).is_none());
-        assert!(build_program_command(true, Some(code), None, None).is_none());
+        assert!(build_program_command(code, true, Some(code), None, None).is_none());
         let ordinary = format!(r"C:\Tools\remove.exe /info msiexec /I{code}");
         assert!(matches!(
-            build_program_command(false, None, Some(&ordinary), None)
+            build_program_command("Fixture", false, None, Some(&ordinary), None)
                 .unwrap()
                 .0,
             ProgramCommand::Command { .. }
@@ -979,6 +1055,7 @@ mod tests {
         let other = "{00000000-0000-0000-0000-000000000000}";
         assert!(
             build_program_command(
+                code,
                 true,
                 Some(other),
                 Some(&format!("msiexec.exe /I{code}")),
@@ -988,6 +1065,96 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exact_physical_msi_registration_is_required_even_without_product_code() {
+        let registered = "{A1101111-2222-3333-4444-555555555555}";
+        let lower = registered.to_ascii_lowercase();
+        let other = "{B2201111-2222-3333-4444-555555555555}";
+        let record = |subkey: &str, requested: &str, optional: Option<Value>, msi_marker: bool| {
+            let mut values = vec![
+                ("DisplayName".into(), Value::from("Product A")),
+                (
+                    "UninstallString".into(),
+                    Value::from(format!("msiexec.exe /I{requested}").as_str()),
+                ),
+            ];
+            if let Some(value) = optional {
+                values.push(("ProductCode".into(), value));
+            }
+            if msi_marker {
+                values.push(("WindowsInstaller".into(), Value::from(1_u32)));
+            }
+            program_from_values(ProgramSource::LocalMachine32, subkey, &values)
+                .unwrap()
+                .unwrap()
+        };
+        let expected = Some(ProgramCommand::Msi {
+            product_code: registered.into(),
+        });
+        for marker in [true, false] {
+            let matching = record(&lower, registered, None, marker);
+            assert_eq!(matching.command, expected);
+            assert_eq!(matching.registration.as_ref().unwrap().subkey_name, lower);
+            assert_eq!(
+                record(
+                    registered,
+                    &lower,
+                    Some(Value::from(lower.as_str())),
+                    marker
+                )
+                .command,
+                expected
+            );
+            assert!(record(registered, other, None, marker).command.is_none());
+            assert!(
+                record(registered, other, Some(Value::from(other)), marker)
+                    .command
+                    .is_none()
+            );
+            assert!(
+                record(registered, registered, Some(Value::from(other)), marker)
+                    .command
+                    .is_none()
+            );
+            assert!(
+                record(
+                    "ProductA",
+                    registered,
+                    Some(Value::from(registered)),
+                    marker
+                )
+                .command
+                .is_none()
+            );
+            assert!(
+                record("{not-a-guid}", registered, None, marker)
+                    .command
+                    .is_none()
+            );
+            for malformed in [
+                Value::from(""),
+                Value::from("not-a-guid"),
+                Value::from(1_u32),
+                Value::from(registered.as_bytes()),
+            ] {
+                assert!(
+                    record(registered, registered, Some(malformed), marker)
+                        .command
+                        .is_none()
+                );
+            }
+        }
+        assert!(
+            build_program_command(
+                registered,
+                true,
+                None,
+                Some(r"C:\Vendor\uninstall.exe"),
+                None
+            )
+            .is_none()
+        );
+    }
     #[test]
     fn expands_environment_variables() {
         let expanded = expand_env(r"%WINDIR%\System32\notepad.exe");
@@ -1049,6 +1216,9 @@ mod tests {
         let prepared = prepare_verified_uninstall(&entry).unwrap();
         assert!(prepared.command_line.contains("\"argument with spaces\""));
         assert!(verify_prepared_executable(&prepared).is_ok());
+        let mut changed_command = prepared.clone();
+        changed_command.command_line.push_str(" /different");
+        assert!(verify_prepared_executable(&changed_command).is_err());
         std::fs::write(
             &application,
             b"not an executable; fixture after replacement and more bytes",
@@ -1057,6 +1227,47 @@ mod tests {
         assert!(verify_prepared_executable(&prepared).is_err());
         assert!(application.exists());
         assert!(resolve_executable(r"\\server\share\uninstall.exe").is_err());
+    }
+    #[test]
+    fn held_fixture_normalizes_to_the_same_local_file_without_launching_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("A standalone vendor uninstaller.exe");
+        std::fs::write(&file, b"synthetic fixture only").unwrap();
+        let (guard, shown, line) = open_reviewed_command(&ProgramCommand::Command {
+            executable: file.to_str().unwrap().into(),
+            arguments: vec!["/review".into()],
+        })
+        .unwrap();
+        assert_eq!(shown.file_name(), file.file_name());
+        assert_eq!(line, executable_line(&shown, &["/review".into()]));
+        assert_eq!(
+            guard.identity().unwrap(),
+            verify_local_executable(&file).unwrap().identity().unwrap()
+        );
+        assert!(std::fs::write(&file, b"replacement must not be possible while pinned").is_err());
+    }
+    #[test]
+    fn ambiguous_hardlinks_and_system_tree_are_not_vendor_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("mock-system");
+        let binary = dir.path().join("vendor.exe");
+        std::fs::create_dir(&system).unwrap();
+        std::fs::write(&binary, b"fixture, never executed").unwrap();
+        std::fs::write(system.join("system.exe"), b"fixture").unwrap();
+        assert!(
+            verify_vendor_location(
+                &verify_local_executable(&system.join("system.exe")).unwrap(),
+                &system
+            )
+            .is_err()
+        );
+        assert!(
+            verify_vendor_location(&verify_local_executable(&binary).unwrap(), &system).is_ok()
+        );
+        std::fs::hard_link(&binary, dir.path().join("alias.exe")).unwrap();
+        assert!(
+            verify_vendor_location(&verify_local_executable(&binary).unwrap(), &system).is_err()
+        );
     }
     #[test]
     fn rechecks_originating_registration_and_raw_command_before_launch() {

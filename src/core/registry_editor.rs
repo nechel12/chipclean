@@ -433,16 +433,32 @@ pub fn delete_key(_hive: EditorHive, _path: &str, _backup_dir: &Path) -> Result<
     bail!("Удаление целого раздела отключено: .reg не сохраняет его исходные права доступа.")
 }
 
+/// A stopped registry traversal must not produce an actionable partial preview
+/// or a misleading, apparently complete empty result.
+#[derive(Debug)]
+pub enum ReadOutcome<T> {
+    Complete { hits: Vec<T>, truncated: bool },
+    Cancelled,
+}
+
+fn finish_read<T>(cancel: &AtomicBool, hits: Vec<T>, truncated: bool) -> ReadOutcome<T> {
+    if cancel.load(Ordering::Relaxed) {
+        ReadOutcome::Cancelled
+    } else {
+        ReadOutcome::Complete { hits, truncated }
+    }
+}
+
 pub fn search_cancellable(
     hive: EditorHive,
     root: &str,
     query: &str,
     limit: usize,
     cancel: &AtomicBool,
-) -> Result<(Vec<SearchHit>, bool)> {
+) -> Result<ReadOutcome<SearchHit>> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok(finish_read(cancel, Vec::new(), false));
     }
     let cap = limit.clamp(1, 500);
     let mut queue = VecDeque::from([root.to_owned()]);
@@ -452,7 +468,7 @@ pub fn search_cancellable(
 
     while let Some(path) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return Ok(ReadOutcome::Cancelled);
         }
         visited += 1;
         if visited > 20_000 || hits.len() >= cap {
@@ -474,6 +490,9 @@ pub fn search_cancellable(
 
         if let Ok(values) = key.values() {
             for (name, value) in values {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(ReadOutcome::Cancelled);
+                }
                 if hits.len() >= cap {
                     break;
                 }
@@ -490,6 +509,9 @@ pub fn search_cancellable(
 
         if let Ok(keys) = key.keys() {
             for child in keys {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(ReadOutcome::Cancelled);
+                }
                 if (path.is_empty() || path.eq_ignore_ascii_case("Software"))
                     && child.eq_ignore_ascii_case("Classes")
                 {
@@ -513,7 +535,7 @@ pub fn search_cancellable(
             .cmp(&right.path.to_lowercase())
             .then_with(|| left.value_name.cmp(&right.value_name))
     });
-    Ok((hits, truncated))
+    Ok(finish_read(cancel, hits, truncated))
 }
 
 #[derive(Debug, Clone)]
@@ -539,10 +561,10 @@ pub fn find_replacements_cancellable(
     replacement: &str,
     limit: usize,
     cancel: &AtomicBool,
-) -> Result<(Vec<ReplaceHit>, bool)> {
+) -> Result<ReadOutcome<ReplaceHit>> {
     let find = find.trim();
     if find.is_empty() {
-        return Ok((Vec::new(), false));
+        return Ok(finish_read(cancel, Vec::new(), false));
     }
     let cap = limit.clamp(1, 1_000);
     let mut queue = VecDeque::from([root.to_owned()]);
@@ -552,7 +574,7 @@ pub fn find_replacements_cancellable(
 
     while let Some(path) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
-            break;
+            return Ok(ReadOutcome::Cancelled);
         }
         visited += 1;
         if visited > 20_000 || hits.len() >= cap {
@@ -566,6 +588,9 @@ pub fn find_replacements_cancellable(
 
         if let Ok(values) = key.values() {
             for (name, value) in values {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(ReadOutcome::Cancelled);
+                }
                 if hits.len() >= cap {
                     break;
                 }
@@ -595,6 +620,9 @@ pub fn find_replacements_cancellable(
 
         if let Ok(keys) = key.keys() {
             for child in keys {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(ReadOutcome::Cancelled);
+                }
                 if (path.is_empty() || path.eq_ignore_ascii_case("Software"))
                     && child.eq_ignore_ascii_case("Classes")
                 {
@@ -618,7 +646,7 @@ pub fn find_replacements_cancellable(
             .cmp(&right.path.to_lowercase())
             .then_with(|| left.value_name.cmp(&right.value_name))
     });
-    Ok((hits, truncated))
+    Ok(finish_read(cancel, hits, truncated))
 }
 
 pub fn replace_values(hits: &[ReplaceHit], backup_dir: &Path) -> Result<ReplaceReport> {
@@ -1105,10 +1133,12 @@ mod tests {
         drop(key);
 
         let cancel = AtomicBool::new(false);
-        let hits =
+        let ReadOutcome::Complete { hits, .. } =
             find_replacements_cancellable(EditorHive::Hkcu, &parent, "HELLO", "Hi", 10, &cancel)
                 .unwrap()
-                .0;
+        else {
+            panic!("fixture search cancelled")
+        };
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].value_name, "Text");
         assert_eq!(hits[0].after, "Hi world, Hi");
@@ -1269,8 +1299,11 @@ mod tests {
         drop(key);
 
         let cancel = AtomicBool::new(false);
-        let (hits, truncated) =
-            search_cancellable(EditorHive::Hkcu, &path, "needle", 1, &cancel).unwrap();
+        let ReadOutcome::Complete { hits, truncated } =
+            search_cancellable(EditorHive::Hkcu, &path, "needle", 1, &cancel).unwrap()
+        else {
+            panic!("fixture search cancelled")
+        };
         assert_eq!(hits.len(), 1);
         assert!(truncated);
 
@@ -1292,8 +1325,11 @@ mod tests {
         drop(key);
 
         let cancel = AtomicBool::new(false);
-        let (hits, truncated) =
-            search_cancellable(EditorHive::Hkcu, &path, "NEEDLE", 10, &cancel).unwrap();
+        let ReadOutcome::Complete { hits, truncated } =
+            search_cancellable(EditorHive::Hkcu, &path, "NEEDLE", 10, &cancel).unwrap()
+        else {
+            panic!("fixture search cancelled")
+        };
         assert!(!truncated);
         assert!(
             hits.iter()
@@ -1301,5 +1337,49 @@ mod tests {
         );
 
         let _ = CURRENT_USER.remove_tree(&path);
+    }
+    #[test]
+    fn cancelled_read_never_yields_empty_or_partial_results() {
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            finish_read(&cancelled, Vec::<u32>::new(), false),
+            ReadOutcome::Cancelled
+        ));
+        assert!(matches!(
+            finish_read(&cancelled, vec![1, 2], false),
+            ReadOutcome::Cancelled
+        ));
+        assert!(matches!(
+            finish_read(&cancelled, vec![1], true),
+            ReadOutcome::Cancelled
+        ));
+        // Pre-cancelled traversals return before opening any real registry key.
+        assert!(matches!(
+            search_cancellable(
+                EditorHive::Hkcu,
+                r"Software\ChipClean-Inert-Cancel-Fixture",
+                "x",
+                1,
+                &cancelled
+            )
+            .unwrap(),
+            ReadOutcome::Cancelled
+        ));
+        assert!(matches!(
+            find_replacements_cancellable(
+                EditorHive::Hkcu,
+                r"Software\ChipClean-Inert-Cancel-Fixture",
+                "x",
+                "y",
+                1,
+                &cancelled
+            )
+            .unwrap(),
+            ReadOutcome::Cancelled
+        ));
+        let active = AtomicBool::new(false);
+        assert!(
+            matches!(finish_read(&active, vec![1], true), ReadOutcome::Complete { hits, truncated: true } if hits == vec![1])
+        );
     }
 }
