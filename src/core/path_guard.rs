@@ -763,7 +763,11 @@ pub(crate) fn delete_file_scoped(
 ) -> io::Result<()> {
     let name = path.file_name().ok_or_else(invalid_path)?;
     let parent = GuardedPath::pin(path.parent().ok_or_else(invalid_path)?)?;
+    // A catalog entry can designate either a directory tree or one file.
+    // In the latter case the file's held stamp must still match in full;
+    // its parent and siblings are not promoted to approved targets.
     if let Some(root) = scope
+        && root != expected.identity
         && !parent.within_root(root)?
     {
         return Err(io::Error::other("Корень объекта изменился после проверки"));
@@ -925,6 +929,22 @@ pub(crate) mod tests {
         fs::write(&path, b"new").unwrap();
         assert!(delete_regular_file(&path, stamp).is_err());
         assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn exact_single_file_scope_does_not_authorize_its_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("approved.log");
+        let sibling = temp.path().join("other.log");
+        fs::write(&file, b"old").unwrap();
+        fs::write(&sibling, b"other").unwrap();
+        let stamp = GuardedPath::observe(&file).unwrap().stamp().unwrap();
+        let other = GuardedPath::observe(&sibling).unwrap().stamp().unwrap();
+        assert!(delete_file_scoped(&sibling, other, Some(stamp.identity)).is_err());
+        assert!(delete_file_scoped(&sibling, stamp, Some(stamp.identity)).is_err());
+        delete_file_scoped(&file, stamp, Some(stamp.identity)).unwrap();
+        assert_eq!(fs::read(&sibling).unwrap(), b"other");
+        assert!(!file.exists());
     }
 
     #[test]
