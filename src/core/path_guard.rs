@@ -16,7 +16,7 @@ use windows::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
             FILE_CASE_SENSITIVE_INFORMATION, FILE_CREATE, FILE_DIRECTORY_FILE,
-            FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+            FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
             FILE_SYNCHRONOUS_IO_NONALERT, FileCaseSensitiveInformation,
             NTCREATEFILE_CREATE_DISPOSITION, NtCreateFile, NtQueryInformationFile,
         },
@@ -30,19 +30,20 @@ use windows::{
             DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_FULL_DIR_INFO,
-            FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-            FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-            FileBasicInfo, FileDispositionInfo, FileFullDirectoryInfo,
-            FileFullDirectoryRestartInfo, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
-            GetFinalPathNameByHandleW, GetVolumeNameForVolumeMountPointW, SYNCHRONIZE,
-            SetFileInformationByHandle, VOLUME_NAME_GUID,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_STANDARD_INFO, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
+            FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo,
+            GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+            GetVolumeNameForVolumeMountPointW, SYNCHRONIZE, SetFileInformationByHandle,
+            VOLUME_NAME_GUID,
         },
         System::IO::IO_STATUS_BLOCK,
     },
     core::{PCWSTR, PWSTR},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileIdentity {
     pub(crate) volume: u64,
     id: [u8; 16],
@@ -56,6 +57,13 @@ pub(crate) struct FileStamp {
     modified: i64,
     changed: i64,
     attrs: u32,
+}
+
+impl FileStamp {
+    /// FILE_BASIC_INFO creation, last write and metadata change, as NT FILETIME ticks.
+    pub(crate) fn basic_times(self) -> [i64; 3] {
+        [self.created, self.modified, self.changed]
+    }
 }
 
 /// A successful disposition call may still leave a delete-pending name or
@@ -167,6 +175,30 @@ impl GuardedPath {
             FILE_SHARE_READ,
             FILE_CREATE,
         )
+    }
+
+    /// Open the journal relative to its actual directory, for append/rotation.
+    /// No other writer or renamer is admitted while this handle is owned.
+    pub(crate) fn open_journal_child(
+        &self,
+        name: &std::ffi::OsStr,
+        create_only: bool,
+    ) -> io::Result<File> {
+        self.validate_chain()?;
+        let file = open_relative(
+            &self.file,
+            name,
+            false,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            if create_only {
+                FILE_CREATE
+            } else {
+                FILE_OPEN_IF
+            },
+        )?;
+        require_single_link_file(&file)?;
+        Ok(file)
     }
 
     pub(crate) fn try_clone_guard(&self) -> io::Result<Self> {
@@ -342,13 +374,32 @@ impl GuardedPath {
         expected: FileIdentity,
         leaf_name: &std::ffi::OsStr,
     ) -> io::Result<RemovalOutcome> {
+        self.remove_and_confirm_absence_checked(directory, expected, leaf_name, |_| Ok(()))
+    }
+
+    fn remove_and_confirm_absence_checked(
+        self,
+        directory: bool,
+        expected: FileIdentity,
+        leaf_name: &std::ffi::OsStr,
+        validate: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<RemovalOutcome> {
         let parent = self.parent_guard()?;
-        self.remove(directory, expected)?;
+        self.remove_checked(directory, expected, validate)?;
         drop(self);
         Ok(confirm_old_name_absence(&parent, leaf_name, expected))
     }
 
     pub(crate) fn remove(&self, directory: bool, expected: FileIdentity) -> io::Result<()> {
+        self.remove_checked(directory, expected, |_| Ok(()))
+    }
+
+    fn remove_checked(
+        &self,
+        directory: bool,
+        expected: FileIdentity,
+        validate: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         let metadata = self.metadata()?;
         if self.identity()? != expected
             || is_reparse(&metadata)
@@ -356,6 +407,9 @@ impl GuardedPath {
         {
             return Err(io::Error::other("Объект изменился после проверки"));
         }
+        // The extra predicate sees the actual held DELETE object. No further
+        // path or object queries are needed before issuing disposition.
+        validate(self)?;
         let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
         unsafe {
             SetFileInformationByHandle(
@@ -428,6 +482,33 @@ fn decode_directory_batch(
         }
         entry = &entry[next..];
     }
+}
+
+/// Refuse app-owned append targets which are alternate names for other
+/// files. Opening a hard link with write access is not permission to append.
+pub(crate) fn require_single_link_file(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err(invalid_path());
+    }
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: the live file handle and exact writable information structure
+    // are valid for the duration of this synchronous metadata query.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    }
+    .map_err(io::Error::other)?;
+    if info.NumberOfLinks != 1 {
+        return Err(io::Error::other(
+            "Journal must be a regular file with one link",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn file_identity(file: &File) -> io::Result<FileIdentity> {
@@ -761,6 +842,26 @@ pub(crate) fn delete_file_scoped(
     expected: FileStamp,
     scope: Option<FileIdentity>,
 ) -> io::Result<()> {
+    delete_file_scoped_with(path, expected, scope, None)
+}
+
+/// The supplied predicate runs on a freshly verified held stamp immediately
+/// before disposition. It may veto the removal, e.g. if wall time rolled back.
+pub(crate) fn delete_file_scoped_checked(
+    path: &Path,
+    expected: FileStamp,
+    scope: Option<FileIdentity>,
+    validate: impl Fn(FileStamp) -> io::Result<()>,
+) -> io::Result<()> {
+    delete_file_scoped_with(path, expected, scope, Some(&validate))
+}
+
+fn delete_file_scoped_with(
+    path: &Path,
+    expected: FileStamp,
+    scope: Option<FileIdentity>,
+    validate: Option<&dyn Fn(FileStamp) -> io::Result<()>>,
+) -> io::Result<()> {
     let name = path.file_name().ok_or_else(invalid_path)?;
     let parent = GuardedPath::pin(path.parent().ok_or_else(invalid_path)?)?;
     // A catalog entry can designate either a directory tree or one file.
@@ -802,7 +903,19 @@ pub(crate) fn delete_file_scoped(
             ));
         }
     }
-    match file.remove_and_confirm_absence(false, expected.identity, name)? {
+    let removal = match validate {
+        Some(check) => {
+            file.remove_and_confirm_absence_checked(false, expected.identity, name, |held| {
+                let actual = held.stamp()?;
+                if actual != expected {
+                    return Err(io::Error::other("Файл изменился после проверки"));
+                }
+                check(actual)
+            })
+        }
+        None => file.remove_and_confirm_absence(false, expected.identity, name),
+    }?;
+    match removal {
         RemovalOutcome::Confirmed => Ok(()),
         RemovalOutcome::Unconfirmed(err) => Err(io::Error::other(format!(
             "Удаление запрошено, но отсутствие файла не подтверждено: {err}"

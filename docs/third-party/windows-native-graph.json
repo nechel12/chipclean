@@ -1,6 +1,6 @@
 {
-  "cargo_lock_sha256": "3cf03c9a53387cc6d62033a018eeb20e4b9abb864f9ad2321f03914ed62302ef",
-  "cargo_manifest_sha256": "7973630448f14c4d1526cb8a0adf476b1c10a052d43e5931e33574f58a13536a",
+  "cargo_lock_sha256": "f2678af5b34645d9238e614585ad6623e4b5db9064f0c056851336a20a1a7340",
+  "cargo_manifest_sha256": "595ce16e48cdf117c0fe6934698a7a7275a4e177271e160ea3cb3939fd3c2c41",
   "host": "x86_64-pc-windows-msvc",
   "packages": [
     [
@@ -138,14 +138,6 @@
     [
       "digest",
       "0.10.7"
-    ],
-    [
-      "directories",
-      "6.0.0"
-    ],
-    [
-      "dirs-sys",
-      "0.5.0"
     ],
     [
       "displaydoc",
@@ -446,10 +438,6 @@
     [
       "once_cell",
       "1.21.4"
-    ],
-    [
-      "option-ext",
-      "0.2.0"
     ],
     [
       "parking_lot",

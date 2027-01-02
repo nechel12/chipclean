@@ -80,6 +80,25 @@ pub fn show(
                         }
                     });
 
+                    // Informational only: Windows-managed data and recovery files
+                    // are never rendered as toggles or included in max-mode totals.
+                    match group {
+                        Group::System => {
+                            widgets::inline_hint(ui, ph::INFO, tr(
+                                "Временные папки: вручную доступны файлы не моложе 24 часов; для всех фоновых целей минимум 7 дней.",
+                                "Temp folders: manual cleanup requires at least 24 hours; all scheduled targets require at least 7 days.",
+                            ), TEXT_MUTED);
+                            if let Some(text) = CategoryId::WindowsOld.general_guidance() {
+                                widgets::inline_hint(ui, ph::INFO, text, TEXT_MUTED);
+                            }
+                        }
+                        Group::Personal => {
+                            if let Some(text) = CategoryId::Quarantine.general_guidance() {
+                                widgets::inline_hint(ui, ph::INFO, text, TEXT_MUTED);
+                            }
+                        }
+                        Group::Browsers => {}
+                    }
                     ui.add_space(16.0);
                 }
             });
@@ -301,16 +320,11 @@ fn summary(
                 if warnings.len() > 3 {
                     widgets::inline_hint(ui, ph::INFO, crate::i18n::tr("Есть другие недоступные каталоги.", "Other folders are unavailable."), TEXT_MUTED);
                 }
-                if cleanup.selected.contains(&CategoryId::Quarantine) {
-                    widgets::inline_hint(ui, ph::WARNING,
-                        tr("Очистка карантина временно недоступна. Файлы и записи восстановления сохранены.", "Quarantine purge is temporarily unavailable. Files and recovery records are preserved."), WARNING);
-                }
-
                 if cleanup.selected_has_extra_confirmation() {
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
-                        "Для «Загрузок», корзины и карантина потребуется отдельное подтверждение.",
+                        tr("Для «Загрузок» и корзины потребуется отдельное подтверждение.", "Downloads and the Recycle Bin require separate confirmation."),
                         WARNING,
                     );
                 }
@@ -319,7 +333,7 @@ fn summary(
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
-                        "«Windows.old» и «Загруженные обновления» потребуют отдельного подтверждения.",
+                        tr("Для расширенного раздела потребуется отдельное подтверждение.", "An advanced category requires separate confirmation."),
                         WARNING,
                     );
                 }
@@ -328,7 +342,7 @@ fn summary(
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
-                        "Максимальная чистка выбирает все разделы, включая «Загрузки», корзину, Windows.old и обновления.",
+                        tr("Максимальная очистка выбирает все доступные разделы, включая «Загрузки» и корзину. Пакеты обновлений, кэш доставки, Windows.old и карантин исключены.", "Maximum cleanup selects all available categories, including Downloads and the Recycle Bin. Update packages, the delivery cache, Windows.old and quarantine are excluded."),
                         WARNING,
                     );
                 }
@@ -640,7 +654,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     warning_box(
                         ui,
                         WARNING,
-                        "В выборке есть расширенные разделы: загруженные обновления и Windows.old. Для них потребуется отдельное подтверждение.",
+                        tr("Для расширенных разделов нужен отдельный шаг подтверждения.", "Advanced categories require a separate confirmation step."),
                     );
                 }
 
@@ -702,15 +716,6 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     .any(|category| category.id == CategoryId::RecycleBin)
                 {
                     notes.push(tr("Отдельно подтвердите полную очистку текущей корзины на следующем шаге.", "Confirm emptying the entire current Recycle Bin in a separate step.").to_owned());
-                }
-                if sensitive_categories
-                    .iter()
-                    .any(|category| category.id == CategoryId::Quarantine)
-                {
-                    notes.push(
-                        "Карантин ChipClean будет очищен безвозвратно; восстановить объекты будет нельзя."
-                            .to_owned(),
-                    );
                 }
 
                 ui.add_space(14.0);
@@ -784,35 +789,8 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     ui,
                     ph::WARNING,
                     "Расширенные разделы",
-                    "Windows.old и загруженные обновления удаляются без возможности отката.",
+                    tr("Проверьте выбранные файлы перед удалением.", "Review the selected files before deletion."),
                     WARNING,
-                );
-
-                let mut notes = Vec::new();
-                if advanced_categories
-                    .iter()
-                    .any(|category| category.id == CategoryId::WindowsOld)
-                {
-                    notes.push(
-                        "Windows.old хранит предыдущую версию системы: после удаления откат Windows станет невозможен."
-                            .to_owned(),
-                    );
-                }
-                if advanced_categories
-                    .iter()
-                    .any(|category| category.id == CategoryId::UpdateCache)
-                {
-                    notes.push(
-                        "Загруженные обновления будут скачаны заново при следующей проверке."
-                            .to_owned(),
-                    );
-                }
-
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new(notes.join(" "))
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
                 );
 
                 ui.add_space(12.0);
@@ -842,7 +820,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 widgets::confirmation_checkbox(
                     ui,
                     &mut cleanup.advanced_ack,
-                    "Я понимаю, что откат Windows и повторная загрузка обновлений будут недоступны",
+                    tr("Я разрешаю удалить указанные файлы без корзины", "I authorize deleting the listed files without the Recycle Bin"),
                 );
 
                 ui.add_space(14.0);

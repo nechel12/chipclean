@@ -31,6 +31,37 @@ pub enum CategoryId {
 }
 
 impl CategoryId {
+    // These are retained as identifiers for existing logs, not offered as cleanup targets.
+    pub(crate) const WINDOWS_MANAGED: [Self; 3] = [
+        Self::DeliveryOptimization,
+        Self::UpdateCache,
+        Self::WindowsOld,
+    ];
+
+    pub(crate) fn general_guidance(self) -> Option<&'static str> {
+        if Self::WINDOWS_MANAGED.contains(&self) {
+            Some(crate::i18n::tr(
+                "Загруженные пакеты обновлений, кэш доставки и предыдущую установку обслуживает Windows. Откройте: Параметры → Система → Память → Временные файлы. Выбирайте только предложенные Windows категории. Перед удалением Windows.old сохраните нужные файлы: вернуться к предыдущей версии уже не получится.",
+                "Windows manages downloaded update packages, the Delivery Optimization cache and previous installations. Go to Settings → System → Storage → Temporary files and use only the categories Windows offers. Back up any files you need from Windows.old first: removing it prevents rolling back to that Windows version.",
+            ))
+        } else if self == Self::Quarantine {
+            Some(crate::i18n::tr(
+                "Карантин не входит в общую очистку. Его файлы и записи восстановления остаются на месте.",
+                "General cleanup does not purge quarantine. Its files and recovery records are kept.",
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn manual_minimum_days(self, target_days: u32, downloads_days: u32) -> u32 {
+        match self {
+            Self::TempUser | Self::TempWindows => target_days.max(1),
+            Self::Downloads => target_days.max(downloads_days).max(1),
+            _ => target_days,
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::TempUser => "temp_user",
@@ -93,7 +124,6 @@ pub enum ScanTarget {
         max_depth: usize,
     },
     RecycleBin,
-    ChipCleanQuarantine,
 }
 
 impl ScanTarget {
@@ -124,9 +154,6 @@ pub enum PathSource {
         sub: &'static str,
     },
     ProgramData {
-        sub: &'static str,
-    },
-    SystemDrive {
         sub: &'static str,
     },
     UserTemp,
@@ -165,9 +192,6 @@ impl PathSource {
             }
             Self::ProgramData { sub } => {
                 return expand_sub(pin_optional(paths::program_data())?, sub, cancel);
-            }
-            Self::SystemDrive { sub } => {
-                return expand_sub(pin_optional(paths::system_drive())?, sub, cancel);
             }
             Self::UserTemp => Some(paths::trusted_user_temp_guard()?),
             Self::DownloadFolder => paths::trusted_downloads_guard()?,

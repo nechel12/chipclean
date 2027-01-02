@@ -406,16 +406,16 @@ impl CleanupState {
 
         if self.cleanable_has_extra_confirmation() && (!allow_sensitive || !self.sensitive_ack) {
             return Err(crate::i18n::tr(
-                "Для «Загрузок», корзины и карантина требуется дополнительное подтверждение.",
-                "Downloads, the Recycle Bin and quarantine require additional confirmation.",
+                "Для «Загрузок» и корзины требуется дополнительное подтверждение.",
+                "Downloads and the Recycle Bin require additional confirmation.",
             )
             .to_owned());
         }
 
         if self.cleanable_has_max_only() && (!allow_max_only || !self.advanced_ack) {
             return Err(crate::i18n::tr(
-                "Для Windows.old и загруженных обновлений требуется отдельное подтверждение.",
-                "Windows.old and downloaded updates require separate confirmation.",
+                "Для расширенного раздела требуется отдельное подтверждение.",
+                "An advanced category requires separate confirmation.",
             )
             .to_owned());
         }
@@ -741,8 +741,13 @@ mod tests {
 
         state.set_max_cleanup(true);
         assert_eq!(state.selected_count(), total);
-        assert!(state.selected.contains(&CategoryId::UpdateCache));
-        assert!(state.selected.contains(&CategoryId::WindowsOld));
+        for id in CategoryId::WINDOWS_MANAGED
+            .into_iter()
+            .chain([CategoryId::Quarantine])
+        {
+            assert!(!state.selected.contains(&id));
+            assert!(state.category(id).is_none());
+        }
         assert!(state.selected.contains(&CategoryId::Downloads));
         assert!(state.selected.contains(&CategoryId::RecycleBin));
 
@@ -772,9 +777,16 @@ mod tests {
     fn max_only_sections_need_a_separate_acknowledgement() {
         let settings = Settings::default();
         let mut state = CleanupState::new(&settings);
-        state.selected = [CategoryId::UpdateCache].into_iter().collect();
+        // The gate still applies if a future selectable category requires it.
+        state
+            .categories
+            .iter_mut()
+            .find(|c| c.id == CategoryId::CrashDumps)
+            .unwrap()
+            .max_only = true;
+        state.selected = [CategoryId::CrashDumps].into_iter().collect();
         state.results.insert(
-            CategoryId::UpdateCache,
+            CategoryId::CrashDumps,
             ScanOutcome {
                 bytes: 10,
                 files: 1,
@@ -791,18 +803,31 @@ mod tests {
 
         assert!(state.cleanable_has_max_only());
 
-        let mut plan = CategoryPlan::empty(CategoryId::UpdateCache);
-        plan.outcome = *state.results.get(&CategoryId::UpdateCache).unwrap();
-        state.plans.insert(CategoryId::UpdateCache, Arc::new(plan));
+        let mut plan = CategoryPlan::empty(CategoryId::CrashDumps);
+        plan.outcome = *state.results.get(&CategoryId::CrashDumps).unwrap();
+        state.plans.insert(CategoryId::CrashDumps, Arc::new(plan));
         state.scanned_downloads_days = Some(7);
         state.advanced_ack = true;
         assert!(state.request_cleanup(7));
         assert!(!state.advanced_ack);
 
-        let err = state
-            .validate_cleanup_confirmation(7, false, false)
-            .unwrap_err();
-        assert!(err.contains("Windows.old"));
+        assert!(state.validate_cleanup_confirmation(7, false, true).is_err());
+        state.advanced_ack = true;
+        // Acknowledgement alone cannot bypass the actual Advanced stage.
+        assert!(state.validate_cleanup_confirmation(7, false, true).is_err());
+        state.pending_cleanup = Some(ConfirmStage::Advanced);
+        state.advanced_ack = false;
+        assert!(state.validate_cleanup_confirmation(7, false, true).is_err());
+        state.advanced_ack = true;
+        assert!(
+            state
+                .validate_cleanup_confirmation(7, false, false)
+                .is_err()
+        );
+        assert_eq!(
+            state.validate_cleanup_confirmation(7, false, true),
+            Ok(false)
+        );
     }
 
     fn simulated_scan(ids: &[CategoryId], days: u32) -> CleanupState {

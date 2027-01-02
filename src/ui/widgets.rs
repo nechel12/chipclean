@@ -366,6 +366,211 @@ mod layout_tests {
         ctx
     }
 
+    fn keyboard_event(key: egui::Key, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn interaction_input(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(720.0, 480.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    struct ModalProbe {
+        open: bool,
+        ack: bool,
+        opens: usize,
+        opener_clicks: usize,
+        accepts: usize,
+        rendered: bool,
+        opener: Option<Response>,
+        cancel: Option<Response>,
+        ack_rect: Option<Rect>,
+        confirm: Option<Response>,
+    }
+
+    impl ModalProbe {
+        fn new() -> Self {
+            Self {
+                open: false,
+                ack: false,
+                opens: 0,
+                opener_clicks: 0,
+                accepts: 0,
+                rendered: false,
+                opener: None,
+                cancel: None,
+                ack_rect: None,
+                confirm: None,
+            }
+        }
+
+        // Real egui input processing and the production widgets. The final
+        // callback is only an in-memory counter, not an application action.
+        fn frame(&mut self, ctx: &egui::Context, events: Vec<egui::Event>) {
+            self.rendered = false;
+            let out = ctx.run_ui(interaction_input(events), |ui| {
+                let was_open = self.open;
+                let opener = primary_button(ui, "Review fixture", "", true);
+                if opener.clicked() {
+                    self.opener_clicks += 1;
+                    if !self.open {
+                        self.opens += 1;
+                        self.open = true;
+                        self.ack = false;
+                    }
+                }
+                self.opener = Some(opener);
+                if modal_ready(ui.ctx(), "fixture-action", was_open, self.open) {
+                    self.rendered = true;
+                    let response =
+                        egui::Modal::new(egui::Id::new("fixture-review")).show(ui.ctx(), |ui| {
+                            ui.set_min_width(250.0);
+                            // Capture the real checkbox's measured response area.
+                            let ack = ui.scope(|ui| {
+                                confirmation_checkbox(ui, &mut self.ack, "I reviewed the fixture.")
+                            });
+                            self.ack_rect = Some(ack.response.rect);
+                            ui.horizontal(|ui| {
+                                let cancel = secondary_button(ui, "Cancel");
+                                let confirm = danger_button(ui, "Delete fixture", self.ack);
+                                if cancel.clicked() {
+                                    self.open = false;
+                                } else if confirm.clicked() && self.ack {
+                                    self.accepts += 1;
+                                    self.open = false;
+                                }
+                                self.cancel = Some(cancel);
+                                self.confirm = Some(confirm);
+                            });
+                        });
+                    if response.should_close() {
+                        self.open = false;
+                    }
+                }
+            });
+            out.drop_without_applying_deltas();
+        }
+
+        fn key(&mut self, ctx: &egui::Context, key: egui::Key) {
+            self.frame(ctx, vec![keyboard_event(key, true)]);
+            self.frame(ctx, vec![keyboard_event(key, false)]);
+        }
+
+        fn click(&mut self, ctx: &egui::Context, pos: egui::Pos2) {
+            self.frame(ctx, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(
+                    ctx,
+                    vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn actual_keyboard_opening_is_not_confirmation_and_escape_cancels() {
+        let ctx = test_context();
+        let mut state = ModalProbe::new();
+        state.frame(&ctx, vec![]);
+        state.opener.as_ref().unwrap().request_focus();
+        state.frame(&ctx, vec![]);
+        assert!(state.opener.as_ref().unwrap().has_focus());
+
+        state.frame(&ctx, vec![keyboard_event(egui::Key::Enter, true)]);
+        assert!(state.open);
+        assert_eq!(state.opens, 1);
+        assert!(
+            !state.rendered,
+            "the opening Enter must not be replayed inside the dialog"
+        );
+        assert_eq!(state.accepts, 0);
+
+        state.frame(&ctx, vec![keyboard_event(egui::Key::Enter, false)]);
+        assert!(state.rendered);
+        assert!(!state.confirm.as_ref().unwrap().enabled());
+        state.key(&ctx, egui::Key::Escape);
+        assert!(!state.open);
+        assert_eq!(state.accepts, 0);
+    }
+
+    #[test]
+    fn actual_disabled_confirmation_rejects_enter_and_pointer_until_acknowledged() {
+        let ctx = test_context();
+        let mut state = ModalProbe::new();
+        state.frame(&ctx, vec![]);
+        state.click(&ctx, state.opener.as_ref().unwrap().rect.center());
+        state.frame(&ctx, vec![]);
+        state.frame(&ctx, vec![]);
+        assert!(state.open && state.rendered);
+
+        let confirm = state.confirm.as_ref().unwrap().clone();
+        assert!(!confirm.enabled());
+        confirm.request_focus();
+        state.key(&ctx, egui::Key::Enter);
+        assert!(state.open);
+        assert_eq!(state.accepts, 0);
+        state.click(&ctx, state.confirm.as_ref().unwrap().rect.center());
+        assert!(state.open && !state.ack);
+        assert_eq!(state.accepts, 0);
+
+        state.click(&ctx, state.ack_rect.unwrap().center());
+        assert!(state.ack);
+        assert!(state.confirm.as_ref().unwrap().enabled());
+        state.click(&ctx, state.confirm.as_ref().unwrap().rect.center());
+        assert!(!state.open);
+        assert_eq!(
+            state.accepts, 1,
+            "the explicit confirmed action fires exactly once"
+        );
+    }
+
+    #[test]
+    fn modal_backdrop_and_focused_cancel_do_not_trigger_actions() {
+        let ctx = test_context();
+        let mut state = ModalProbe::new();
+        state.frame(&ctx, vec![]);
+        state.click(&ctx, state.opener.as_ref().unwrap().rect.center());
+        state.frame(&ctx, vec![]);
+        state.frame(&ctx, vec![]);
+        assert!(state.open);
+        // A click over the old opener is handled by the modal backdrop.
+        state.click(&ctx, state.opener.as_ref().unwrap().rect.center());
+        assert!(!state.open);
+        assert_eq!(state.opener_clicks, 1);
+        assert_eq!(state.accepts, 0);
+
+        // Deliberate keyboard cancellation must stay safe even after acknowledgement.
+        state.frame(&ctx, vec![]);
+        state.click(&ctx, state.opener.as_ref().unwrap().rect.center());
+        state.frame(&ctx, vec![]);
+        state.frame(&ctx, vec![]);
+        state.click(&ctx, state.ack_rect.unwrap().center());
+        assert!(state.ack);
+        state.cancel.as_ref().unwrap().request_focus();
+        state.frame(&ctx, vec![]);
+        assert!(state.cancel.as_ref().unwrap().has_focus());
+        state.key(&ctx, egui::Key::Enter);
+        assert!(!state.open);
+        assert_eq!(state.accepts, 0);
+    }
+
     #[test]
     fn opening_event_cannot_confirm_even_in_a_second_pass_of_same_frame() {
         let ctx = test_context();
