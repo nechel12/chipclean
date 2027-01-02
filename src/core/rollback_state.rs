@@ -41,11 +41,23 @@ impl RestoreRequest {
                     format!("Каталог: {}", backup.group),
                     format!("Разделов в файле: {}", backup.targets.len()),
                 ];
-                for target in backup.targets.iter().take(8) {
-                    lines.push(format!("{}\\{}", target.hive.short(), target.path));
+                if backup.deletes > 0 {
+                    lines.push(format!("Удаляет разделов: {}", backup.deletes));
                 }
-                if backup.targets.len() > 8 {
-                    lines.push(format!("… и ещё {}", backup.targets.len() - 8));
+                if backup.value_deletes > 0 {
+                    lines.push(format!("Удаляет значений: {}", backup.value_deletes));
+                }
+                if let Some(view) = backup.view {
+                    lines.push(format!("Представление реестра: {}", view.label()));
+                }
+                if let Some(hash) = backup.hash {
+                    lines.push(format!("SHA-256: {}", crate::core::hash::hex(&hash)));
+                }
+                for target in backup.targets.iter().take(500) {
+                    lines.push(crate::core::rollback::target_display(target));
+                }
+                if backup.targets.len() > 500 {
+                    lines.push(format!("… и ещё {}", backup.targets.len() - 500));
                 }
                 lines
             }
@@ -69,15 +81,18 @@ impl RestoreRequest {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Busy {
     Scan,
+    Preview,
     Restore,
 }
 
 enum Event {
     Scanned(Result<Inventory, String>),
+    Previewed(Result<RegistryBackup, String>),
     Restored(Result<String, String>),
 }
 
 pub struct RollbackState {
+    pub show_restore_guide: bool,
     pub inventory: Inventory,
     pub loaded: bool,
     pub query: String,
@@ -89,26 +104,9 @@ pub struct RollbackState {
 }
 
 impl RollbackState {
-    pub fn create_restore_point(&mut self) {
-        match crate::core::restore_point::create("ChipClean: перед операциями отката")
-        {
-            Ok(()) => {
-                self.message = Some(Message {
-                    text: "Точка восстановления Windows создана.".to_owned(),
-                    is_error: false,
-                });
-            }
-            Err(err) => {
-                self.message = Some(Message {
-                    text: format!("Не удалось создать точку восстановления: {err}"),
-                    is_error: true,
-                });
-            }
-        }
-    }
-
     pub fn new() -> Self {
         Self {
+            show_restore_guide: false,
             inventory: Inventory::default(),
             loaded: false,
             query: String::new(),
@@ -144,6 +142,7 @@ impl RollbackState {
     pub fn busy_label(&self) -> Option<&'static str> {
         self.busy.map(|busy| match busy {
             Busy::Scan => "Сбор данных для отката…",
+            Busy::Preview => "Проверка выбранного .reg-бэкапа…",
             Busy::Restore => "Восстановление…",
         })
     }
@@ -160,6 +159,13 @@ impl RollbackState {
                     Ok(inventory) => {
                         self.inventory = inventory;
                         self.loaded = true;
+                    }
+                    Err(err) => self.set_error(err),
+                },
+                Event::Previewed(result) => match result {
+                    Ok(backup) => {
+                        self.pending = Some(RestoreRequest::Registry(backup));
+                        self.confirm_ack = false;
                     }
                     Err(err) => self.set_error(err),
                 },
@@ -192,8 +198,21 @@ impl RollbackState {
         if self.is_busy() {
             return;
         }
-        self.pending = Some(RestoreRequest::Registry(backup.clone()));
+        if backup.cleanup_only {
+            self.set_error(crate::core::reg_file::cleanup_backup_notice().to_owned());
+            return;
+        }
+        let path = backup.path.clone();
+        self.pending = None;
         self.confirm_ack = false;
+        self.busy = Some(Busy::Preview);
+        self.job = Some(Job::spawn(
+            "chipclean-rollback-preview",
+            move |_cancel, tx| {
+                let result = rollback::inspect_backup(&path).map_err(|err| err.to_string());
+                let _ = tx.send(Event::Previewed(result));
+            },
+        ));
     }
 
     pub fn request_trace(&mut self, entry: &QuarantinedTrace) {
@@ -224,6 +243,26 @@ impl RollbackState {
         if request.needs_ack() && !self.confirm_ack {
             self.set_error("Подтвердите восстановление из .reg-бэкапа.".to_owned());
             return;
+        }
+        if let RestoreRequest::Registry(backup) = &request {
+            if backup.cleanup_only {
+                self.set_error(crate::core::reg_file::cleanup_backup_notice().to_owned());
+                return;
+            }
+            let Some(bound) = &backup.authority else {
+                self.set_error(super::registry_policy::manual_blocked().to_owned());
+                return;
+            };
+            if let Err(err) = bound.verify(
+                super::registry_policy::Actor::current(),
+                backup
+                    .view
+                    .unwrap_or(super::registry_editor::RegistryView::Native),
+            ) {
+                self.cancel_restore();
+                self.set_error(err.to_string());
+                return;
+            }
         }
         if self.is_busy() {
             return;

@@ -13,19 +13,19 @@ use walkdir::WalkDir;
 use crate::{
     config,
     core::{
+        hash,
         journal::Journal,
         reg_file,
-        registry_editor::{self, EditorHive},
+        registry_editor::{EditorHive, RegistryView},
+        registry_import,
         startup::{self, StartupEntry},
         traces::{self, QuarantinedTrace},
     },
 };
 
 const BACKUP_LIMIT: usize = 500;
-const MAX_BACKUP_BYTES: u64 = 128 * 1024 * 1024;
-const TARGET_LIMIT: usize = 100_000;
 const PREVIEW_BYTES: u64 = 1024 * 1024;
-const PREVIEW_TARGETS: usize = 48;
+const PREVIEW_TARGETS: usize = 500;
 const JOURNAL_LIMIT: usize = 60;
 const WALK_DEPTH: usize = 4;
 
@@ -42,21 +42,26 @@ pub struct RegistryBackup {
     pub group: String,
     pub created_at: Option<DateTime<Utc>>,
     pub size: u64,
+    /// A complete hash is computed only for the selected backup, before
+    /// confirmation. The inventory intentionally does not hash every file.
+    pub hash: Option<hash::Sha256Digest>,
+    pub view: Option<RegistryView>,
+    pub(crate) authority: Option<super::registry_policy::BoundView>,
+    /// Preserve these artifacts in inventory, but never offer generic restore.
+    pub cleanup_only: bool,
     pub targets: Vec<BackupTarget>,
     pub truncated: bool,
     pub deletes: usize,
+    pub value_deletes: usize,
 }
 
 impl RegistryBackup {
     pub fn target_summary(&self) -> String {
         match self.targets.first() {
-            Some(target) if self.targets.len() == 1 => {
-                format!("{}\\{}", target.hive.short(), target.path)
-            }
+            Some(target) if self.targets.len() == 1 => target_display(target),
             Some(target) => format!(
-                "{}\\{} · ещё {}",
-                target.hive.short(),
-                target.path,
+                "{} · ещё {}",
+                target_display(target),
                 self.targets.len() - 1
             ),
             None => "Разделы не обнаружены".to_owned(),
@@ -85,6 +90,14 @@ pub struct Inventory {
 #[derive(Debug, Default)]
 pub struct RestoreReport {
     pub safety_backups: Vec<PathBuf>,
+}
+
+pub fn target_display(target: &BackupTarget) -> String {
+    if target.path.trim().is_empty() {
+        target.hive.short().to_owned()
+    } else {
+        format!("{}\\{}", target.hive.short(), target.path)
+    }
 }
 
 pub fn scan_inventory() -> Inventory {
@@ -174,16 +187,22 @@ fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
 }
 
 fn read_backup(root: &Path, path: &Path) -> Result<RegistryBackup> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
-    let relative = path.strip_prefix(root).unwrap_or(path);
+    let pinned = registry_import::pin_local_file(path)
+        .with_context(|| format!("не удалось безопасно открыть {}", path.display()))?;
+    let metadata = pinned.metadata()?;
+    let relative = path
+        .strip_prefix(root)
+        .context("backup path is outside the inventory root")?;
     let group = relative
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map(|parent| parent.to_string_lossy().to_string())
         .unwrap_or_else(|| "backups".to_owned());
 
-    let (targets, truncated, deletes) = parse_targets_preview(path)?;
+    let (targets, truncated, deletes, value_deletes, marked_cleanup) = parse_targets_preview(path)?;
+    let cleanup_only = reg_file::cleanup_candidate_path(relative)
+        || reg_file::legacy_cleanup_filename(relative)
+        || marked_cleanup;
 
     Ok(RegistryBackup {
         path: path.to_path_buf(),
@@ -191,13 +210,18 @@ fn read_backup(root: &Path, path: &Path) -> Result<RegistryBackup> {
         group,
         created_at: metadata.modified().ok().map(DateTime::<Utc>::from),
         size: metadata.len(),
+        hash: None,
+        view: None,
+        authority: None,
+        cleanup_only,
         targets,
         truncated,
         deletes,
+        value_deletes,
     })
 }
 
-fn parse_targets_preview(path: &Path) -> Result<(Vec<BackupTarget>, bool, usize)> {
+fn parse_targets_preview(path: &Path) -> Result<(Vec<BackupTarget>, bool, usize, usize, bool)> {
     let mut file =
         File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
     let mut bytes = Vec::new();
@@ -211,36 +235,32 @@ fn parse_targets_preview(path: &Path) -> Result<(Vec<BackupTarget>, bool, usize)
     }
 
     let text = reg_file::decode_text(&bytes);
-    let (targets, target_truncated, deletes) = parse_targets_from_text(&text, PREVIEW_TARGETS);
-    Ok((targets, byte_truncated || target_truncated, deletes))
+    let (targets, target_truncated, deletes, value_deletes) =
+        parse_targets_from_text(&text, PREVIEW_TARGETS);
+    Ok((
+        targets,
+        byte_truncated || target_truncated,
+        deletes,
+        value_deletes,
+        reg_file::cleanup_candidate_text(&text),
+    ))
 }
 
-fn parse_targets(path: &Path) -> Result<(Vec<BackupTarget>, bool, usize)> {
-    let mut file =
-        File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take(MAX_BACKUP_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
-    let byte_truncated = bytes.len() as u64 > MAX_BACKUP_BYTES;
-    if byte_truncated {
-        bytes.truncate(MAX_BACKUP_BYTES as usize);
-    }
-
-    let text = reg_file::decode_text(&bytes);
-    let (targets, target_truncated, deletes) = parse_targets_from_text(&text, TARGET_LIMIT);
-    Ok((targets, byte_truncated || target_truncated, deletes))
-}
-
-fn parse_targets_from_text(text: &str, target_limit: usize) -> (Vec<BackupTarget>, bool, usize) {
+fn parse_targets_from_text(
+    text: &str,
+    target_limit: usize,
+) -> (Vec<BackupTarget>, bool, usize, usize) {
     let mut targets = Vec::new();
     let mut seen = BTreeSet::new();
     let mut truncated = false;
     let mut deletes = 0_usize;
+    let mut value_deletes = 0_usize;
 
     for line in text.lines() {
         let line = line.trim().trim_start_matches('\u{feff}');
+        if is_value_delete(line) {
+            value_deletes += 1;
+        }
         let Some(rest) = line.strip_prefix('[') else {
             continue;
         };
@@ -271,69 +291,138 @@ fn parse_targets_from_text(text: &str, target_limit: usize) -> (Vec<BackupTarget
         targets.push(target);
     }
 
-    (targets, truncated, deletes)
+    (targets, truncated, deletes, value_deletes)
 }
 
-fn covering_targets(targets: &[BackupTarget]) -> Vec<BackupTarget> {
-    let mut sorted = targets.to_vec();
-    sorted.sort_by(|left, right| {
-        left.hive
-            .short()
-            .cmp(right.hive.short())
-            .then_with(|| left.path.to_lowercase().cmp(&right.path.to_lowercase()))
-    });
-    let mut roots: Vec<BackupTarget> = Vec::new();
-    for target in sorted {
-        let path = target.path.to_lowercase();
-        let covered = roots.iter().any(|root| {
-            root.hive == target.hive && {
-                let root_path = root.path.to_lowercase();
-                path == root_path || path.starts_with(&format!("{root_path}\\"))
-            }
-        });
-        if !covered {
-            roots.push(target);
-        }
-    }
-    roots
+fn is_value_delete(line: &str) -> bool {
+    registry_import::value_delete_line(line)
 }
 
 pub fn restore_registry(backup: &RegistryBackup) -> Result<RestoreReport> {
     restore_registry_at(backup, &config::backups_dir())
 }
 
-fn restore_registry_at(backup: &RegistryBackup, backups_root: &Path) -> Result<RestoreReport> {
-    ensure_inside(backup.path.as_path(), backups_root)?;
-    let (targets, truncated, _deletes) = parse_targets(&backup.path)?;
-    if targets.is_empty() {
-        bail!("В файле .reg не удалось определить разделы; восстановление отменено");
+/// Rebuilds metadata for one `.reg` file inside the backup directory.
+pub fn inspect_backup(path: &Path) -> Result<RegistryBackup> {
+    inspect_backup_at(&config::backups_dir(), path)
+}
+
+fn inspect_backup_at(root: &Path, path: &Path) -> Result<RegistryBackup> {
+    ensure_inside(path, root)?;
+    let mut backup = read_backup(root, path)?;
+    if backup.cleanup_only {
+        bail!(reg_file::cleanup_backup_notice());
     }
-    if truncated {
+    let preview = registry_import::preview_at(path, root)?;
+    if preview.cleanup_candidate_backup {
+        bail!(reg_file::cleanup_backup_notice());
+    }
+    if preview.skipped_keys > 0 || preview.skipped_values > 0 {
+        bail!("Не все данные .reg распознаны; восстановление отменено.");
+    }
+    let Some(view) = preview.provenance else {
         bail!(
-            "Файл бэкапа распознан не полностью; восстановление отменено, \
-             чтобы не перезаписать разделы без страховых копий"
+            "В .reg не указано 32/64-bit представление. Для устаревшей или внешней копии явно выберите нужное представление в редакторе и используйте импорт."
+        );
+    };
+    if preview.delete_count() > 0 {
+        bail!(
+            "Файл удаляет целые разделы; восстановление отключено до поддержки точного восстановления прав доступа."
         );
     }
+    backup.hash = Some(preview.hash);
+    backup.view = Some(view);
+    backup.size = preview.size;
+    backup.targets = preview
+        .keys
+        .iter()
+        .map(|key| BackupTarget {
+            hive: key.hive,
+            path: key.path.clone(),
+        })
+        .collect();
+    backup.truncated = false;
+    backup.deletes = preview.delete_count();
+    backup.value_deletes = preview.deleted_value_count();
+    backup.authority = preview.authority;
+    Ok(backup)
+}
 
-    let stamp = crate::core::unique_stamp();
-    let safety_dir = backups_root.join(format!("pre-restore-{stamp}"));
-    let mut report = RestoreReport::default();
+/// Restore only confirmed-deleted values, using a manifest digest retained in
+/// the cleanup result in memory. Never recalculate authorization from disk.
+pub fn restore_backup_directory(
+    dir: &Path,
+    receipt: &crate::core::registry::UndoReceipt,
+) -> Result<(usize, usize)> {
+    if !dir.is_dir() {
+        bail!("Каталог бэкапа не найден: {}", dir.display());
+    }
+    ensure_inside_root(dir, &config::backups_dir())?;
+    crate::core::registry::undo_cleanup_directory(dir, receipt)
+}
 
-    for target in covering_targets(&targets) {
-        if registry_editor::open_key(target.hive, &target.path).is_err() {
-            continue;
-        }
-        let path = registry_editor::backup_key_to(target.hive, &target.path, &safety_dir)?;
-        report.safety_backups.push(path);
+fn restore_registry_at(backup: &RegistryBackup, backups_root: &Path) -> Result<RestoreReport> {
+    restore_registry_with(
+        backup,
+        backups_root,
+        &super::registry_policy::Actor::current,
+    )
+}
+
+fn restore_registry_with(
+    backup: &RegistryBackup,
+    backups_root: &Path,
+    read_actor: &dyn Fn() -> Result<super::registry_policy::Actor>,
+) -> Result<RestoreReport> {
+    ensure_inside(backup.path.as_path(), backups_root)?;
+    let relative = backup
+        .path
+        .strip_prefix(backups_root)
+        .context("backup path is outside the inventory root")?;
+    if backup.cleanup_only
+        || reg_file::cleanup_candidate_path(relative)
+        || reg_file::legacy_cleanup_filename(relative)
+    {
+        bail!(reg_file::cleanup_backup_notice());
     }
 
-    registry_editor::import_reg_file(&backup.path)?;
+    let Some(expected_hash) = backup.hash else {
+        bail!("Перед восстановлением требуется полный предпросмотр.");
+    };
+    let preview = registry_import::preview_at(&backup.path, backups_root)?;
+    if preview.cleanup_candidate_backup {
+        bail!(reg_file::cleanup_backup_notice());
+    }
+    if preview.hash != expected_hash || preview.provenance != backup.view || backup.view.is_none() {
+        bail!(
+            "Файл бэкапа или его представление изменилось после предпросмотра; восстановление отменено."
+        );
+    }
+    if preview.skipped_keys > 0
+        || preview.skipped_values > 0
+        || preview.delete_count() != backup.deletes
+        || preview.deleted_value_count() != backup.value_deletes
+    {
+        bail!("Содержимое .reg не совпадает с подтверждённым предпросмотром.");
+    }
+
+    // One AST determines the scope, deletion counts and exact view for both
+    // confirmation and mutation. Import makes the safety copies in that view.
+    let bound = backup
+        .authority
+        .as_ref()
+        .context(super::registry_policy::manual_blocked())?;
+    let imported =
+        registry_import::import_bound_at(&preview, backups_root, false, bound, read_actor)?;
+    let report = RestoreReport {
+        safety_backups: imported.backup_paths,
+    };
 
     journal(json!({
         "ts": Utc::now().to_rfc3339(),
         "event": "backup_restored",
         "backup": backup.path.display().to_string(),
-        "keys": targets.iter().map(|target| format!("{}\\{}", target.hive.short(), target.path)).collect::<Vec<_>>(),
+        "keys": backup.targets.iter().map(target_display).collect::<Vec<_>>(),
         "safety_backups": report.safety_backups.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
     }));
 
@@ -359,12 +448,17 @@ fn ensure_inside(path: &Path, root: &Path) -> Result<()> {
     if !path.is_file() {
         bail!("Файл бэкапа не найден: {}", path.display());
     }
+    ensure_inside_root(path, root)?;
+    Ok(())
+}
+
+fn ensure_inside_root(path: &Path, root: &Path) -> Result<()> {
     let canonical_root = fs::canonicalize(root)
         .with_context(|| format!("не удалось проверить {}", root.display()))?;
     let canonical_path = fs::canonicalize(path)
         .with_context(|| format!("не удалось проверить {}", path.display()))?;
-    if !canonical_path.starts_with(&canonical_root) {
-        bail!("Файл бэкапа находится вне каталога бэкапов");
+    if !crate::core::path_guard::is_within(&canonical_path, &canonical_root) {
+        bail!("Путь находится вне каталога бэкапов: {}", path.display());
     }
     Ok(())
 }
@@ -507,6 +601,8 @@ fn journal(event: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::registry_editor;
+    const TARGET_LIMIT: usize = 200_000;
 
     #[test]
     fn parses_utf16_targets() {
@@ -516,10 +612,12 @@ mod tests {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
         let decoded = reg_file::decode_text(&bytes);
-        let (targets, truncated, deletes) = parse_targets_from_text(&decoded, TARGET_LIMIT);
+        let (targets, truncated, deletes, value_deletes) =
+            parse_targets_from_text(&decoded, TARGET_LIMIT);
 
         assert!(!truncated);
         assert_eq!(deletes, 0);
+        assert_eq!(value_deletes, 0);
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].hive, EditorHive::Hkcu);
         assert_eq!(targets[0].path, r"Software\ChipClean\Test");
@@ -527,11 +625,13 @@ mod tests {
 
     #[test]
     fn deduplicates_and_skips_unknown_hives() {
-        let text = "[HKEY_CURRENT_USER\\Software\\A]\n[HKCU\\Software\\A]\n[HKEY_FAKE\\X]\n[-HKEY_LOCAL_MACHINE\\SOFTWARE\\B]\n";
-        let (targets, truncated, deletes) = parse_targets_from_text(text, TARGET_LIMIT);
+        let text = "[HKEY_CURRENT_USER\\Software\\A]\n\"Gone\"=-\n[HKCU\\Software\\A]\n[HKEY_FAKE\\X]\n[-HKEY_LOCAL_MACHINE\\SOFTWARE\\B]\n";
+        let (targets, truncated, deletes, value_deletes) =
+            parse_targets_from_text(text, TARGET_LIMIT);
 
         assert!(!truncated);
         assert_eq!(deletes, 1);
+        assert_eq!(value_deletes, 1);
         assert_eq!(targets.len(), 2);
         assert_eq!(targets[1].hive, EditorHive::Hklm);
         assert_eq!(targets[1].path, r"SOFTWARE\B");
@@ -569,26 +669,19 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let backup_path =
-            registry_editor::backup_key_to(EditorHive::Hkcu, &path, dir.path()).unwrap();
-        let backup = RegistryBackup {
-            path: backup_path,
-            label: "test".to_owned(),
-            group: "test".to_owned(),
-            created_at: None,
-            size: 0,
-            targets: vec![BackupTarget {
-                hive: EditorHive::Hkcu,
-                path: path.clone(),
-            }],
-            truncated: false,
-            deletes: 0,
-        };
+            registry_editor::backup_key_to(EditorHive::Hkcu, &path, dir.path(), true).unwrap();
+        let mut backup = inspect_backup_at(dir.path(), &backup_path).unwrap();
+        let actor = super::super::registry_policy::Actor::fixture_user();
+        backup.authority = Some(
+            super::super::registry_policy::BoundView::new(actor.clone(), backup.view.unwrap())
+                .unwrap(),
+        );
 
         let key = CURRENT_USER.options().read().write().open(&path).unwrap();
         key.set_string("Value", "after").unwrap();
         drop(key);
 
-        let report = restore_registry_at(&backup, dir.path()).unwrap();
+        let report = restore_registry_with(&backup, dir.path(), &|| Ok(actor.clone())).unwrap();
         assert!(!report.safety_backups.is_empty());
 
         let key = CURRENT_USER.open(&path).unwrap();
@@ -598,42 +691,202 @@ mod tests {
     }
 
     #[test]
-    fn covering_targets_keeps_only_top_most_roots() {
-        let targets = vec![
-            BackupTarget {
-                hive: EditorHive::Hkcu,
-                path: r"Software\A\B\C".to_owned(),
-            },
-            BackupTarget {
-                hive: EditorHive::Hkcu,
-                path: r"Software\A".to_owned(),
-            },
-            BackupTarget {
-                hive: EditorHive::Hkcu,
-                path: r"Software\A\B".to_owned(),
-            },
-            BackupTarget {
-                hive: EditorHive::Hkcu,
-                path: r"Software\X".to_owned(),
-            },
-            BackupTarget {
-                hive: EditorHive::Hklm,
-                path: r"SOFTWARE\A".to_owned(),
-            },
-        ];
-        let roots = covering_targets(&targets);
-        let labels: Vec<String> = roots
-            .iter()
-            .map(|target| format!("{}\\{}", target.hive.short(), target.path))
-            .collect();
-        assert_eq!(
-            labels,
-            vec![
-                r"HKCU\Software\A".to_owned(),
-                r"HKCU\Software\X".to_owned(),
-                r"HKLM\SOFTWARE\A".to_owned(),
-            ]
+    fn selected_backup_uses_full_ast_and_no_inventory_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.reg");
+        let text = concat!(
+            "Windows Registry Editor Version 5.00\r\n",
+            "; ChipClean-RegistryView: wow32\r\n",
+            "[HKEY_CURRENT_USER\\Software\\A]\r\n",
+            "\"a=b\"=-\r\n"
         );
+        fs::write(&path, text).unwrap();
+        let inventory = read_backup(dir.path(), &path).unwrap();
+        assert!(inventory.hash.is_none());
+        let selected = inspect_backup_at(dir.path(), &path).unwrap();
+        assert_eq!(selected.value_deletes, 1);
+        assert_eq!(selected.view, Some(RegistryView::Wow32));
+        assert_eq!(selected.hash, Some(hash::sha256_bytes(text.as_bytes())));
+    }
+
+    #[test]
+    fn cleanup_candidate_copies_cannot_bypass_targeted_undo() {
+        // Only file fixtures. The restore guard must reject before any
+        // registry query or mutation. Use an empty parsed section and pass
+        // no real value data, so even a regression cannot write anything.
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("REGISTRY-canceled");
+        let current = root.path().join("registry-cleanup-test");
+        fs::create_dir(&legacy).unwrap();
+        fs::create_dir(&current).unwrap();
+        let cases = [
+            (legacy.join("old.reg"), false),
+            (current.join("new.reg"), true),
+            (root.path().join("moved-copy.reg"), true),
+            (root.path().join("001-legacy-copy.reg"), false),
+        ];
+        for (file, marked) in cases {
+            let text = format!(
+                "Windows Registry Editor Version 5.00\r\n; ChipClean-RegistryView: {}\r\n{}\r\n[HKEY_CURRENT_USER\\Software\\ChipCleanTestNeverOpened]\r\n",
+                crate::core::registry_export::ExportView::Native.provenance(),
+                if marked {
+                    reg_file::CLEANUP_BACKUP_MARKER
+                } else {
+                    ""
+                },
+            );
+            let bytes = crate::core::registry_export::encode_reg_file(&text);
+            fs::write(&file, &bytes).unwrap();
+            let mut item = read_backup(root.path(), &file).unwrap();
+            assert!(item.cleanup_only, "{}", file.display());
+            assert_eq!(
+                inspect_backup_at(root.path(), &file)
+                    .unwrap_err()
+                    .to_string(),
+                reg_file::cleanup_backup_notice()
+            );
+            let mut preview = registry_import::preview_at(&file, root.path()).unwrap();
+            assert!(preview.cleanup_candidate_backup);
+            item.cleanup_only = false;
+            item.hash = Some(preview.hash);
+            item.view = preview.provenance;
+            assert_eq!(
+                restore_registry_at(&item, root.path())
+                    .unwrap_err()
+                    .to_string(),
+                reg_file::cleanup_backup_notice()
+            );
+            // Clear all AST keys before direct calls: a test failure must
+            // never result in a registry open, create, or value mutation.
+            preview.keys.clear();
+            // The core must reject even if a stale/forged UI preview says
+            // this is not cleanup data. Its real file hash remains current.
+            preview.cleanup_candidate_backup = false;
+            assert_eq!(
+                registry_import::fixture_import_at(&preview, root.path(), false)
+                    .unwrap_err()
+                    .to_string(),
+                reg_file::cleanup_backup_notice()
+            );
+            assert_eq!(
+                registry_import::fixture_import_at(&preview, root.path(), true)
+                    .unwrap_err()
+                    .to_string(),
+                reg_file::cleanup_backup_notice()
+            );
+            assert_eq!(fs::read(&file).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn unrelated_external_numbered_reg_remains_a_manual_preview() {
+        // An external numbered name is ambiguous, not proof this is a
+        // cleanup copy. It can reach explicit import confirmation. Empty
+        // AST ensures this test can never access the registry.
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let file = other.path().join("001-unrelated.reg");
+        let text = "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\ChipCleanTestNeverOpened]\r\n";
+        fs::write(&file, text).unwrap();
+        let mut preview = registry_import::preview_at(&file, root.path()).unwrap();
+        assert!(!preview.cleanup_candidate_backup);
+        assert_eq!(preview.keys.len(), 1);
+        assert_eq!(preview.keys[0].path, r"Software\ChipCleanTestNeverOpened");
+        let bound = super::super::registry_policy::BoundView::new(
+            super::super::registry_policy::Actor::fixture_user(),
+            preview.view,
+        )
+        .unwrap();
+        assert!(
+            registry_import::validate_manual_scope_batch(std::slice::from_ref(&preview), &bound)
+                .is_ok()
+        );
+        // Matching file hash alone must not authorize a forged empty AST.
+        preview.keys.clear();
+        assert_eq!(
+            registry_import::fixture_import_at(&preview, root.path(), true)
+                .unwrap_err()
+                .to_string(),
+            registry_import::confirmed_preview_mismatch()
+        );
+    }
+
+    #[test]
+    fn refuses_legacy_directory_without_targeted_undo_manifest() {
+        let _guard = crate::core::registry_test_guard();
+        use windows_registry::CURRENT_USER;
+
+        let unique = format!(
+            "ChipCleanUndoDir-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let path = format!(r"Software\{unique}");
+        let key = CURRENT_USER.create(&path).unwrap();
+        key.set_string("Value", "before").unwrap();
+        drop(key);
+
+        let dir = config::backups_dir().join(format!("registry-test-{unique}"));
+        fs::create_dir_all(&dir).unwrap();
+        registry_editor::backup_key_to(EditorHive::Hkcu, &path, &dir, true).unwrap();
+
+        let key = CURRENT_USER.options().read().write().open(&path).unwrap();
+        key.set_string("Value", "after").unwrap();
+        drop(key);
+
+        assert!(crate::core::registry::legacy_fixture_undo(&dir).is_err());
+        let key = CURRENT_USER.open(&path).unwrap();
+        assert_eq!(key.get_string("Value").unwrap(), "after");
+        drop(key);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = CURRENT_USER.remove_tree(&path);
+    }
+
+    #[test]
+    fn restore_refuses_a_backup_changed_after_preview() {
+        let _guard = crate::core::registry_test_guard();
+        use windows_registry::CURRENT_USER;
+
+        let unique = format!(
+            "ChipCleanRollbackHash-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_micros()
+        );
+        let path = format!(r"Software\{unique}");
+        let key = CURRENT_USER.create(&path).unwrap();
+        key.set_string("Value", "before").unwrap();
+        drop(key);
+
+        let dir = tempfile::tempdir().unwrap();
+        let backup_path =
+            registry_editor::backup_key_to(EditorHive::Hkcu, &path, dir.path(), true).unwrap();
+        let digest = hash::sha256_file(&backup_path).unwrap();
+        let backup = RegistryBackup {
+            authority: None,
+            path: backup_path.clone(),
+            label: "test".to_owned(),
+            group: "test".to_owned(),
+            created_at: None,
+            size: 0,
+            hash: Some(digest),
+            view: Some(RegistryView::Native.concrete()),
+            cleanup_only: false,
+            targets: vec![BackupTarget {
+                hive: EditorHive::Hkcu,
+                path: path.clone(),
+            }],
+            truncated: false,
+            deletes: 0,
+            value_deletes: 0,
+        };
+
+        let mut changed = fs::read(&backup_path).unwrap();
+        changed.push(0);
+        fs::write(&backup_path, changed).unwrap();
+
+        assert!(restore_registry_at(&backup, dir.path()).is_err());
+        let _ = CURRENT_USER.remove_tree(&path);
     }
 
     #[test]
@@ -642,14 +895,19 @@ mod tests {
         let backup_path = dir.path().join("empty.reg");
         fs::write(&backup_path, "Windows Registry Editor Version 5.00\n").unwrap();
         let backup = RegistryBackup {
+            authority: None,
             path: backup_path,
             label: "empty".to_owned(),
             group: "test".to_owned(),
             created_at: None,
             size: 0,
+            hash: None,
+            view: None,
+            cleanup_only: false,
             targets: Vec::new(),
             truncated: false,
             deletes: 0,
+            value_deletes: 0,
         };
         assert!(restore_registry_at(&backup, dir.path()).is_err());
     }

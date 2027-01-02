@@ -14,14 +14,21 @@ use crate::{
         scanner::ScanOutcome,
         state::{CleanState, CleanupState, ConfirmStage, ScanState},
     },
+    i18n::tr,
     theme::*,
     ui::{common, format, widgets},
 };
 
-pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
+pub fn show(
+    ui: &mut Ui,
+    cleanup: &mut CleanupState,
+    settings: &mut Settings,
+    settings_editable: bool,
+) {
+    let was_open = cleanup.pending_cleanup.is_some();
     common::page_header(ui, Page::Cleanup);
 
-    summary(ui, cleanup, settings);
+    summary(ui, cleanup, settings, settings_editable);
 
     if cleanup.selected_count() == 0 {
         ui.add_space(12.0);
@@ -73,24 +80,66 @@ pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                         }
                     });
 
+                    // Informational only: Windows-managed data and recovery files
+                    // are never rendered as toggles or included in max-mode totals.
+                    match group {
+                        Group::System => {
+                            widgets::inline_hint(ui, ph::INFO, tr(
+                                "Временные папки: вручную доступны файлы не моложе 24 часов; для всех фоновых целей минимум 7 дней.",
+                                "Temp folders: manual cleanup requires at least 24 hours; all scheduled targets require at least 7 days.",
+                            ), TEXT_MUTED);
+                            if let Some(text) = CategoryId::WindowsOld.general_guidance() {
+                                widgets::inline_hint(ui, ph::INFO, text, TEXT_MUTED);
+                            }
+                        }
+                        Group::Personal => {
+                            if let Some(text) = CategoryId::Quarantine.general_guidance() {
+                                widgets::inline_hint(ui, ph::INFO, text, TEXT_MUTED);
+                            }
+                        }
+                        Group::Browsers => {}
+                    }
                     ui.add_space(16.0);
                 }
             });
     }
 
-    if cleanup.pending_cleanup.is_some() {
+    if cleanup.pending_cleanup.is_some()
+        && !cleanup.confirmation_matches(settings.downloads_older_than_days)
+    {
+        cleanup.cancel_cleanup_confirmation();
+        cleanup.clean = CleanState::Failed(
+            tr(
+                "Выбор или настройки изменились. Подтвердите новый план после сканирования.",
+                "The selection or settings changed. Scan and confirm a new plan.",
+            )
+            .to_owned(),
+        );
+    }
+
+    if widgets::modal_ready(
+        ui.ctx(),
+        "cleanup",
+        was_open,
+        cleanup.pending_cleanup.is_some(),
+    ) {
         confirmation_modal(ui.ctx(), cleanup, settings.downloads_older_than_days);
     }
 }
 
-fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
+fn summary(
+    ui: &mut Ui,
+    cleanup: &mut CleanupState,
+    settings: &mut Settings,
+    settings_editable: bool,
+) {
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     let heading = if cleanup.results.is_empty() {
                         format!(
@@ -115,8 +164,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                     status_line(ui, cleanup);
                 });
 
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
+                ui.horizontal_wrapped(
                     |ui| {
                         let scanning = cleanup.is_scanning();
                         let cleaning = cleanup.is_cleaning();
@@ -148,7 +196,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                             {
                                 cleanup.cancel_scan();
                             }
-                        } else if cleanup.can_clean() {
+                        } else if cleanup.can_clean_for(settings.downloads_older_than_days) {
                             if widgets::primary_button(
                                 ui,
                                 "Очистить",
@@ -157,7 +205,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                             )
                             .clicked()
                             {
-                                cleanup.request_cleanup();
+                                cleanup.request_cleanup(settings.downloads_older_than_days);
                             }
                             ui.add_space(8.0);
                             if widgets::secondary_button_icon(
@@ -186,12 +234,12 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
 
                         ui.add_space(14.0);
                         let mut max_cleanup = settings.max_cleanup;
-                        if widgets::switch(ui, &mut max_cleanup, "Максимальная чистка")
-                            && !busy
-                        {
-                            settings.max_cleanup = max_cleanup;
-                            cleanup.set_max_cleanup(max_cleanup);
-                        }
+                        ui.add_enabled_ui(settings_editable && !busy, |ui| {
+                            if widgets::switch(ui, &mut max_cleanup, "Максимальная чистка") && settings_editable && !busy {
+                                settings.max_cleanup = max_cleanup;
+                                cleanup.set_max_cleanup(max_cleanup);
+                            }
+                        });
                     },
                 );
             });
@@ -265,11 +313,18 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
             ui.add_space(10.0);
 
             if !cleanup.is_cleaning() {
+                let warnings = cleanup.selected_plan_warnings();
+                for warning in warnings.iter().take(3) {
+                    widgets::inline_hint(ui, ph::WARNING, warning, WARNING);
+                }
+                if warnings.len() > 3 {
+                    widgets::inline_hint(ui, ph::INFO, crate::i18n::tr("Есть другие недоступные каталоги.", "Other folders are unavailable."), TEXT_MUTED);
+                }
                 if cleanup.selected_has_extra_confirmation() {
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
-                        "Для «Загрузок», корзины и карантина потребуется отдельное подтверждение.",
+                        tr("Для «Загрузок» и корзины потребуется отдельное подтверждение.", "Downloads and the Recycle Bin require separate confirmation."),
                         WARNING,
                     );
                 }
@@ -278,7 +333,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
-                        "«Windows.old» и «Загруженные обновления» потребуют отдельного подтверждения.",
+                        tr("Для расширенного раздела потребуется отдельное подтверждение.", "An advanced category requires separate confirmation."),
                         WARNING,
                     );
                 }
@@ -287,20 +342,17 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                     widgets::inline_hint(
                         ui,
                         ph::WARNING,
-                        "Максимальная чистка выбирает все разделы, включая «Загрузки», корзину, Windows.old и обновления.",
+                        tr("Максимальная очистка выбирает все доступные разделы, включая «Загрузки» и корзину. Пакеты обновлений, кэш доставки, Windows.old и карантин исключены.", "Maximum cleanup selects all available categories, including Downloads and the Recycle Bin. Update packages, the delivery cache, Windows.old and quarantine are excluded."),
                         WARNING,
                     );
                 }
 
-                if !cleanup.results.is_empty()
-                    && !cleanup.can_clean()
-                    && !cleanup.is_scanning()
-                    && !cleanup.selected.is_empty()
+                if cleanup.needs_rescan(settings.downloads_older_than_days) && !cleanup.is_scanning()
                 {
                     widgets::inline_hint(
                         ui,
                         ph::INFO,
-                        "Выбор изменился. Запустите сканирование заново, чтобы очистить новые разделы.",
+                        tr("Выбор или срок хранения изменились. Запустите сканирование заново.", "The selection or retention period changed. Scan again."),
                         TEXT_MUTED,
                     );
                 }
@@ -344,6 +396,14 @@ fn status_line(ui: &mut Ui, cleanup: &CleanupState) {
                     format::files(*files),
                     format::elapsed(*elapsed)
                 )
+            } else if *errors > 0 {
+                crate::trf!(
+                    "Очистка частичная · удалено {} · {} · {}",
+                    "Cleanup incomplete · removed {} · {} · {}",
+                    format::bytes(*bytes),
+                    format::files(*files),
+                    format::elapsed(*elapsed)
+                )
             } else {
                 format!(
                     "Очищено {} · {} · {}",
@@ -353,14 +413,22 @@ fn status_line(ui: &mut Ui, cleanup: &CleanupState) {
                 )
             };
             if *errors > 0 {
-                text.push_str(&format!(" · ошибок: {errors}"));
+                text.push_str(&crate::trf!(
+                    " · не удалено / ошибки: {}",
+                    " · not removed / errors: {}",
+                    errors
+                ));
             }
 
-            ui.label(RichText::new(text).font(font(10.5)).color(if *cancelled {
-                WARNING
-            } else {
-                TEXT_MUTED
-            }));
+            ui.label(
+                RichText::new(text)
+                    .font(font(10.5))
+                    .color(if *cancelled || *errors > 0 {
+                        WARNING
+                    } else {
+                        TEXT_MUTED
+                    }),
+            );
         }
         CleanState::Failed(message) => {
             ui.label(RichText::new(message).font(font(10.5)).color(ACCENT));
@@ -508,6 +576,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
     let (total_bytes, total_files, total_errors) = cleanup.cleanable_totals();
     let has_sensitive = !sensitive_categories.is_empty();
     let has_advanced = !advanced_categories.is_empty();
+    let has_bulk = cleanup.cleanable_has_bulk();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Action {
@@ -573,8 +642,10 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     warning_box(
                         ui,
                         WARNING,
-                        &format!(
-                            "{total_errors} объектов были недоступны при сканировании и не будут удалены."
+                        &crate::trf!(
+                            "Сканирование частичное: недоступные объекты/каталоги ({}). Они не будут удалены.",
+                            "Scan coverage is partial: {} unavailable items or folders. They will not be deleted.",
+                            total_errors
                         ),
                     );
                 }
@@ -583,7 +654,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     warning_box(
                         ui,
                         WARNING,
-                        "В выборке есть расширенные разделы: загруженные обновления и Windows.old. Для них потребуется отдельное подтверждение.",
+                        tr("Для расширенных разделов нужен отдельный шаг подтверждения.", "Advanced categories require a separate confirmation step."),
                     );
                 }
 
@@ -598,7 +669,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Правила разделов применяются заново: новые временные файлы также могут попасть под очистку.",
+                        tr("Будут удалены только найденные при сканировании файлы, не изменённые после проверки. Для полной очистки текущей корзины потребуется отдельное подтверждение.", "Only scanned files that have not changed will be deleted. Emptying the current Recycle Bin requires separate confirmation."),
                     )
                     .font(font(8.5))
                     .color(TEXT_DIM),
@@ -606,10 +677,11 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let needs_ack = has_sensitive || has_advanced;
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::secondary_button(ui, "Отмена").clicked() {
+                            action = Action::Cancel;
+                        }
+                        let needs_ack = has_sensitive || has_advanced || has_bulk;
                             let label = if needs_ack { "Продолжить" } else { "Очистить" };
                             if widgets::primary_button(ui, label, ph::TRASH, true).clicked() {
                                 action = if needs_ack {
@@ -618,12 +690,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                                     Action::Start
                                 };
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Отмена").clicked() {
-                                action = Action::Cancel;
-                            }
-                        },
-                    );
+});
                 });
             }
             ConfirmStage::Sensitive => {
@@ -641,23 +708,14 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     .any(|category| category.id == CategoryId::Downloads)
                 {
                     notes.push(format!(
-                        "Из «Загрузок» будут удалены только файлы старше {downloads_days} дн. на верхнем уровне."
+                        "Из «Загрузок» будут удалены только проверенные файлы старше {downloads_days} дн. на верхнем уровне, если они не изменились."
                     ));
                 }
                 if sensitive_categories
                     .iter()
                     .any(|category| category.id == CategoryId::RecycleBin)
                 {
-                    notes.push("Корзина будет очищена полностью.".to_owned());
-                }
-                if sensitive_categories
-                    .iter()
-                    .any(|category| category.id == CategoryId::Quarantine)
-                {
-                    notes.push(
-                        "Карантин ChipClean будет очищен безвозвратно; восстановить объекты будет нельзя."
-                            .to_owned(),
-                    );
+                    notes.push(tr("Отдельно подтвердите полную очистку текущей корзины на следующем шаге.", "Confirm emptying the entire current Recycle Bin in a separate step.").to_owned());
                 }
 
                 ui.add_space(14.0);
@@ -699,10 +757,11 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let label = if has_advanced {
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::secondary_button(ui, "Назад").clicked() {
+                            action = Action::Back;
+                        }
+                        let label = if has_advanced || has_bulk {
                                 "Продолжить"
                             } else {
                                 "Удалить"
@@ -716,18 +775,13 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                             .clicked()
                                 && cleanup.sensitive_ack
                             {
-                                action = if has_advanced {
+                                action = if has_advanced || has_bulk {
                                     Action::Next
                                 } else {
                                     Action::Start
                                 };
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Назад").clicked() {
-                                action = Action::Back;
-                            }
-                        },
-                    );
+});
                 });
             }
             ConfirmStage::Advanced => {
@@ -735,35 +789,8 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     ui,
                     ph::WARNING,
                     "Расширенные разделы",
-                    "Windows.old и загруженные обновления удаляются без возможности отката.",
+                    tr("Проверьте выбранные файлы перед удалением.", "Review the selected files before deletion."),
                     WARNING,
-                );
-
-                let mut notes = Vec::new();
-                if advanced_categories
-                    .iter()
-                    .any(|category| category.id == CategoryId::WindowsOld)
-                {
-                    notes.push(
-                        "Windows.old хранит предыдущую версию системы: после удаления откат Windows станет невозможен."
-                            .to_owned(),
-                    );
-                }
-                if advanced_categories
-                    .iter()
-                    .any(|category| category.id == CategoryId::UpdateCache)
-                {
-                    notes.push(
-                        "Загруженные обновления будут скачаны заново при следующей проверке."
-                            .to_owned(),
-                    );
-                }
-
-                ui.add_space(14.0);
-                ui.label(
-                    RichText::new(notes.join(" "))
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
                 );
 
                 ui.add_space(12.0);
@@ -793,31 +820,50 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 widgets::confirmation_checkbox(
                     ui,
                     &mut cleanup.advanced_ack,
-                    "Я понимаю, что откат Windows и повторная загрузка обновлений будут недоступны",
+                    tr("Я разрешаю удалить указанные файлы без корзины", "I authorize deleting the listed files without the Recycle Bin"),
                 );
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if widgets::primary_button(
+                    ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Назад").clicked() {
+                                action = Action::Back;
+                            }
+if widgets::primary_button(
                                 ui,
-                                "Удалить",
+                                if has_bulk { "Продолжить" } else { "Удалить" },
                                 ph::TRASH,
                                 cleanup.advanced_ack,
                             )
                             .clicked()
                                 && cleanup.advanced_ack
                             {
-                                action = Action::Start;
+                                action = if has_bulk { Action::Next } else { Action::Start };
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Назад").clicked() {
-                                action = Action::Back;
-                            }
-                        },
-                    );
+});
+                });
+            }
+            ConfirmStage::Bulk => {
+                modal_header(ui, ph::TRASH, tr("Полная очистка корзины", "Empty the Recycle Bin"), tr("Отдельное действие Windows", "Separate Windows operation"), ACCENT);
+                ui.add_space(12.0);
+                if let Some(outcome) = cleanup.results.get(&CategoryId::RecycleBin) {
+                    ui.label(format!("По сканированию: {} · {}", format::bytes(outcome.bytes), format::files(outcome.files)));
+                }
+                warning_box(ui, WARNING, tr("Windows очищает корзину целиком, а не утверждённые поимённо объекты. Перед вызовом проверим количество и размер. Если они изменились, очистка будет отменена. Содержимое может измениться между проверкой и системной операцией.", "Windows empties the entire Recycle Bin, not individual approved items. The item count and total size are checked first; if they changed, cleanup stops. Its contents can still change between the check and the Windows operation."));
+                ui.add_space(10.0);
+                widgets::confirmation_checkbox(ui, &mut cleanup.bulk_ack, tr("Я отдельно подтверждаю полное удаление текущего содержимого корзины", "I separately confirm deleting all current Recycle Bin contents."));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::secondary_button(ui, tr("Назад", "Back")).clicked() {
+                            action = Action::Back;
+                        }
+                        if widgets::primary_button(
+                            ui, tr("Очистить", "Empty"), ph::TRASH, cleanup.bulk_ack,
+                        ).clicked() && cleanup.bulk_ack {
+                            action = Action::Start;
+                        }
+                    });
                 });
             }
         }
@@ -837,6 +883,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 cleanup.pending_cleanup = Some(ConfirmStage::Review);
                 cleanup.sensitive_ack = false;
                 cleanup.advanced_ack = false;
+                cleanup.bulk_ack = false;
             }
             ConfirmStage::Advanced => {
                 cleanup.pending_cleanup = Some(if has_sensitive {
@@ -845,6 +892,23 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                     ConfirmStage::Review
                 });
                 cleanup.advanced_ack = false;
+                cleanup.bulk_ack = false;
+                if !has_sensitive {
+                    cleanup.sensitive_ack = false;
+                }
+            }
+            ConfirmStage::Bulk => {
+                cleanup.pending_cleanup = Some(if has_advanced {
+                    ConfirmStage::Advanced
+                } else if has_sensitive {
+                    ConfirmStage::Sensitive
+                } else {
+                    ConfirmStage::Review
+                });
+                cleanup.bulk_ack = false;
+                if !has_advanced {
+                    cleanup.advanced_ack = false;
+                }
                 if !has_sensitive {
                     cleanup.sensitive_ack = false;
                 }
@@ -854,26 +918,41 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
             ConfirmStage::Review => {
                 cleanup.pending_cleanup = Some(if has_sensitive {
                     ConfirmStage::Sensitive
-                } else {
+                } else if has_advanced {
                     ConfirmStage::Advanced
+                } else {
+                    ConfirmStage::Bulk
                 });
                 cleanup.sensitive_ack = false;
                 cleanup.advanced_ack = false;
+                cleanup.bulk_ack = false;
             }
             ConfirmStage::Sensitive => {
-                cleanup.pending_cleanup = Some(ConfirmStage::Advanced);
+                cleanup.pending_cleanup = Some(if has_advanced {
+                    ConfirmStage::Advanced
+                } else {
+                    ConfirmStage::Bulk
+                });
                 cleanup.advanced_ack = false;
+                cleanup.bulk_ack = false;
             }
-            ConfirmStage::Advanced => {}
+            ConfirmStage::Advanced => {
+                cleanup.pending_cleanup = Some(ConfirmStage::Bulk);
+                cleanup.bulk_ack = false;
+            }
+            ConfirmStage::Bulk => {}
         },
         Action::Start => {
             if let Err(err) =
                 cleanup.start_clean(downloads_days, cleanup.sensitive_ack, cleanup.advanced_ack)
             {
-                cleanup.pending_cleanup = None;
+                cleanup.cancel_cleanup_confirmation();
                 cleanup.clean = CleanState::Failed(err);
             }
         }
+    }
+    if cleanup.pending_cleanup.is_some_and(|next| next != stage) {
+        widgets::modal_ready(ctx, "cleanup", false, true);
     }
 }
 
@@ -986,13 +1065,13 @@ fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(ph::WARNING)
                         .font(FontId::new(13.0, FontFamily::Proportional))
                         .color(color),
                 );
-                ui.label(RichText::new(text).font(font(9.5)).color(color));
+                ui.add(egui::Label::new(RichText::new(text).font(font(11.0)).color(color)).wrap());
             });
         });
 }

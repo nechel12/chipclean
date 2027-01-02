@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
 };
 
@@ -9,7 +9,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use windows_registry::Type;
 
 use crate::{
     config,
@@ -17,7 +16,10 @@ use crate::{
         fs_atomic, fs_move,
         journal::Journal,
         path_guard,
-        registry::{self, RegistryHive, STARTUP_KEYS},
+        registry::{RegistryHive, STARTUP_KEYS},
+        registry_editor::{self, EditorHive, RegistryView},
+        registry_export::{self, ExportView},
+        registry_import,
     },
 };
 
@@ -115,6 +117,7 @@ pub struct StartupEntry {
 }
 
 pub fn scan_entries() -> Result<Vec<StartupEntry>> {
+    verify_default_profile_storage()?;
     scan_entries_with_store(&config::startup_store_path())
 }
 
@@ -125,7 +128,9 @@ fn scan_entries_with_store(store_path: &Path) -> Result<Vec<StartupEntry>> {
     let mut live_folders: HashSet<PathBuf> = HashSet::new();
 
     for (hive, key_path) in STARTUP_KEYS {
-        let Ok(key) = hive.root().open(*key_path) else {
+        let Ok(Some(key)) =
+            registry_export::open_checked(hive.root(), key_path, ExportView::Native, false, false)
+        else {
             continue;
         };
         let Ok(values) = key.values() else {
@@ -156,6 +161,11 @@ fn scan_entries_with_store(store_path: &Path) -> Result<Vec<StartupEntry>> {
     }
 
     for (source, folder) in startup_folders() {
+        // Hold the verified standard folder and its ancestors in place while
+        // enumerating it; don't follow a junction introduced after the scan.
+        let Ok(_folder_guard) = path_guard::GuardedPath::pin(&folder) else {
+            continue;
+        };
         let Ok(read_dir) = fs::read_dir(&folder) else {
             continue;
         };
@@ -216,10 +226,41 @@ fn scan_entries_with_store(store_path: &Path) -> Result<Vec<StartupEntry>> {
     Ok(entries)
 }
 
+fn validate_user_scope(entry: &StartupEntry) -> Result<()> {
+    let source_allowed = matches!(
+        entry.source,
+        StartupSource::HkcuRun | StartupSource::HkcuRunOnce | StartupSource::UserFolder
+    );
+    let hive_allowed = match &entry.kind {
+        StartupEntryKind::Registry { hive, .. } => *hive == RegistryHive::CurrentUser,
+        StartupEntryKind::Disabled(DisabledEntry {
+            kind: DisabledKind::Registry { hive, .. },
+            ..
+        }) => hive == "HKCU",
+        _ => true,
+    };
+    if !source_allowed || !hive_allowed {
+        bail!(
+            "Изменение общей автозагрузки временно отключено: резервные записи хранятся в профиле пользователя без проверки их происхождения. Используйте штатные средства Windows. Ранее сохранённые данные не изменены; для восстановления проверьте соответствующие файлы карантина и .reg-копии в каталоге ChipClean перед ручным восстановлением."
+        );
+    }
+    Ok(())
+}
+
 pub fn toggle_entry(entry: &StartupEntry) -> Result<String> {
+    validate_user_scope(entry)?;
+    crate::win::unelevated::verify_current_interactive_medium().context("Автозагрузка доступна только для просмотра в окне с повышенными правами. Используйте управление автозагрузкой Windows; ранее сохранённые записи не удаляются.")?;
+    verify_default_profile_storage()?;
+    let _guard = crate::core::quarantine::lock_mutations();
     let startup_roots: Vec<PathBuf> = startup_folders()
         .into_iter()
+        .filter(|(source, _)| *source == StartupSource::UserFolder)
         .map(|(_, folder)| folder)
+        .collect();
+    let allowed_registry_keys: Vec<_> = STARTUP_KEYS
+        .iter()
+        .copied()
+        .filter(|(hive, _)| *hive == RegistryHive::CurrentUser)
         .collect();
     toggle_entry_with_paths(
         entry,
@@ -227,7 +268,7 @@ pub fn toggle_entry(entry: &StartupEntry) -> Result<String> {
         &config::backups_dir(),
         &config::startup_quarantine_dir(),
         &startup_roots,
-        STARTUP_KEYS,
+        &allowed_registry_keys,
     )
 }
 
@@ -297,28 +338,39 @@ fn disable_registry(
     allowed_registry_keys: &[(RegistryHive, &str)],
 ) -> Result<String> {
     ensure_allowed_registry_key(hive, key_path, allowed_registry_keys)?;
-    let key = hive
-        .root()
-        .options()
-        .read()
-        .write()
-        .open(key_path)
-        .map_err(|err| anyhow!("не удалось открыть {}: {err}", hive.short()))?;
-
-    let value = key
-        .get_value(value_name)
-        .map_err(|err| anyhow!("не удалось прочитать значение: {err}"))?;
+    let _mutation = registry_editor::mutation_guard()?;
+    let key =
+        registry_export::open_checked(hive.root(), key_path, ExportView::Native, true, false)?
+            .context("Раздел автозагрузки не найден")?;
+    let value = registry_editor::checked_value(&key, value_name)?
+        .context("Значение автозагрузки не найдено")?;
+    registry_export::validate_raw_value(u32::from(value.ty()), value.as_ref())?;
     let value_type = value.ty();
     let value_bytes = value.as_ref().to_vec();
     let command = key.get_string(value_name).unwrap_or_default();
 
-    let backup = registry::export_registry_key(hive, key_path, backup_dir, "startup")?;
-
-    key.remove_value(value_name)
-        .map_err(|err| anyhow!("не удалось удалить значение автозагрузки: {err}"))?;
-
-    let source = startup_source(hive, key_path);
     let mut store = load_store(store_path)?;
+    let _backup_guard = create_guarded_directory(backup_dir)?;
+    let editor_hive = match hive {
+        RegistryHive::CurrentUser => EditorHive::Hkcu,
+        RegistryHive::LocalMachine => EditorHive::Hklm,
+    };
+    let backup = registry_editor::with_view(RegistryView::Native, || {
+        registry_editor::backup_values_to(
+            editor_hive,
+            key_path,
+            backup_dir,
+            &[(value_name.to_owned(), Some(value.clone()))],
+        )
+    })?;
+
+    // Keep an intent before changing the registry. A crash before removal
+    // leaves a live value (the stale record is hidden); a crash after removal
+    // still leaves enough information to undo it.
+    store.entries.retain(|entry| !matches!(&entry.kind,
+        DisabledKind::Registry { hive: old_hive, key_path: old_key, value_name: old_name, .. }
+        if old_hive.eq_ignore_ascii_case(hive.short()) && old_key.eq_ignore_ascii_case(key_path) && old_name.eq_ignore_ascii_case(value_name)));
+    let source = startup_source(hive, key_path);
     store.entries.push(DisabledEntry {
         source,
         title: value_name.to_owned(),
@@ -329,20 +381,19 @@ fn disable_registry(
             key_path: key_path.to_owned(),
             value_name: value_name.to_owned(),
             value_type: u32::from(value_type),
-            value_bytes: value_bytes.clone(),
+            value_bytes,
         },
     });
 
-    if let Err(err) = save_store(store_path, &store) {
-        let restore = key.set_bytes(value_name, value_type, &value_bytes);
-        return match restore {
-            Ok(()) => Err(err.context("не удалось сохранить состояние; значение восстановлено")),
-            Err(restore_err) => Err(anyhow!(
-                "не удалось сохранить состояние: {err}; восстановление не удалось: {restore_err}; бэкап: {}",
-                backup.display()
-            )),
-        };
+    save_store(store_path, &store)
+        .context("не удалось сохранить запись восстановления; значение не изменено")?;
+    let latest = registry_editor::checked_value(&key, value_name)?
+        .context("значение изменилось после создания резервной копии")?;
+    if latest != value {
+        bail!("Значение изменилось после создания резервной копии; операция отменена.");
     }
+    key.remove_value(value_name)
+        .context("не удалось удалить значение автозагрузки; запись восстановления сохранена")?;
 
     journal(json!({
         "ts": now(),
@@ -368,20 +419,31 @@ fn disable_folder(
     path_guard::ensure_not_reparse(path)?;
     path_guard::ensure_direct_child(path, startup_roots)?;
 
-    fs::create_dir_all(quarantine_dir)
-        .with_context(|| format!("не удалось создать {}", quarantine_dir.display()))?;
+    let _quarantine_guard = create_guarded_directory(quarantine_dir)?;
 
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "startup-item".to_owned());
+    let mut store = load_store(store_path)?;
     let stored_path = unique_quarantine_path(quarantine_dir, &file_name);
 
-    fs_move::move_path(path, &stored_path)
-        .with_context(|| format!("не удалось переместить {}", path.display()))?;
-
+    for entry in &store.entries {
+        if let DisabledKind::Folder {
+            original_path,
+            stored_path,
+        } = &entry.kind
+            && original_path == path
+            && stored_path.try_exists()?
+        {
+            bail!("Для файла уже существует копия в карантине; проверьте её перед отключением.");
+        }
+    }
+    store.entries.retain(|entry| {
+        !matches!(&entry.kind,
+        DisabledKind::Folder { original_path, .. } if original_path == path)
+    });
     let source = source_for_folder(path);
-    let mut store = load_store(store_path)?;
     store.entries.push(DisabledEntry {
         source,
         title: file_name,
@@ -393,16 +455,15 @@ fn disable_folder(
         },
     });
 
-    if let Err(err) = save_store(store_path, &store) {
-        let restore = fs_move::move_path(&stored_path, path);
-        return match restore {
-            Ok(()) => Err(err.context("не удалось сохранить состояние; файл возвращён")),
-            Err(restore_err) => Err(anyhow!(
-                "не удалось сохранить состояние: {err}; возврат файла не удался: {restore_err}; файл: {}",
-                stored_path.display()
-            )),
-        };
-    }
+    save_store(store_path, &store)
+        .context("не удалось сохранить запись восстановления; файл не изменён")?;
+    fs_move::move_path(path, &stored_path).with_context(|| {
+        format!(
+            "не удалось переместить {}; запись восстановления сохранена в {}",
+            path.display(),
+            store_path.display()
+        )
+    })?;
 
     journal(json!({
         "ts": now(),
@@ -440,27 +501,21 @@ fn enable_disabled(
         } => {
             let hive = parse_hive(hive)?;
             ensure_allowed_registry_key(hive, key_path, allowed_registry_keys)?;
-            let key = hive
-                .root()
-                .options()
-                .read()
-                .write()
-                .open(key_path)
-                .map_err(|err| anyhow!("не удалось открыть {}: {err}", hive.short()))?;
-
-            if key.get_value(value_name).is_ok() {
+            let _mutation = registry_editor::mutation_guard()?;
+            let key = registry_export::open_checked(
+                hive.root(),
+                key_path,
+                ExportView::Native,
+                true,
+                false,
+            )?
+            .context("Раздел автозагрузки не найден")?;
+            if registry_editor::checked_value(&key, value_name)?.is_some() {
                 bail!("Значение уже существует в реестре; включение отменено.");
             }
+            registry_import::apply_raw_value(&key, value_name, *value_type, value_bytes)?;
 
-            let value_type = Type::from(*value_type);
-            key.set_bytes(value_name, value_type, value_bytes)
-                .map_err(|err| anyhow!("не удалось восстановить значение: {err}"))?;
-
-            store.entries.remove(position);
-            if let Err(err) = save_store(store_path, &store) {
-                let _ = key.remove_value(value_name);
-                return Err(err.context("не удалось сохранить состояние; значение удалено"));
-            }
+            finish_restore_index(&mut store, position, |store| save_store(store_path, store))?;
 
             journal(json!({
                 "ts": now(),
@@ -497,13 +552,7 @@ fn enable_disabled(
                 )
             })?;
 
-            store.entries.remove(position);
-            if let Err(err) = save_store(store_path, &store) {
-                let _ = fs_move::move_path(&destination, stored_path);
-                return Err(
-                    err.context("не удалось сохранить состояние; файл возвращён в карантин")
-                );
-            }
+            finish_restore_index(&mut store, position, |store| save_store(store_path, store))?;
 
             journal(json!({
                 "ts": now(),
@@ -518,58 +567,143 @@ fn enable_disabled(
     }
 }
 
-pub fn purge_folder_quarantine_metadata() -> Result<()> {
-    let path = config::startup_store_path();
-    let mut store = load_store(&path)?;
-    let before = store.entries.len();
-    store
-        .entries
-        .retain(|entry| matches!(entry.kind, DisabledKind::Registry { .. }));
-    if store.entries.len() != before {
-        save_store(&path, &store)?;
-    }
-    Ok(())
+fn finish_restore_index(
+    store: &mut DisabledStore,
+    position: usize,
+    save: impl FnOnce(&DisabledStore) -> Result<()>,
+) -> Result<()> {
+    store.entries.remove(position);
+    // The value/file is already restored. If persisting the index fails, keep
+    // the restored copy in place; a second destructive operation could remove
+    // modifications made by its owner after restoration.
+    save(store).context("Объект восстановлен, но обновление индекса не подтверждено; проверьте состояние и обновите список.")
 }
+
 fn load_store(path: &Path) -> Result<DisabledStore> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let guard = match path_guard::GuardedPath::pin(path) {
+        Ok(guard) => guard,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(DisabledStore::default()),
         Err(err) => {
-            return Err(err).with_context(|| format!("не удалось прочитать {}", path.display()));
+            return Err(err)
+                .with_context(|| format!("Не удалось безопасно прочитать {}", path.display()));
         }
     };
-
+    const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024;
+    if !guard.metadata()?.is_file() || guard.metadata()?.len() > MAX_STORE_BYTES {
+        bail!("Недопустимый размер или тип файла восстановления");
+    }
+    let mut raw = String::new();
+    fs::File::open(path)?
+        .take(MAX_STORE_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if raw.len() as u64 > MAX_STORE_BYTES {
+        bail!("Файл восстановления слишком большой");
+    }
     serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .with_context(|| format!("не удалось разобрать {}", path.display()))
+        .with_context(|| format!("Не удалось разобрать {}", path.display()))
 }
 
 fn save_store(path: &Path, store: &DisabledStore) -> Result<()> {
     fs_atomic::write_json_atomic(path, store)
 }
 
+fn same_path(left: &Path, right: &Path) -> bool {
+    path_guard::is_within(left, right) && path_guard::is_within(right, left)
+}
+
+/// The known-folder registry may redirect AppData to any ordinary directory,
+/// not only a junction. Never use redirected paths to read elevated recovery
+/// data or enumerate arbitrary directories as Startup.
+fn verified_profile_folder(folder: &Path, suffix: &str) -> Result<()> {
+    let profile = crate::win::paths::profile().context("Профиль Windows недоступен")?;
+    let expected = profile.join(suffix);
+    // Reject lexical redirection before even probing the actual directory.
+    if !same_path(folder, &expected) {
+        bail!("Перенаправленный каталог профиля не поддерживается");
+    }
+    let profile_guard = path_guard::GuardedPath::pin(&profile)?;
+    let expected_guard = path_guard::GuardedPath::pin(&expected)?;
+    let folder_guard = path_guard::GuardedPath::pin(folder)?;
+    if expected_guard.identity()? != folder_guard.identity()?
+        || !folder_guard.metadata()?.is_dir()
+        || !folder_guard.parent_in_scope(profile_guard.identity()?, false)?
+    {
+        bail!("Перенаправленный каталог профиля не поддерживается");
+    }
+    Ok(())
+}
+
+fn create_guarded_directory(path: &Path) -> Result<path_guard::GuardedPath> {
+    let mut previous = None;
+    for prefix in path_guard::checked_prefixes(path)? {
+        let guard = match path_guard::GuardedPath::pin(&prefix) {
+            Ok(guard) => guard,
+            Err(err) if err.kind() == ErrorKind::NotFound && previous.is_some() => {
+                // The preceding directory remains pinned until the new one is opened.
+                fs::create_dir(&prefix)?;
+                path_guard::GuardedPath::pin(&prefix)?
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if !guard.metadata()?.is_dir() {
+            bail!("Некорректный каталог восстановления");
+        }
+        previous = Some(guard);
+    }
+    previous.context("Не указан каталог восстановления")
+}
+
+fn verify_default_profile_storage() -> Result<()> {
+    let local = crate::win::paths::local_app_data().context("AppData недоступна")?;
+    verified_profile_folder(&local, r"AppData\Local")?;
+    let log = config::log_dir();
+    if same_path(&local, &log) || !path_guard::is_within(&log, &local) {
+        bail!("Хранилище восстановления находится вне профиля пользователя");
+    }
+    for prefix in path_guard::checked_prefixes(&log)? {
+        match path_guard::GuardedPath::pin(&prefix) {
+            Ok(guard) if guard.metadata()?.is_dir() => {}
+            Ok(_) => bail!("Некорректный каталог восстановления"),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 fn startup_folders() -> Vec<(StartupSource, PathBuf)> {
     let mut folders = Vec::new();
-
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        folders.push((
-            StartupSource::UserFolder,
-            PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
-        ));
+    if let Some(appdata) = crate::win::paths::roaming_app_data() {
+        let root = appdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+        if verified_profile_folder(&appdata, r"AppData\Roaming").is_ok()
+            && path_guard::GuardedPath::pin(&root)
+                .is_ok_and(|guard| guard.metadata().is_ok_and(|metadata| metadata.is_dir()))
+        {
+            folders.push((StartupSource::UserFolder, root));
+        } else {
+            tracing::warn!("unverified or redirected user Startup folder skipped");
+        }
     }
-    if let Some(programdata) = std::env::var_os("ProgramData") {
-        folders.push((
-            StartupSource::CommonFolder,
-            PathBuf::from(programdata).join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
-        ));
+    if let (Some(programdata), Some(system_drive)) = (
+        crate::win::paths::program_data(),
+        crate::win::paths::system_drive(),
+    ) {
+        let root = programdata.join(r"Microsoft\Windows\Start Menu\Programs\Startup");
+        if same_path(&programdata, &system_drive.join("ProgramData"))
+            && path_guard::GuardedPath::pin(&root)
+                .is_ok_and(|guard| guard.metadata().is_ok_and(|metadata| metadata.is_dir()))
+        {
+            folders.push((StartupSource::CommonFolder, root));
+        } else {
+            tracing::warn!("unverified or redirected common Startup folder skipped");
+        }
     }
-
     folders
 }
 
 fn source_for_folder(path: &Path) -> StartupSource {
     let text = path.to_string_lossy().to_lowercase();
-    let common = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
+    let common = crate::win::paths::program_data()
         .map(|path| path.join(r"Microsoft\Windows\Start Menu\Programs\Startup"))
         .map(|path| path.to_string_lossy().to_lowercase())
         .unwrap_or_default();
@@ -623,6 +757,61 @@ fn now() -> String {
 mod tests {
     use super::*;
     use windows_registry::CURRENT_USER;
+
+    #[test]
+    fn rejects_machine_scope_even_if_source_label_is_user() {
+        let entry = StartupEntry {
+            title: "Test".to_owned(),
+            command: "test.exe".to_owned(),
+            source: StartupSource::HkcuRun,
+            enabled: true,
+            kind: StartupEntryKind::Registry {
+                hive: RegistryHive::LocalMachine,
+                key_path: "Software\\Test".to_owned(),
+                value_name: "Test".to_owned(),
+            },
+        };
+        assert!(validate_user_scope(&entry).is_err());
+    }
+
+    #[test]
+    fn failed_restore_index_write_does_not_remove_restored_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("restored.lnk");
+        fs::write(&original, b"restored then modified").unwrap();
+        let mut store = DisabledStore {
+            entries: vec![DisabledEntry {
+                source: StartupSource::UserFolder,
+                title: "Test".into(),
+                command: "test.lnk".into(),
+                disabled_at: now(),
+                kind: DisabledKind::Folder {
+                    original_path: original.clone(),
+                    stored_path: dir.path().join("stored.lnk"),
+                },
+            }],
+        };
+        let persisted = dir.path().join("index.json");
+        save_store(&persisted, &store).unwrap();
+        assert!(finish_restore_index(&mut store, 0, |_| bail!("simulated save failure")).is_err());
+        assert_eq!(fs::read(original).unwrap(), b"restored then modified");
+        assert_eq!(load_store(&persisted).unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn corrupt_state_cannot_move_startup_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let startup = dir.path().join("startup");
+        fs::create_dir(&startup).unwrap();
+        let original = startup.join("example.lnk");
+        fs::write(&original, b"example").unwrap();
+        let store = dir.path().join("index.json");
+        fs::write(&store, "not json").unwrap();
+        let quarantine = dir.path().join("quarantine");
+        assert!(disable_folder(&original, &store, &quarantine, &[startup]).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"example");
+        assert!(fs::read_dir(quarantine).unwrap().next().is_none());
+    }
 
     #[test]
     fn store_roundtrip() {

@@ -1,38 +1,140 @@
 name: CI
-
 on:
   push:
-    branches: [main]
+    branches: [main, 'audit/rc-integration-*']
   pull_request:
-
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Exact source commit for a verified release
+        type: string
+        required: true
+permissions:
+  contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ inputs.source_sha || github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ci:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest]
-    runs-on: ${{ matrix.os }}
+    # Keep the existing branch-protection check name.
+    name: ci (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: rustfmt, clippy
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      # Cache crate archives, not unpacked sources, build scripts, toolchains or target/.
+      # The release workflow supplies source_sha and never restores or saves a cache.
+      - name: Restore dependency downloads
+        id: crate-cache
+        if: inputs.source_sha == ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: windows-crate-archives-v1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-crate-archives-v1-
+      - name: Fetch all locked Windows packages for the offline notice check
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Preflight Windows notices before compiling
+        id: notices
+        if: inputs.source_sha == ''
+        run: python -I tools/build_notices.py --root . --check --diagnostic-dir (Join-Path $env:RUNNER_TEMP 'chipclean-notice-diagnostics')
 
-      - uses: Swatinem/rust-cache@v2
-
+      - name: Install lint components
+        run: rustup component add rustfmt clippy
       - name: Format
         run: cargo fmt --check
-
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-
+        run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
-        run: cargo test
+        run: cargo test --locked
+      - name: Build Windows x64
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Check out release packaging policy
+        if: inputs.source_sha != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: release-policy
+          persist-credentials: false
+      - name: Verify native Windows dependency notices and package the exact build
+        id: packaging
+        shell: pwsh
+        env:
+          SIGNED_SOURCE: ${{ inputs.source_sha }}
+        run: |
+          $tools = if ($env:SIGNED_SOURCE) { Join-Path $env:GITHUB_WORKSPACE 'release-policy/tools' } else { Join-Path $env:GITHUB_WORKSPACE 'tools' }
+          python -I (Join-Path $tools 'build_notices.py') --root $env:GITHUB_WORKSPACE --check --diagnostic-dir (Join-Path $env:RUNNER_TEMP 'chipclean-notice-diagnostics')
+          if ($LASTEXITCODE -ne 0) { throw 'Windows notice verification failed' }
+          python -I (Join-Path $tools 'package_windows.py') build target/x86_64-pc-windows-msvc/release/chipclean.exe LICENSE THIRD_PARTY_NOTICES.txt artifacts
+          if ($LASTEXITCODE -ne 0) { throw 'Windows package verification failed' }
+      - name: Retain the native notice candidate on mismatch
+        if: failure() && (steps.notices.outcome == 'failure' || steps.packaging.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-notice-diagnostics
+          path: ${{ runner.temp }}/chipclean-notice-diagnostics
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chipclean-windows-x64
+          path: |
+            artifacts/chipclean-windows-x64.zip
+            artifacts/chipclean-x64.exe
+            artifacts/LICENSE.txt
+            artifacts/THIRD_PARTY_NOTICES.txt
+            artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Build (release)
-        run: cargo build --release
+      - name: Save dependency downloads from trusted main only
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.source_sha == '' && steps.crate-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: windows-crate-archives-v1-${{ hashFiles('Cargo.lock') }}
+
+  msrv:
+    name: MSRV 1.95 (Windows x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Check that the CI toolchain matches the manifest
+        run: >-
+          python -c "import sys,tomllib; v=tomllib.load(open('Cargo.toml','rb'))['package']['rust-version']; sys.exit(0 if v in ('1.95','1.95.0') else f'Update the MSRV job for Cargo.toml rust-version={v}')"
+      - name: Install Rust 1.95.0
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Check all Windows targets at the minimum Rust version
+        run: cargo +1.95.0 check --locked --all-targets --target x86_64-pc-windows-msvc
+
+  automation:
+    name: Workflow and release checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+      - name: Lint every workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 'https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz' -o "$archive"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $archive" | sha256sum --strict -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color
+      - name: Release and audit policy fixtures
+        run: python3 -m unittest discover -s .github/tests -v
+      - name: Notice and portable bundle fixtures
+        run: python3 -m unittest discover -s tools -v

@@ -1,23 +1,20 @@
-use std::process::Command;
-
-use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect, RichText,
-    Sense, Stroke, Ui, Vec2,
-};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke, Ui};
 use egui_phosphor::regular as ph;
 
 use crate::{
     app::Page,
     config,
     core::{
-        community_state::CommunityState,
+        community_state::{CAN_APPLY_RULES, CommunityState},
         privacy::{DataTarget, TargetScan},
     },
+    i18n::tr,
     theme::*,
     ui::{common, format, widgets},
 };
 
 pub fn show(ui: &mut Ui, state: &mut CommunityState) {
+    let was_open = CAN_APPLY_RULES && state.pending_clean;
     state.ensure_loaded();
     common::page_header(ui, Page::Community);
 
@@ -36,7 +33,12 @@ pub fn show(ui: &mut Ui, state: &mut CommunityState) {
             }
         });
 
-    if state.pending_clean {
+    if widgets::modal_ready(
+        ui.ctx(),
+        "community",
+        was_open,
+        CAN_APPLY_RULES && state.pending_clean,
+    ) {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -63,7 +65,7 @@ fn warning_card(ui: &mut Ui) {
                     );
                     ui.label(
                         RichText::new(
-                            "Это открытая база правил сообщества. Разработчики ChipClean не проверяют её содержимое и не несут ответственности за удалённые данные. Используйте на свой риск и проверяйте выбранные секции.",
+                            "Режим «Только проверка» показывает число найденных файлов, их общий размер и число значений реестра. Данные не удаляются.",
                         )
                         .font(font(10.0))
                         .color(TEXT_MUTED),
@@ -94,8 +96,9 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
                         } else if widgets::secondary_button(ui, "Скачать базу из интернета").clicked() {
                             state.start_update();
                         }
-                        if widgets::secondary_button(ui, "Страница базы").clicked() {
-                            open_database_page();
+                        if widgets::secondary_button(ui, tr("Скопировать ссылку на базу", "Copy database URL")).clicked() {
+                            ui.ctx().copy_text("https://github.com/MoscaDotTo/Winapp2".to_owned());
+                            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("database-url-copied"), true));
                         }
                         if widgets::secondary_button(ui, "Открыть папку").clicked()
                             && let Err(err) = config::open_dir(&config::log_dir())
@@ -105,15 +108,20 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
                     },
                 );
             });
+            if ui.ctx().data(|data| data.get_temp::<bool>(egui::Id::new("database-url-copied"))).unwrap_or(false) {
+                ui.label(tr("Ссылка скопирована. Вставьте её в браузер.", "URL copied. Paste it into your browser."));
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.add(
+                let editable=!state.busy();
+                let changed=ui.add_enabled(editable,
                     egui::TextEdit::singleline(&mut state.db_path)
                         .desired_width(520.0)
                         .font(FontId::new(9.0, FontFamily::Monospace)),
-                );
+                ).changed();
+                if changed {state.source_edited();}
                 ui.add_space(8.0);
-                if widgets::primary_button(ui, "Загрузить базу", ph::UPLOAD_SIMPLE, true).clicked()
+                if widgets::primary_button(ui, "Загрузить базу", ph::UPLOAD_SIMPLE, editable).clicked()
                 {
                     state.load();
                 }
@@ -121,7 +129,7 @@ fn database_card(ui: &mut Ui, state: &mut CommunityState) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(
-                    "Поддерживаются FileKey и RegKey (только HKCU/HKLM), Detect, Default, Warning и ExcludeKey. FileKey с REGEX пропускается, RegKey других веток не применяется.",
+                    "Поддерживаются маски файлов, RECURSE, исключения FILE/PATH/REG и отдельные значения HKCU/HKLM. Секции с непонятным условием или удалением каталогов и разделов пропускаются целиком.",
                 )
                 .font(font(9.0))
                 .color(TEXT_DIM),
@@ -166,7 +174,7 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
         .corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -187,40 +195,43 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
                         .color(TEXT_MUTED),
                     );
                 });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if state.is_scanning() || state.is_cleaning() {
-                            if widgets::secondary_button(ui, "Отмена").clicked() {
-                                if state.is_scanning() {
-                                    state.cancel_scan();
-                                } else {
-                                    state.cancel_cleaning();
-                                }
-                            }
-                        } else {
-                            if widgets::danger_button(
-                                ui,
-                                "Очистить выбранное",
-                                files > 0 || registry > 0,
-                            )
+                ui.horizontal_wrapped(|ui| {
+                    if state.is_scanning() || state.is_cleaning() {
+                        if widgets::secondary_button(ui, crate::i18n::tr("Отмена", "Cancel"))
                             .clicked()
-                            {
-                                state.request_clean();
-                            }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button_icon(
-                                ui,
-                                "Проверить",
-                                ph::MAGNIFYING_GLASS,
-                            )
-                            .clicked()
-                            {
-                                state.scan();
+                        {
+                            if state.is_scanning() {
+                                state.cancel_scan();
+                            } else {
+                                state.cancel_cleaning();
                             }
                         }
-                    },
-                );
+                    } else {
+                        if widgets::danger_button(
+                            ui,
+                            if CAN_APPLY_RULES {
+                                crate::i18n::tr("Очистить выбранное", "Clean selected")
+                            } else {
+                                crate::i18n::tr("Только проверка", "Scan only")
+                            },
+                            CAN_APPLY_RULES && (files > 0 || registry > 0),
+                        )
+                        .clicked()
+                            && CAN_APPLY_RULES
+                        {
+                            state.request_clean();
+                        }
+                        if widgets::secondary_button_icon(
+                            ui,
+                            crate::i18n::tr("Проверить", "Scan"),
+                            ph::MAGNIFYING_GLASS,
+                        )
+                        .clicked()
+                        {
+                            state.scan();
+                        }
+                    }
+                });
             });
             if let Some(progress) = state.scan_progress() {
                 ui.add_space(10.0);
@@ -278,7 +289,7 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
             widgets::inline_hint(
                 ui,
                 ph::INFO,
-                "Проверка выбранных секций может занять время; очистка необратима и не заменяет снимок реестра.",
+                "Вы можете отменить проверку. Она не изменяет файлы или реестр.",
                 TEXT_DIM,
             );
         });
@@ -354,108 +365,32 @@ fn sections(ui: &mut Ui, state: &mut CommunityState) {
 }
 
 fn target_row(ui: &mut Ui, target: &DataTarget, scan: Option<&TargetScan>, selected: bool) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), SURFACE_2);
+    let scan_risk = scan.is_some_and(|s| s.risky_count > 0 || s.blocked_count > 0);
+    let warning = target.warning.is_some() || scan_risk || scan.is_some_and(|s| s.errors > 0);
+    let size = format::target_scan_summary(scan);
+    let mut summary = target.summary.clone();
+    if let Some(message) = &target.warning {
+        summary.push('\n');
+        summary.push_str(message);
     }
-
-    let checkbox =
-        Rect::from_center_size(rect.left_center() + Vec2::new(16.0, 0.0), Vec2::splat(17.0));
-    if selected {
-        ui.painter()
-            .rect_filled(checkbox, CornerRadius::same(5), ACCENT);
-        ui.painter().text(
-            checkbox.center(),
-            Align2::CENTER_CENTER,
-            ph::CHECK,
-            FontId::new(10.0, FontFamily::Proportional),
-            Color32::WHITE,
-        );
-    } else {
-        ui.painter()
-            .rect_filled(checkbox, CornerRadius::same(5), BORDER);
-        ui.painter()
-            .rect_filled(checkbox.shrink(1.0), CornerRadius::same(4), BG);
+    if scan_risk {
+        summary.push('\n');
+        summary.push_str(crate::i18n::tr(
+            "Есть пути вне безопасных каталогов или защищённые пути.",
+            "Contains paths outside safe locations or protected paths.",
+        ));
     }
-
-    let scan_risk = scan.is_some_and(|scan| scan.risky_count > 0 || scan.blocked_count > 0);
-    let warning = target.warning.is_some() || scan_risk;
-    ui.painter().text(
-        rect.left_center() + Vec2::new(42.0, 0.0),
-        Align2::LEFT_CENTER,
+    widgets::selectable_row(
+        ui,
         if warning { ph::WARNING } else { ph::BROOM },
-        FontId::new(14.0, FontFamily::Proportional),
+        &target.title,
+        &summary,
+        selected,
+        true,
         if warning { WARNING } else { TEXT_DIM },
-    );
-    ui.painter().text(
-        egui::pos2(rect.left() + 62.0, rect.center().y - 7.0),
-        Align2::LEFT_CENTER,
-        shorten(&target.title, 86),
-        font(10.0),
-        TEXT,
-    );
-    ui.painter().text(
-        egui::pos2(rect.left() + 62.0, rect.center().y + 7.0),
-        Align2::LEFT_CENTER,
-        &target.summary,
-        font(8.0),
-        TEXT_DIM,
-    );
-
-    let size = scan
-        .map(|scan| {
-            if scan.bytes > 0 || scan.registry > 0 {
-                format!(
-                    "{}{}",
-                    format::bytes(scan.bytes),
-                    if scan.registry > 0 {
-                        format!(" · {}", scan.registry)
-                    } else {
-                        String::new()
-                    }
-                )
-            } else {
-                "—".to_owned()
-            }
-        })
-        .unwrap_or_else(|| "не проверено".to_owned());
-    ui.painter().text(
-        egui::pos2(rect.right() - 12.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        size,
-        font(9.0),
-        TEXT_DIM,
-    );
-
-    let response = response
-        .on_hover_text(format!(
-            "{}\n{}{}{}",
-            target.title,
-            target.summary,
-            target
-                .warning
-                .as_ref()
-                .map(|warning| format!("\nВнимание: {warning}"))
-                .unwrap_or_default(),
-            if scan_risk {
-                "\nЕсть пути вне безопасных каталогов или защищённые пути."
-            } else {
-                ""
-            }
-        ))
-        .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            true,
-            selected,
-            format!("{} — {}", target.title, target.summary),
-        )
-    });
-    widgets::focus_ring(ui, &response, rect, 7);
-    response.clicked()
+        Some(&size),
+    )
+    .clicked()
 }
 
 fn confirmation_modal(ctx: &egui::Context, state: &mut CommunityState) {
@@ -593,15 +528,14 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut CommunityState) {
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::secondary_button(ui, "Отмена").clicked() {
+                        action = ModalAction::Cancel;
+                    }
                     let can_clean = state.confirm_ack && (risky == 0 || state.risk_ack);
                     if widgets::danger_button(ui, "Очистить по базе", can_clean).clicked()
                     {
                         action = ModalAction::Confirm;
-                    }
-                    ui.add_space(8.0);
-                    if widgets::secondary_button(ui, "Отмена").clicked() {
-                        action = ModalAction::Cancel;
                     }
                 });
             });
@@ -615,21 +549,6 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut CommunityState) {
         ModalAction::Cancel => state.cancel_clean(),
         ModalAction::Confirm => state.confirm_clean(),
     }
-}
-
-fn open_database_page() {
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", "https://github.com/MoscaDotTo/Winapp2"])
-        .spawn();
-}
-
-fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let mut shortened: String = text.chars().take(max).collect();
-    shortened.push('…');
-    shortened
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

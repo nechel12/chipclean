@@ -1,11 +1,10 @@
 use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
-use egui_phosphor::regular as ph;
 
 use crate::{
     app::Page,
-    i18n::{Lang, current, t},
+    i18n::{Lang, current, t, tr},
     theme::*,
-    ui::{common, widgets},
+    ui::common,
 };
 
 pub fn show(ui: &mut Ui) {
@@ -23,49 +22,49 @@ pub fn show(ui: &mut Ui) {
             "Что умеет ChipClean",
             vec![
                 "Очистка системы: временные файлы, кэши, логи, отчёты об ошибках, обновления Windows, корзина, загрузки.",
-                "Реестр: безопасная проверка, редактор с поиском и заменой, импорт .reg с предпросмотром, снимки и откат.",
-                "Автозагрузка: Run/RunOnce, папки автозагрузки, задачи планировщика, службы — с отключением и карантином.",
-                "Личные данные: история браузеров, недавние документы и списки файлов.",
-                "Чистка сообществом: правила winapp2.ini с обновлением базы из интернета.",
-                "Твики: скрытые настройки Windows по образцу Reg Organizer, с резервными копиями .reg.",
-                "Фоновая очистка: ежедневная задача и проверка при входе через Планировщик.",
-                "Экспресс-проверка: один запуск всех сканов.",
-                "Анализ диска: крупнейшие файлы и занятость тома.",
+                "Реестр: проверка, редактор с поиском и заменой, импорт .reg с предпросмотром, снимки и откат.",
+                "Автозагрузка: Run/RunOnce и папки автозагрузки доступны для просмотра в окне администратора. Изменения задач и служб требуют проверки точной конфигурации.",
+                "Личные данные: проверка истории браузеров, недавних документов и списков файлов. История Firefox и записи реестра здесь доступны только для просмотра.",
+                "Правила сообщества: проверка по дополнительной базе winapp2.ini. Поддерживаются не все правила; проверяйте список найденных объектов.",
+                "Твики: текущий устаревший каталог доступен только для просмотра. Изменение настроек отключено; старые резервные копии сохранены.",
+                "Фоновая очистка: необязательная задача планировщика без интерактивного подтверждения при каждом запуске. Область ограничена временными файлами профиля старше семи дней и проверенными кэшами.",
+                "Экспресс-проверка: запуск проверки файлов системы, личных данных и автозагрузки одной кнопкой.",
+                "Анализ диска: крупнейшие доступные файлы; итог — сумма размеров прочитанных файлов, а не занятое место.",
             ],
         ),
         Lang::En => (
             "What ChipClean does",
             vec![
                 "System cleanup: temporary files, caches, logs, error reports, Windows updates, Recycle Bin, downloads.",
-                "Registry: safe check, editor with search and replace, .reg import with preview, snapshots and rollback.",
-                "Startup: Run/RunOnce, startup folders, Task Scheduler tasks, services — disable with quarantine.",
-                "Privacy: browser history, recent documents and file lists.",
-                "Community cleanup: winapp2.ini rules with online database updates.",
-                "Tweaks: hidden Windows settings following Reg Organizer, with .reg backups.",
-                "Background cleanup: daily task and logon check via Task Scheduler.",
-                "Express check: run all scans with one button.",
-                "Disk analysis: largest files and volume usage.",
+                "Registry: check, editor with search and replace, .reg import with preview, snapshots and rollback.",
+                "Startup: Run/RunOnce and startup folders are read-only in the administrator window. Task and service changes require an exact configuration review.",
+                "Privacy: inspect browser history, recent documents and file lists. Firefox history and registry records are read-only here.",
+                "Community rules: scan using the optional winapp2.ini database. Not all rules are supported; review the reported items.",
+                "Tweaks: the current legacy catalogue is read-only. Settings cannot be changed here; existing backups are preserved.",
+                "Background cleanup: an optional scheduled task without an interactive confirmation at each run. Its scope is limited to profile temporary files older than seven days and reviewed caches.",
+                "Express check: scan system files, privacy data and startup together.",
+                "Disk analysis: largest readable files; totals sum all readable file sizes, not allocated disk space.",
             ],
         ),
     };
 
     let (safety_title, safety_lines) = match lang {
         Lang::Ru => (
-            "Гарантии безопасности",
+            "Меры безопасности",
             vec![
-                "Все изменения реестра и файлов пишутся в журнал операций.",
-                "Перед изменением значений твиков создаётся резервная копия .reg.",
-                "Удаление только после предпросмотра и подтверждения.",
-                "Программа не отправляет данные наружу; база правил скачивается только по явной команде.",
+                "Проверяйте журнал операций после изменений реестра и файлов.",
+                "Файл .reg не восстанавливает личные файлы или исходные права разделов. Перед изменениями проверьте доступность и назначение резервной копии.",
+                "Перед ручной очисткой проверяйте предпросмотр и подтверждение. Фоновая очистка выполняется без участия пользователя.",
+                "Только проверка не удаляет данные. Результат эвристического поиска не доказывает, что объект безопасно удалить.",
             ],
         ),
         Lang::En => (
-            "Safety guarantees",
+            "Safety controls",
             vec![
-                "All registry and file changes are written to the operations journal.",
-                "A .reg backup is created before applying tweak values.",
-                "Deletion only after preview and confirmation.",
-                "The program does not send data anywhere; the rules database is downloaded only on explicit command.",
+                "Review the operations journal after registry and file changes.",
+                ".reg files do not restore personal files or original registry key permissions. Check the backup and its scope before applying changes.",
+                "Review the preview and confirmation before manual cleanup. Background cleanup is unattended.",
+                "A scan alone does not delete data. A heuristic match does not prove that an item is safe to remove.",
             ],
         ),
     };
@@ -74,16 +73,16 @@ pub fn show(ui: &mut Ui) {
         Lang::Ru => (
             "Лицензия",
             vec![
-                "ChipClean — свободная программа (Apache-2.0).",
-                "Твики и совместимые правила перенесены из открытого конфигурационного файла Reg Organizer (ChemTable Software).",
+                "Собственный код ChipClean распространяется по Apache-2.0.",
+                "Происхождение и условия использования сторонних правил требуют отдельной проверки.",
                 "Используйте на свой риск; проверяйте выбранные секции очистки.",
             ],
         ),
         Lang::En => (
             "License",
             vec![
-                "ChipClean is free software (Apache-2.0).",
-                "Tweaks and compatible rules were ported from the open configuration file of Reg Organizer (ChemTable Software).",
+                "ChipClean's own code is licensed under Apache-2.0.",
+                "The provenance and usage terms of third-party rules require separate review.",
                 "Use at your own risk; review selected cleanup sections.",
             ],
         ),
@@ -94,13 +93,63 @@ pub fn show(ui: &mut Ui) {
     card(ui, license_title, &license_lines);
 
     ui.add_space(6.0);
-    if widgets::secondary_button_icon(ui, t("open_guide"), ph::BOOK_OPEN).clicked()
-        && let Err(err) = crate::core::guide::open_guide()
-    {
-        tracing::warn!(%err, "failed to open guide");
-    }
+    guide_action(ui);
 
         });
+}
+
+type GuideFeedback = (Option<std::path::PathBuf>, String, bool);
+
+fn guide_action(ui: &mut Ui) {
+    let id = egui::Id::new("help-guide-feedback");
+    if ui.button(t("open_guide")).clicked() {
+        let feedback: GuideFeedback = match crate::core::guide::generate_guide() {
+            Ok(guide) => guide_open_feedback(guide.open_folder()),
+            Err(err) => (
+                None,
+                crate::trf!(
+                    "Не удалось создать руководство: {}",
+                    "Could not create the guide: {}",
+                    err
+                ),
+                true,
+            ),
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(id, feedback));
+    }
+    if let Some((path, message, error)) = ui.ctx().data(|data| data.get_temp::<GuideFeedback>(id)) {
+        ui.colored_label(if error { ERROR_TEXT } else { TEXT_MUTED }, message);
+        if let Some(path) = path {
+            let display = path.display().to_string();
+            ui.label(&display);
+            if ui.button(tr("Скопировать путь", "Copy path")).clicked() {
+                ui.ctx().copy_text(display);
+            }
+        }
+    }
+}
+
+fn guide_open_feedback(result: anyhow::Result<std::path::PathBuf>) -> GuideFeedback {
+    match result {
+        Ok(actual_path) => (
+            Some(actual_path),
+            tr(
+                "Руководство создано. Откройте HTML-файл в папке.",
+                "Guide created. Open the HTML file from its folder.",
+            )
+            .to_owned(),
+            false,
+        ),
+        Err(err) => (
+            None,
+            crate::trf!(
+                "Руководство записано, но передать проверенную папку Проводнику не удалось: {}",
+                "The guide was written, but its verified folder could not be opened: {}",
+                err
+            ),
+            true,
+        ),
+    }
 }
 
 fn card(ui: &mut Ui, title: &str, lines: &[&str]) {
@@ -110,15 +159,31 @@ fn card(ui: &mut Ui, title: &str, lines: &[&str]) {
         .corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.label(RichText::new(title).font(font_semibold(13.0)).color(TEXT));
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(title).font(font_semibold(14.0)).color(TEXT));
             ui.add_space(10.0);
             for line in lines {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("•").font(font(11.0)).color(ACCENT));
-                    ui.label(RichText::new(*line).font(font(10.5)).color(TEXT_MUTED));
+                    ui.add(
+                        egui::Label::new(RichText::new(*line).font(font(12.0)).color(TEXT_MUTED))
+                            .wrap(),
+                    );
                 });
                 ui.add_space(4.0);
             }
         });
     ui.add_space(12.0);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn failed_guide_handoff_does_not_offer_a_path_to_copy() {
+        let (path, _, is_error) = super::guide_open_feedback(Err(anyhow::anyhow!("fixture")));
+        assert!(is_error);
+        assert!(path.is_none());
+    }
 }

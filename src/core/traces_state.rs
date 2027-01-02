@@ -39,32 +39,29 @@ pub struct Message {
     pub is_error: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TraceAction {
-    Quarantine,
-    Delete,
-}
-
-enum TraceMutationEvent {
-    Done { text: String, is_error: bool },
-}
-
 pub struct TracesState {
     pub categories: Vec<TraceCategory>,
     pub selected: BTreeSet<TraceCategoryId>,
     pub scanned_categories: BTreeSet<TraceCategoryId>,
     pub entries: Vec<TraceEntry>,
+    finished_categories: BTreeSet<TraceCategoryId>,
+    pub scan_errors: Vec<String>,
     pub quarantined: Vec<QuarantinedTrace>,
     pub scan: TraceScanState,
-    pub pending_action: Option<TraceAction>,
-    pub confirm_ack: bool,
+    // Kept for the existing close-state interface. Ordinary traces cannot
+    // produce a pending mutation (even a debug build).
+    pub pending_action: Option<std::convert::Infallible>,
+    pub quarantine_error: Option<String>,
+    pub quarantine_loaded: bool,
     pub message: Option<Message>,
+    pub mutation_message: Option<Message>,
+    refresh_pending: bool,
     pub focus_program: Option<String>,
     loaded: bool,
     cancel: Arc<AtomicBool>,
     rx: Option<Receiver<TraceScanEvent>>,
     handle: Option<JoinHandle<()>>,
-    mutation_job: Option<Job<TraceMutationEvent>>,
+    mutation_job: Option<Job<Message>>,
 }
 
 impl TracesState {
@@ -81,11 +78,16 @@ impl TracesState {
             selected,
             scanned_categories: BTreeSet::new(),
             entries: Vec::new(),
+            finished_categories: BTreeSet::new(),
+            scan_errors: Vec::new(),
             quarantined: Vec::new(),
             scan: TraceScanState::Idle,
             pending_action: None,
-            confirm_ack: false,
+            quarantine_error: None,
+            quarantine_loaded: false,
             message: None,
+            mutation_message: None,
+            refresh_pending: false,
             focus_program: None,
             loaded: false,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -103,14 +105,16 @@ impl TracesState {
     }
 
     pub fn start_scan(&mut self) {
-        if self.is_scanning() || self.selected.is_empty() {
+        if self.is_scanning() || self.is_mutating() || self.selected.is_empty() {
             return;
         }
 
+        self.refresh_pending = false;
         self.entries.clear();
+        self.finished_categories.clear();
+        self.scan_errors.clear();
         self.scanned_categories = self.selected.clone();
         self.pending_action = None;
-        self.confirm_ack = false;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.scan = TraceScanState::Scanning {
             total: self.selected.len(),
@@ -119,14 +123,15 @@ impl TracesState {
             started: Instant::now(),
         };
 
+        self.quarantined.clear();
+        self.quarantine_loaded = false;
+        self.quarantine_error = None;
         match traces::load_quarantine() {
-            Ok(store) => self.quarantined = store.entries,
-            Err(err) => {
-                self.message = Some(Message {
-                    text: format!("Не удалось загрузить карантин: {err}"),
-                    is_error: true,
-                });
+            Ok(store) => {
+                self.quarantined = store.entries;
+                self.quarantine_loaded = true;
             }
+            Err(err) => self.quarantine_error = Some(format!("{err:#}")),
         }
 
         let categories: Vec<_> = self.selected.iter().copied().collect();
@@ -146,7 +151,7 @@ impl TracesState {
         self.focus_program = Some(program.to_owned());
         self.message = Some(Message {
             text: format!(
-                "Проверка следов после удаления «{program}». Дождитесь завершения деинсталлятора; отметьте оставшиеся папки и ярлыки."
+                "Общая диагностика после деинсталляции «{program}». Принадлежность найденных объектов программе не установлена; удаление отключено."
             ),
             is_error: false,
         });
@@ -158,12 +163,28 @@ impl TracesState {
                 .map(|category| category.id)
                 .collect();
         }
-        if self.is_scanning() {
-            self.cancel.store(true, Ordering::Relaxed);
-            self.scan = TraceScanState::Idle;
-            self.rx = None;
-            self.handle = None;
+        // Drain the cancelled reader to terminal before requesting any new
+        // scan. A close while draining must never launch a replacement worker.
+        if self.is_scanning() || self.is_mutating() {
+            self.refresh_pending = true;
+            self.invalidate_consumed_results();
+            return;
         }
+        self.start_scan();
+    }
+
+    /// The user explicitly initiates an independent scan outside the diagnostic context.
+    pub fn start_independent_scan(&mut self) {
+        if self.is_scanning() || self.is_mutating() {
+            return;
+        }
+        self.focus_program = None;
+        self.message = None;
+        self.entries.clear();
+        self.scanned_categories.clear();
+        self.finished_categories.clear();
+        self.scan_errors.clear();
+        self.scan = TraceScanState::Idle;
         self.start_scan();
     }
 
@@ -183,146 +204,79 @@ impl TracesState {
         }
     }
 
-    pub fn can_process(&self) -> bool {
-        !self.is_scanning()
-            && !self.is_mutating()
-            && !self.entries.is_empty()
+    /// A complete worker report is not proof every filesystem entry was
+    /// accessible. This only describes the returned categories and messages.
+    pub fn scan_matches_selection(&self) -> bool {
+        !self.scanned_categories.is_empty()
             && self.selected == self.scanned_categories
-            && self
-                .entries
-                .iter()
-                .any(|entry| self.selected.contains(&entry.category))
-    }
-
-    pub fn selected_entries(&self) -> Vec<TraceEntry> {
-        self.entries
-            .iter()
-            .filter(|entry| self.selected.contains(&entry.category))
-            .cloned()
-            .collect()
-    }
-
-    pub fn needs_ack(&self, action: TraceAction) -> bool {
-        match action {
-            TraceAction::Delete => true,
-            TraceAction::Quarantine => self.selected_entries().iter().any(|entry| {
-                matches!(
-                    entry.category,
-                    TraceCategoryId::OrphanedFolders | TraceCategoryId::DeepLeftovers
-                )
-            }),
-        }
-    }
-
-    pub fn request_action(&mut self, action: TraceAction) -> bool {
-        if !self.can_process() {
-            return false;
-        }
-
-        self.pending_action = Some(action);
-        self.confirm_ack = false;
-        true
-    }
-
-    pub fn cancel_action(&mut self) {
-        self.pending_action = None;
-        self.confirm_ack = false;
-    }
-
-    pub fn confirm_action(&mut self) {
-        let Some(action) = self.pending_action else {
-            return;
-        };
-        if self.is_mutating() {
-            return;
-        }
-
-        let entries = self.selected_entries();
-        if entries.is_empty() {
-            self.cancel_action();
-            return;
-        }
-        if self.needs_ack(action) && !self.confirm_ack {
-            self.message = Some(Message {
-                text: "Подтвердите выбранное действие.".to_owned(),
-                is_error: true,
-            });
-            return;
-        }
-
-        self.pending_action = None;
-        self.confirm_ack = false;
-        self.mutation_job = Some(Job::spawn(
-            "chipclean-traces-mutation",
-            move |_cancel, tx| {
-                let (text, is_error) = match action {
-                    TraceAction::Quarantine => match traces::quarantine_entries(&entries) {
-                        Ok(count) => (format!("Перемещено в карантин: {count}"), false),
-                        Err(err) => (format!("Не удалось переместить в карантин: {err}"), true),
-                    },
-                    TraceAction::Delete => {
-                        let outcome = traces::delete_entries(&entries);
-                        let mut text = format!("Удалено безвозвратно: {}", outcome.deleted);
-                        if !outcome.errors.is_empty() {
-                            text.push_str(&format!(" · ошибок: {}", outcome.errors.len()));
-                        }
-                        (text, !outcome.errors.is_empty())
-                    }
-                };
-                let _ = tx.send(TraceMutationEvent::Done { text, is_error });
-            },
-        ));
-    }
-
-    pub fn restore(&mut self, index: usize) {
-        if self.is_mutating() {
-            return;
-        }
-        let Some(entry) = self.quarantined.get(index).cloned() else {
-            return;
-        };
-
-        self.mutation_job = Some(Job::spawn(
-            "chipclean-traces-restore",
-            move |_cancel, tx| {
-                let (text, is_error) = match traces::restore_quarantined(&entry) {
-                    Ok(()) => ("Объект возвращён на место.".to_owned(), false),
-                    Err(err) => (format!("Не удалось вернуть объект: {err}"), true),
-                };
-                let _ = tx.send(TraceMutationEvent::Done { text, is_error });
-            },
-        ));
+            && self.finished_categories == self.scanned_categories
+            && self.scan_errors.is_empty()
+            && matches!(self.scan, TraceScanState::Done { cancelled: false, findings, .. }
+                if findings == self.entries.len())
     }
 
     pub fn is_mutating(&self) -> bool {
         self.mutation_job.is_some()
     }
 
-    pub fn poll_mutation(&mut self) {
+    pub fn poll_mutation(&mut self, allow_followup: bool) {
+        self.poll_mutation_with(allow_followup, Self::start_scan);
+    }
+
+    fn poll_mutation_with(&mut self, allow_followup: bool, refresh: impl FnOnce(&mut Self)) {
         let (events, disconnected) = job::drain(&self.mutation_job);
         let mut finished = false;
         for event in events {
             finished = true;
-            match event {
-                TraceMutationEvent::Done { text, is_error } => {
-                    self.message = Some(Message { text, is_error });
-                }
-            }
+            self.mutation_message = Some(event);
         }
 
-        if !finished && !disconnected {
-            return;
+        if finished || disconnected {
+            if let Some(mut job) = self.mutation_job.take() {
+                job.finish();
+            }
+            if !finished {
+                self.mutation_message = Some(Message {
+                    text: "Операция прервана: поток завершился неожиданно.".to_owned(),
+                    is_error: true,
+                });
+            }
+            // Every attempted mutation (including a partial failure) consumes
+            // the old observations. Never leave them actionable while waiting
+            // for a deferred diagnostic refresh on Stay open.
+            self.refresh_pending = true;
+            self.invalidate_consumed_results();
         }
-        if let Some(mut job) = self.mutation_job.take() {
-            job.finish();
+        if allow_followup
+            && self.refresh_pending
+            && !self.is_scanning()
+            && !self.is_mutating()
+            && !self.selected.is_empty()
+        {
+            refresh(self);
         }
-        if !finished {
-            self.message = Some(Message {
-                text: "Операция прервана: поток завершился неожиданно.".to_owned(),
-                is_error: true,
-            });
+    }
+
+    fn invalidate_consumed_results(&mut self) {
+        self.entries.clear();
+        self.scanned_categories.clear();
+        self.finished_categories.clear();
+        self.scan_errors.clear();
+        self.quarantined.clear();
+        self.quarantine_loaded = false;
+        self.quarantine_error = None;
+        self.pending_action = None;
+        if self.is_scanning() {
+            // A concurrent pre-mutation scan may still be winding down. Drain
+            // it to terminal without re-installing its now-stale observations.
+            self.cancel_scan();
+        } else {
+            self.scan = TraceScanState::Idle;
         }
-        self.start_scan();
+    }
+
+    pub fn refresh_deferred(&self) -> bool {
+        self.refresh_pending
     }
 
     pub fn poll(&mut self) {
@@ -348,16 +302,32 @@ impl TracesState {
                         *current = Some(id);
                     }
                 }
-                Ok(TraceScanEvent::CategoryFinished { entries, error, .. }) => {
-                    self.entries.extend(entries);
-                    if let TraceScanState::Scanning { done, .. } = &mut self.scan {
-                        *done += 1;
+                Ok(TraceScanEvent::CategoryFinished { entries, error }) => {
+                    if self.refresh_pending {
+                        continue;
+                    }
+                    if let TraceScanState::Scanning { done, current, .. } = &mut self.scan {
+                        match current.take() {
+                            Some(id)
+                                if self.scanned_categories.contains(&id)
+                                    && self.finished_categories.insert(id) =>
+                            {
+                                *done = self.finished_categories.len();
+                                if entries.iter().all(|entry| entry.category == id) {
+                                    self.entries.extend(entries);
+                                } else {
+                                    self.scan_errors.push(
+                                        "Trace scan returned entries for the wrong category".into(),
+                                    );
+                                }
+                            }
+                            _ => self
+                                .scan_errors
+                                .push("Unexpected or duplicate trace category report".into()),
+                        }
                     }
                     if let Some(error) = error {
-                        self.message = Some(Message {
-                            text: error,
-                            is_error: true,
-                        });
+                        self.scan_errors.push(error);
                     }
                 }
                 Ok(TraceScanEvent::Finished {
@@ -365,6 +335,19 @@ impl TracesState {
                     elapsed,
                     cancelled,
                 }) => {
+                    if !self.refresh_pending
+                        && !cancelled
+                        && (self.finished_categories != self.scanned_categories
+                            || total != self.entries.len())
+                    {
+                        self.scan_errors.push(
+                            crate::i18n::tr(
+                                "Отчёт поиска следов неполный.",
+                                "The trace scan report is incomplete.",
+                            )
+                            .into(),
+                        );
+                    }
                     self.scan = TraceScanState::Done {
                         findings: total,
                         elapsed,
@@ -387,6 +370,9 @@ impl TracesState {
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
             }
+            if self.refresh_pending {
+                self.invalidate_consumed_results();
+            }
         } else {
             self.rx = Some(rx);
         }
@@ -399,5 +385,178 @@ impl Drop for TracesState {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    fn start_fixture(state: &mut TracesState) -> crossbeam_channel::Sender<TraceScanEvent> {
+        state.selected = BTreeSet::from([TraceCategoryId::BrokenShortcuts]);
+        state.scanned_categories = state.selected.clone();
+        state.scan = TraceScanState::Scanning {
+            total: 1,
+            done: 0,
+            current: None,
+            started: Instant::now(),
+        };
+        let (tx, rx) = unbounded();
+        state.rx = Some(rx);
+        tx
+    }
+
+    fn send_completion(tx: &crossbeam_channel::Sender<TraceScanEvent>, cancelled: bool) {
+        tx.send(TraceScanEvent::Finished {
+            total: 0,
+            elapsed: Duration::ZERO,
+            cancelled,
+        })
+        .unwrap();
+    }
+    fn send_category(tx: &crossbeam_channel::Sender<TraceScanEvent>, error: Option<String>) {
+        tx.send(TraceScanEvent::CategoryStarted {
+            id: TraceCategoryId::BrokenShortcuts,
+        })
+        .unwrap();
+        tx.send(TraceScanEvent::CategoryFinished {
+            entries: vec![],
+            error,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn only_a_complete_matching_report_gets_a_known_result() {
+        let mut state = TracesState::new();
+        let tx = start_fixture(&mut state);
+        send_category(&tx, None);
+        send_completion(&tx, false);
+        state.poll();
+        assert!(state.scan_matches_selection());
+        state.selected.clear();
+        assert!(!state.scan_matches_selection());
+        assert!(state.pending_action.is_none() && !state.is_mutating());
+    }
+
+    #[test]
+    fn failed_cancelled_incomplete_and_duplicate_reports_are_not_clean_results() {
+        for scenario in 0..4 {
+            let mut state = TracesState::new();
+            let tx = start_fixture(&mut state);
+            match scenario {
+                0 => send_category(&tx, Some("denied fixture".into())),
+                1 => send_category(&tx, None),
+                2 => {}
+                _ => {
+                    send_category(&tx, None);
+                    send_category(&tx, None);
+                }
+            }
+            send_completion(&tx, scenario == 1);
+            state.poll();
+            assert!(!state.scan_matches_selection(), "scenario {scenario}");
+            if scenario == 0 {
+                assert!(state.scan_errors.iter().any(|e| e == "denied fixture"));
+            }
+            assert!(state.pending_action.is_none() && !state.is_mutating());
+        }
+    }
+
+    #[test]
+    fn deferred_uninstall_diagnostic_drains_original_reader_before_refresh() {
+        let mut state = TracesState::new();
+        let tx = start_fixture(&mut state);
+        state.scan_after_uninstall("fixture program");
+        assert!(state.cancel.load(Ordering::Relaxed) && state.rx.is_some());
+        assert!(state.is_scanning() && state.refresh_deferred());
+        state.poll_mutation_with(false, |_| panic!("refresh while holding"));
+        send_category(&tx, None);
+        send_completion(&tx, true);
+        state.poll();
+        assert!(!state.is_scanning() && state.refresh_deferred());
+        assert!(state.entries.is_empty() && state.scanned_categories.is_empty());
+        state.poll_mutation_with(false, |_| panic!("refresh while holding"));
+        let mut refreshed = 0;
+        state.poll_mutation_with(true, |s| {
+            refreshed += 1;
+            assert_eq!(s.focus_program.as_deref(), Some("fixture program"));
+            s.refresh_pending = false;
+        });
+        state.poll_mutation_with(true, |_| panic!("duplicate refresh"));
+        assert_eq!(refreshed, 1);
+    }
+
+    #[test]
+    fn trace_mutation_consumes_old_plan_and_defers_refresh_until_stay_open() {
+        // Preserve the reviewed close-state machinery independently of any
+        // removed legacy dispatcher. Only an in-memory synthetic job exists.
+        let mut state = TracesState::new();
+        state.scanned_categories = state.selected.clone();
+        state.entries.push(TraceEntry {
+            observed_bytes: Some(12),
+            category: TraceCategoryId::BrokenShortcuts,
+            title: "fixture".into(),
+            detail: "missing target fixture".into(),
+            path: "fixture-old.lnk".into(),
+            kind: traces::TraceKind::Shortcut {
+                target: "fixture-missing.exe".into(),
+            },
+        });
+        state.scan = TraceScanState::Done {
+            findings: 1,
+            elapsed: Duration::ZERO,
+            cancelled: false,
+        };
+        state.quarantined.push(
+            serde_json::from_value(serde_json::json!({
+                "category": "BrokenShortcuts", "title": "fixture", "detail": "",
+                "original_path": "fixture-old.lnk", "stored_path": "fixture-stored.lnk",
+                "quarantined_at": "fixture"
+            }))
+            .unwrap(),
+        );
+        state.quarantine_loaded = true;
+        let (done, ready) = channel();
+        state.mutation_job = Some(Job::spawn("inert-trace-mutation", move |_, tx| {
+            tx.send(Message {
+                text: "fixture partial failure".into(),
+                is_error: true,
+            })
+            .unwrap();
+            done.send(()).unwrap();
+        }));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.poll_mutation_with(false, |_| panic!("refresh while holding"));
+        assert!(!state.is_mutating() && state.refresh_deferred());
+        assert!(matches!(state.scan, TraceScanState::Idle));
+        assert!(
+            state.entries.is_empty()
+                && state.scanned_categories.is_empty()
+                && state.quarantined.is_empty()
+                && !state.quarantine_loaded
+        );
+        assert!(state.pending_action.is_none());
+        assert!(
+            state
+                .mutation_message
+                .as_ref()
+                .is_some_and(|m| m.is_error && m.text == "fixture partial failure")
+        );
+        let mut refreshed = 0;
+        state.poll_mutation_with(true, |s| {
+            refreshed += 1;
+            assert!(s.pending_action.is_none());
+            s.refresh_pending = false;
+        });
+        state.poll_mutation_with(true, |_| panic!("refresh repeated"));
+        assert_eq!(refreshed, 1);
+        assert!(
+            state
+                .mutation_message
+                .as_ref()
+                .is_some_and(|m| m.is_error && m.text == "fixture partial failure")
+        );
     }
 }

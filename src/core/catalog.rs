@@ -123,51 +123,6 @@ pub fn catalog() -> Vec<CleanupCategory> {
             ],
         },
         CleanupCategory {
-            id: CategoryId::DeliveryOptimization,
-            title: "Кэш доставки обновлений",
-            summary: "Delivery Optimization",
-            icon: ph::CLOUD_ARROW_DOWN,
-            group: Group::System,
-            risk: Risk::Safe,
-            requires_admin: true,
-            extra_confirmation: false,
-            default_enabled: true,
-            max_only: false,
-            targets: vec![ScanTarget::path(PathSource::Windows {
-                sub: r"SoftwareDistribution\DeliveryOptimization",
-            })],
-        },
-        CleanupCategory {
-            id: CategoryId::UpdateCache,
-            title: "Загруженные обновления",
-            summary: "Пакеты в SoftwareDistribution",
-            icon: ph::ARCHIVE,
-            group: Group::System,
-            risk: Risk::Advanced,
-            requires_admin: true,
-            extra_confirmation: false,
-            default_enabled: false,
-            max_only: true,
-            targets: vec![ScanTarget::path(PathSource::Windows {
-                sub: r"SoftwareDistribution\Download",
-            })],
-        },
-        CleanupCategory {
-            id: CategoryId::WindowsOld,
-            title: "Предыдущая версия Windows",
-            summary: "Папка Windows.old",
-            icon: ph::CLOCK_COUNTER_CLOCKWISE,
-            group: Group::System,
-            risk: Risk::Advanced,
-            requires_admin: true,
-            extra_confirmation: false,
-            default_enabled: false,
-            max_only: true,
-            targets: vec![ScanTarget::path(PathSource::SystemDrive {
-                sub: "Windows.old",
-            })],
-        },
-        CleanupCategory {
             id: CategoryId::EdgeCache,
             title: "Кэш Microsoft Edge",
             summary: "Профили Edge · Cache, Code Cache, GPU",
@@ -190,10 +145,6 @@ pub fn catalog() -> Vec<CleanupCategory> {
                 ScanTarget::path(PathSource::Env {
                     var: "LOCALAPPDATA",
                     sub: r"Microsoft\Edge\User Data\*\GPUCache",
-                }),
-                ScanTarget::path(PathSource::Env {
-                    var: "LOCALAPPDATA",
-                    sub: r"Microsoft\Edge\User Data\*\Service Worker\CacheStorage",
                 }),
             ],
         },
@@ -220,10 +171,6 @@ pub fn catalog() -> Vec<CleanupCategory> {
                 ScanTarget::path(PathSource::Env {
                     var: "LOCALAPPDATA",
                     sub: r"Google\Chrome\User Data\*\GPUCache",
-                }),
-                ScanTarget::path(PathSource::Env {
-                    var: "LOCALAPPDATA",
-                    sub: r"Google\Chrome\User Data\*\Service Worker\CacheStorage",
                 }),
             ],
         },
@@ -308,19 +255,6 @@ pub fn catalog() -> Vec<CleanupCategory> {
             ],
         },
         CleanupCategory {
-            id: CategoryId::Quarantine,
-            title: "Карантин ChipClean",
-            summary: "Файлы из карантина автозагрузки и следов",
-            icon: ph::ARCHIVE_BOX,
-            group: Group::Personal,
-            risk: Risk::Caution,
-            requires_admin: false,
-            extra_confirmation: true,
-            default_enabled: false,
-            max_only: false,
-            targets: vec![ScanTarget::ChipCleanQuarantine],
-        },
-        CleanupCategory {
             id: CategoryId::RecycleBin,
             title: "Корзина",
             summary: "Содержимое корзины всех дисков",
@@ -347,4 +281,28 @@ pub fn catalog() -> Vec<CleanupCategory> {
             targets: vec![ScanTarget::shallow(PathSource::DownloadFolder)],
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_cleanup_does_not_target_offline_application_data() {
+        for category in catalog().into_iter().filter(|category| {
+            matches!(category.id, CategoryId::EdgeCache | CategoryId::ChromeCache)
+        }) {
+            for target in category.targets {
+                let ScanTarget::Path {
+                    source: PathSource::Env { sub, .. },
+                    ..
+                } = target
+                else {
+                    panic!("unexpected browser target")
+                };
+                assert!(!sub.contains("Service Worker"));
+                assert!(!sub.contains("CacheStorage"));
+            }
+        }
+    }
 }

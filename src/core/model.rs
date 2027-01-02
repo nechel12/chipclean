@@ -1,4 +1,11 @@
-use std::path::PathBuf;
+use anyhow::{Result, bail};
+use std::{
+    io,
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use super::path_guard::GuardedPath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CategoryId {
@@ -24,6 +31,37 @@ pub enum CategoryId {
 }
 
 impl CategoryId {
+    // These are retained as identifiers for existing logs, not offered as cleanup targets.
+    pub(crate) const WINDOWS_MANAGED: [Self; 3] = [
+        Self::DeliveryOptimization,
+        Self::UpdateCache,
+        Self::WindowsOld,
+    ];
+
+    pub(crate) fn general_guidance(self) -> Option<&'static str> {
+        if Self::WINDOWS_MANAGED.contains(&self) {
+            Some(crate::i18n::tr(
+                "Загруженные пакеты обновлений, кэш доставки и предыдущую установку обслуживает Windows. Откройте: Параметры → Система → Память → Временные файлы. Выбирайте только предложенные Windows категории. Перед удалением Windows.old сохраните нужные файлы: вернуться к предыдущей версии уже не получится.",
+                "Windows manages downloaded update packages, the Delivery Optimization cache and previous installations. Go to Settings → System → Storage → Temporary files and use only the categories Windows offers. Back up any files you need from Windows.old first: removing it prevents rolling back to that Windows version.",
+            ))
+        } else if self == Self::Quarantine {
+            Some(crate::i18n::tr(
+                "Карантин не входит в общую очистку. Его файлы и записи восстановления остаются на месте.",
+                "General cleanup does not purge quarantine. Its files and recovery records are kept.",
+            ))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn manual_minimum_days(self, target_days: u32, downloads_days: u32) -> u32 {
+        match self {
+            Self::TempUser | Self::TempWindows => target_days.max(1),
+            Self::Downloads => target_days.max(downloads_days).max(1),
+            _ => target_days,
+        }
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::TempUser => "temp_user",
@@ -86,7 +124,6 @@ pub enum ScanTarget {
         max_depth: usize,
     },
     RecycleBin,
-    ChipCleanQuarantine,
 }
 
 impl ScanTarget {
@@ -119,95 +156,187 @@ pub enum PathSource {
     ProgramData {
         sub: &'static str,
     },
-    SystemDrive {
-        sub: &'static str,
-    },
     UserTemp,
     DownloadFolder,
     #[cfg(test)]
     Literal(PathBuf),
 }
 
+/// The returned guard pins the exact root, including its genuine base
+/// directory and all intermediate components, until scanning finishes.
+pub(crate) struct ResolvedRoot {
+    pub(crate) path: PathBuf,
+    pub(crate) guard: GuardedPath,
+}
+
 impl PathSource {
-    pub fn resolve(&self) -> Vec<PathBuf> {
-        let path = match self {
-            Self::Env { var, sub } => std::env::var_os(var).map(|root| {
-                let mut path = PathBuf::from(root);
-                push_sub(&mut path, sub);
-                path
-            }),
-            Self::Windows { sub } => Some(join_sub(windows_dir(), sub)),
-            Self::ProgramData { sub } => Some(join_sub(program_data_dir(), sub)),
-            Self::SystemDrive { sub } => Some(join_sub(system_drive(), sub)),
-            Self::UserTemp => Some(std::env::temp_dir()),
-            Self::DownloadFolder => crate::win::paths::downloads(),
+    pub(crate) fn resolve(&self, cancel: &AtomicBool) -> Result<Vec<ResolvedRoot>> {
+        use crate::win::paths;
+        let root = match self {
+            Self::Env { var, sub } => {
+                let root = match *var {
+                    "LOCALAPPDATA" => paths::trusted_local_app_data_guard()?,
+                    "APPDATA" => paths::trusted_roaming_app_data_guard()?,
+                    "ProgramData" | "PROGRAMDATA" => pin_optional(paths::program_data())?,
+                    "WINDIR" | "SystemRoot" => pin_optional(paths::windows_dir())?,
+                    "USERPROFILE" => pin_optional(paths::profile())?,
+                    _ => bail!(crate::i18n::tr(
+                        "Неизвестный источник каталога",
+                        "Unknown directory source"
+                    )),
+                };
+                return expand_sub(root, sub, cancel);
+            }
+            Self::Windows { sub } => {
+                return expand_sub(pin_optional(paths::windows_dir())?, sub, cancel);
+            }
+            Self::ProgramData { sub } => {
+                return expand_sub(pin_optional(paths::program_data())?, sub, cancel);
+            }
+            Self::UserTemp => Some(paths::trusted_user_temp_guard()?),
+            Self::DownloadFolder => paths::trusted_downloads_guard()?,
             #[cfg(test)]
-            Self::Literal(path) => Some(path.clone()),
+            Self::Literal(path) => pin_optional(Some(path.clone()))?,
         };
-
-        path.map(expand_path).unwrap_or_default()
+        Ok(root
+            .into_iter()
+            .map(|(path, guard)| ResolvedRoot { path, guard })
+            .collect())
     }
 }
 
-fn windows_dir() -> PathBuf {
-    std::env::var_os("WINDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-}
-
-fn program_data_dir() -> PathBuf {
-    std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
-}
-
-fn system_drive() -> PathBuf {
-    let drive = std::env::var_os("SystemDrive")
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "C:".to_owned());
-    let mut root = drive.trim_end_matches('\\').to_owned();
-    root.push('\\');
-    PathBuf::from(root)
-}
-
-fn join_sub(mut root: PathBuf, sub: &str) -> PathBuf {
-    push_sub(&mut root, sub);
-    root
-}
-
-fn push_sub(root: &mut PathBuf, sub: &str) {
-    for part in sub.split('\\').filter(|part| !part.is_empty()) {
-        root.push(part);
+fn pin_optional(path: Option<PathBuf>) -> Result<Option<(PathBuf, GuardedPath)>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    match GuardedPath::pin(&path) {
+        Ok(guard) => Ok(Some((path, guard))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
     }
 }
 
-fn expand_path(path: PathBuf) -> Vec<PathBuf> {
-    let text = path.to_string_lossy();
-    if text.contains('*') || text.contains('?') {
-        let pattern = text.replace('\\', "/");
-        return glob::glob(&pattern)
-            .map(|entries| entries.filter_map(|entry| entry.ok()).collect())
-            .unwrap_or_default();
+/// Only an entire static `*` component is special. User/profile paths and
+/// directory-entry names are always literal; they never become glob syntax.
+/// Traverse one component at a time with the parent pinned, retaining only
+/// direct children with the original base identity in the ancestor chain.
+fn expand_sub(
+    root: Option<(PathBuf, GuardedPath)>,
+    sub: &str,
+    cancel: &AtomicBool,
+) -> Result<Vec<ResolvedRoot>> {
+    let relative = Path::new(sub);
+    if sub.is_empty() || !relative.components().all(|component| matches!(component, Component::Normal(name) if name == "*" || !name.to_string_lossy().contains(['*','?']))) {
+        bail!(crate::i18n::tr("Некорректный подкаталог очистки", "Invalid cleanup subdirectory"));
     }
-
-    if path.exists() {
-        vec![path]
-    } else {
-        Vec::new()
+    let Some((path, guard)) = root else {
+        return Ok(Vec::new());
+    };
+    if !guard.metadata()?.is_dir() {
+        bail!("Корень очистки не является каталогом");
     }
+    let base_id = guard.identity()?;
+    let mut current = vec![ResolvedRoot { path, guard }];
+    let mut examined = 0usize;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            unreachable!("checked relative path")
+        };
+        let wildcard = name == "*";
+        let mut next = Vec::new();
+        for parent in current {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("Сканирование отменено");
+            }
+            if !parent.guard.metadata()?.is_dir() {
+                continue;
+            }
+            let parent_id = parent.guard.identity()?;
+            let mut add_child = |path: PathBuf| -> Result<()> {
+                examined = examined.saturating_add(1);
+                if examined > 4096 || next.len() >= 512 {
+                    bail!(crate::i18n::tr(
+                        "Слишком много каталогов в шаблоне очистки",
+                        "Too many folders in cleanup pattern"
+                    ));
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("Сканирование отменено");
+                }
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| anyhow::anyhow!("Некорректное имя каталога"))?;
+                let child = match parent.guard.pin_child(name) {
+                    Ok(child) => child,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(err) => return Err(err.into()),
+                };
+                if !child.parent_in_scope(parent_id, true)? || !child.within_root(base_id)? {
+                    bail!("Каталог изменился при проверке");
+                }
+                if !wildcard || child.metadata()?.is_dir() {
+                    next.push(ResolvedRoot { path, guard: child });
+                }
+                Ok(())
+            };
+            if wildcard {
+                parent.guard.for_each_child_name(|name| {
+                    add_child(parent.path.join(name))?;
+                    Ok(true)
+                })?;
+            } else {
+                add_child(parent.path.join(name))?;
+            }
+        }
+        current = next;
+    }
+    Ok(current)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn wildcards_never_interpret_the_literal_base_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let actual = temp.path().join("qa[1]");
+        let sibling = temp.path().join("qa1");
+        for base in [&actual, &sibling] {
+            fs::create_dir_all(base.join(r"User Data\Default\Cache")).unwrap();
+        }
+        let root = pin_optional(Some(actual.clone())).unwrap();
+        let found = expand_sub(root, r"User Data\*\Cache", &AtomicBool::new(false)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, actual.join(r"User Data\Default\Cache"));
+    }
+
+    #[test]
+    fn wildcard_refuses_a_redirected_child() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().join("base");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("Cache")).unwrap();
+        fs::create_dir(&base).unwrap();
+        let link = base.join("Profile");
+        crate::core::path_guard::tests::create_test_junction(&link, &outside);
+        let resolved = expand_sub(
+            pin_optional(Some(base)).unwrap(),
+            r"*\Cache",
+            &AtomicBool::new(false),
+        );
+        assert!(resolved.is_err());
+        fs::remove_dir(&link).unwrap();
+    }
 
     #[test]
     fn system_drive_is_rooted() {
-        let drive = system_drive();
+        let drive = crate::win::paths::system_drive().unwrap();
         let text = drive.to_string_lossy();
         assert!(text.ends_with('\\'), "drive must be rooted: {text}");
         assert!(drive.has_root());
-        let joined = join_sub(drive, "Windows.old");
+        let joined = drive.join("Windows.old");
         assert!(joined.to_string_lossy().contains(":\\Windows.old"));
     }
 }

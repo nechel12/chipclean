@@ -1,242 +1,231 @@
-use std::{ffi::OsString, fs, path::Path};
+use anyhow::{Context, Result, bail};
+use std::{
+    ffi::OsStr,
+    fs::File,
+    io,
+    mem::size_of,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    path::Path,
+};
+use windows::{
+    Wdk::Storage::FileSystem::{
+        FILE_RENAME_INFORMATION, FILE_RENAME_INFORMATION_0, FileRenameInformation,
+        NtSetInformationFile,
+    },
+    Win32::{
+        Foundation::{HANDLE, RtlNtStatusToDosError, STATUS_PENDING, WAIT_OBJECT_0},
+        System::{
+            IO::IO_STATUS_BLOCK,
+            Threading::{INFINITE, WaitForSingleObject},
+        },
+    },
+};
 
-use anyhow::{Context, Result, anyhow, bail};
+use super::path_guard::{self, FileIdentity, FileStamp, GuardedPath};
 
 pub fn move_path(source: &Path, destination: &Path) -> Result<()> {
-    if fs::symlink_metadata(destination).is_ok() {
-        bail!("цель уже существует: {}", destination.display());
-    }
-    match fs::rename(source, destination) {
-        Ok(()) => Ok(()),
-        Err(rename_err) => match move_path_copy(source, destination) {
-            Ok(()) => Ok(()),
-            Err(copy_err) => Err(copy_err).with_context(|| {
-                format!(
-                    "не удалось переместить {} в {} (переименование: {rename_err})",
-                    source.display(),
-                    destination.display()
-                )
-            }),
-        },
-    }
+    move_path_checked(source, destination, None)
 }
 
-fn move_path_copy(source: &Path, destination: &Path) -> Result<()> {
-    move_path_copy_with(source, destination, verify_tree)
-}
-
-fn move_path_copy_with(
+/// A quarantine move must not copy and then recursively delete the source.
+/// If Windows cannot do one same-volume rename, both locations are left alone.
+/// No fallback: recursively deleting a source can partially succeed and neither
+/// a metadata-only verification nor a second deletion is a safe rollback.
+pub(crate) fn move_path_checked(
     source: &Path,
     destination: &Path,
-    verify: impl FnOnce(&Path, &Path) -> Result<()>,
+    expected: Option<FileStamp>,
 ) -> Result<()> {
-    if fs::symlink_metadata(destination).is_ok() {
-        bail!("цель уже существует: {}", destination.display());
-    }
-
-    let metadata = fs::symlink_metadata(source)
-        .with_context(|| format!("не удалось прочитать {}", source.display()))?;
-    if is_reparse(&metadata) {
-        bail!(
-            "символические ссылки и reparse points запрещены: {}",
-            source.display()
-        );
-    }
-
-    let copied = copy_tree(source, destination).and_then(|()| verify(source, destination));
-    if let Err(err) = copied {
-        let _ = remove_path(destination);
-        return Err(err);
-    }
-
-    if let Err(err) = remove_path(source) {
-        return match remove_path(destination) {
-            Ok(()) => Err(err).with_context(|| {
-                format!(
-                    "не удалось удалить исходный объект; копия удалена: {}",
-                    source.display()
-                )
-            }),
-            Err(cleanup_err) => Err(anyhow!(
-                "не удалось удалить {}: {err}; копия {} осталась: {cleanup_err}",
-                source.display(),
-                destination.display()
-            )),
-        };
-    }
-
-    Ok(())
+    move_path_scoped(source, destination, expected, None, None)
 }
 
-fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(source)
-        .with_context(|| format!("не удалось прочитать {}", source.display()))?;
-    if is_reparse(&metadata) {
-        bail!(
-            "символические ссылки и reparse points запрещены: {}",
-            source.display()
-        );
+pub(crate) fn move_path_scoped(
+    source: &Path,
+    destination: &Path,
+    expected: Option<FileStamp>,
+    source_scope: Option<FileIdentity>,
+    destination_scope: Option<FileIdentity>,
+) -> Result<()> {
+    path_guard::checked_prefixes(destination)?;
+    let name = destination
+        .file_name()
+        .context("Некорректное имя назначения")?;
+    let source_guard = GuardedPath::mutate(source)
+        .with_context(|| format!("не удалось открыть {}", source.display()))?;
+    if let Some(root) = source_scope
+        && !source_guard.within_root(root)?
+    {
+        bail!("Исходный каталог изменился после проверки");
+    }
+    if expected.is_some_and(|stamp| source_guard.stamp().ok() != Some(stamp)) {
+        bail!("Объект изменился после проверки: {}", source.display());
+    }
+    let parent = destination
+        .parent()
+        .context("Некорректный каталог назначения")?;
+    let destination_guard = GuardedPath::pin(parent)?;
+    if let Some(root) = destination_scope
+        && !destination_guard.within_root(root)?
+    {
+        bail!("Каталог назначения изменился после проверки");
+    }
+    if !destination_guard.metadata()?.is_dir() {
+        bail!("Назначение не является каталогом: {}", parent.display());
+    }
+    if source_guard.identity()?.volume != destination_guard.identity()?.volume {
+        bail!("Перенос между дисками недоступен: исходный объект сохранён");
     }
 
-    if metadata.is_dir() {
-        fs::create_dir(destination)
-            .with_context(|| format!("не удалось создать {}", destination.display()))?;
-        let entries = fs::read_dir(source)
-            .with_context(|| format!("не удалось прочитать {}", source.display()))?;
-        for entry in entries {
-            let entry =
-                entry.with_context(|| format!("не удалось прочитать {}", source.display()))?;
-            copy_tree(&entry.path(), &destination.join(entry.file_name()))?;
-        }
-    } else if metadata.is_file() {
-        let written = fs::copy(source, destination).with_context(|| {
+    // A native directory-relative rename targets the already verified
+    // directory handle, not a second resolution of an absolute path.
+    rename_handle_in_directory(source_guard.file(), &destination_guard, name, false).with_context(
+        || {
             format!(
-                "не удалось скопировать {} в {}",
+                "не удалось безопасно переместить {} в {}",
                 source.display(),
                 destination.display()
             )
-        })?;
-        if written != metadata.len() {
-            bail!(
-                "скопировано {written} из {} байт: {}",
-                metadata.len(),
-                source.display()
-            );
-        }
-    } else {
-        bail!("неподдерживаемый тип объекта: {}", source.display());
-    }
-
-    Ok(())
+        },
+    )
 }
 
-fn verify_tree(source: &Path, destination: &Path) -> Result<()> {
-    let source_meta = fs::symlink_metadata(source)
-        .with_context(|| format!("не удалось проверить {}", source.display()))?;
-    let destination_meta = fs::symlink_metadata(destination)
-        .with_context(|| format!("не удалось проверить {}", destination.display()))?;
-
-    if source_meta.is_dir() != destination_meta.is_dir() {
-        bail!("тип объекта не совпал: {}", destination.display());
+/// The source is an owned synchronous file handle; the target is exactly a
+/// single name relative to a held, verified destination directory. Callers
+/// must validate source identity and scope and authorize replacement separately.
+pub(crate) fn rename_handle_in_directory(
+    source: &File,
+    parent: &GuardedPath,
+    name: &OsStr,
+    replace: bool,
+) -> Result<()> {
+    if !parent.metadata()?.is_dir() {
+        bail!("Назначение не является каталогом");
     }
-
-    if source_meta.is_dir() {
-        let mut source_names = entry_names(source)?;
-        let mut destination_names = entry_names(destination)?;
-        source_names.sort();
-        destination_names.sort();
-        if source_names != destination_names {
-            bail!("состав каталога не совпал: {}", destination.display());
-        }
-        for name in source_names {
-            verify_tree(&source.join(&name), &destination.join(&name))?;
-        }
-    } else if source_meta.len() != destination_meta.len() {
-        bail!(
-            "размер не совпал: {} ({} != {})",
-            destination.display(),
-            destination_meta.len(),
-            source_meta.len()
-        );
-    }
-
-    Ok(())
-}
-
-fn entry_names(path: &Path) -> Result<Vec<OsString>> {
-    let mut names = Vec::new();
-    for entry in
-        fs::read_dir(path).with_context(|| format!("не удалось прочитать {}", path.display()))?
+    let source_meta = source.metadata()?;
+    if path_guard::is_reparse(&source_meta)
+        || !(source_meta.is_file() || source_meta.is_dir())
+        || path_guard::file_identity(source)?.volume != parent.identity()?.volume
     {
-        names.push(
-            entry
-                .with_context(|| format!("не удалось прочитать {}", path.display()))?
-                .file_name(),
+        bail!("Недопустимый исходный объект или перенос между дисками");
+    }
+    let name: Vec<u16> = name.encode_wide().collect();
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|unit| matches!(*unit, 0 | 42 | 47 | 58 | 63 | 92))
+        || matches!(name.last(), Some(32 | 46))
+    {
+        bail!("Некорректное имя назначения");
+    }
+    let name_len = u32::try_from(name.len() * size_of::<u16>())?;
+    let bytes = size_of::<FILE_RENAME_INFORMATION>() + name.len() * size_of::<u16>();
+    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let pointer = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    let info = FILE_RENAME_INFORMATION {
+        Anonymous: FILE_RENAME_INFORMATION_0 {
+            Flags: u32::from(replace),
+        },
+        RootDirectory: parent.handle(),
+        FileNameLength: name_len,
+        ..Default::default()
+    };
+    let mut status_block = IO_STATUS_BLOCK::default();
+    let source = HANDLE(source.as_raw_handle());
+    // SAFETY: aligned buffer contains the header and full length-delimited
+    // UTF-16 component; the synchronous source and verified target directory
+    // handles, storage and status block remain live through the native call.
+    let mut status = unsafe {
+        pointer.write(info);
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*pointer).FileName).cast::<u16>(),
+            name.len(),
+        );
+        NtSetInformationFile(
+            source,
+            &mut status_block,
+            pointer.cast(),
+            u32::try_from(bytes)?,
+            FileRenameInformation,
+        )
+    };
+    if status == STATUS_PENDING {
+        if unsafe { WaitForSingleObject(source, INFINITE) } != WAIT_OBJECT_0 {
+            bail!("Не удалось дождаться завершения перемещения");
+        }
+        status = unsafe { status_block.Anonymous.Status };
+    }
+    if status.0 < 0 {
+        return Err(
+            io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32).into(),
         );
     }
-    Ok(names)
-}
-
-fn remove_path(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("не удалось прочитать {}", path.display()))?;
-    if metadata.is_dir() && !is_reparse(&metadata) {
-        fs::remove_dir_all(path)
-            .with_context(|| format!("не удалось удалить папку {}", path.display()))?;
-    } else {
-        fs::remove_file(path).with_context(|| format!("не удалось удалить {}", path.display()))?;
-    }
     Ok(())
-}
-
-fn is_reparse(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn move_path_moves_a_file() {
+    fn moves_a_file_without_copying() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.bin");
         let destination = dir.path().join("moved.bin");
         fs::write(&source, b"payload").unwrap();
-
+        let source_id = GuardedPath::observe(&source).unwrap().identity().unwrap();
         move_path(&source, &destination).unwrap();
-
         assert!(!source.exists());
         assert_eq!(fs::read(&destination).unwrap(), b"payload");
-    }
-
-    #[test]
-    fn copy_fallback_moves_a_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source");
-        let destination = dir.path().join("destination");
-        fs::create_dir_all(source.join("nested")).unwrap();
-        fs::write(source.join("a.bin"), b"1234").unwrap();
-        fs::write(source.join("nested").join("b.bin"), b"567890").unwrap();
-
-        move_path_copy(&source, &destination).unwrap();
-
-        assert!(!source.exists());
-        assert_eq!(fs::read(destination.join("a.bin")).unwrap(), b"1234");
         assert_eq!(
-            fs::read(destination.join("nested").join("b.bin")).unwrap(),
-            b"567890"
+            GuardedPath::observe(&destination)
+                .unwrap()
+                .identity()
+                .unwrap(),
+            source_id
         );
     }
 
     #[test]
-    fn copy_fallback_refuses_an_existing_destination() {
+    fn moves_a_directory_without_copying() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let destination = dir.path().join("destination");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::write(source.join("nested").join("a.bin"), b"payload").unwrap();
+        move_path(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(
+            fs::read(destination.join("nested").join("a.bin")).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn never_replaces_an_existing_destination() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.bin");
         let destination = dir.path().join("destination.bin");
         fs::write(&source, b"source").unwrap();
         fs::write(&destination, b"destination").unwrap();
-
-        assert!(move_path_copy(&source, &destination).is_err());
+        assert!(move_path(&source, &destination).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"source");
         assert_eq!(fs::read(&destination).unwrap(), b"destination");
     }
 
     #[test]
-    fn copy_fallback_removes_the_copy_when_verification_fails() {
+    fn refuses_redirected_destination_parent_and_preserves_source() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source.bin");
-        let destination = dir.path().join("destination.bin");
         fs::write(&source, b"payload").unwrap();
-
-        let result =
-            move_path_copy_with(&source, &destination, |_, _| bail!("verification failed"));
-
-        assert!(result.is_err());
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        path_guard::tests::create_test_junction(&link, &target);
+        assert!(move_path(&source, &link.join("file")).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"payload");
-        assert!(!destination.exists());
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        fs::remove_dir(&link).unwrap();
     }
 }

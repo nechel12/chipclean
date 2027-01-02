@@ -1,4 +1,7 @@
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use crate::core::registry_editor::EditorHive;
 
@@ -129,6 +132,54 @@ pub fn classify_registry(hive: EditorHive, path: &str, remove_self: bool) -> Ris
     Risk::Safe
 }
 
+/// Policy for the privacy preview only. Never infer that a recursive rule
+/// is harmless from its root alone; descendants can be protected namespaces.
+pub(crate) fn privacy_registry_scope(
+    hive: EditorHive,
+    path: &str,
+    recursive: bool,
+    remove_self: bool,
+) -> Risk {
+    let path = path.to_ascii_lowercase();
+    if remove_self
+        || path
+            .split('\\')
+            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['/', '\0', '\r', '\n']))
+    {
+        return Risk::Blocked;
+    }
+    let ordinary = classify_registry(hive, &path, false);
+    if ordinary != Risk::Safe {
+        return ordinary;
+    }
+    const PROTECTED: &[&str] = &[
+        r"software\classes\clsid",
+        r"software\classes\interface",
+        r"software\classes\typelib",
+        r"software\microsoft\windows nt\currentversion\profilelist",
+        r"software\microsoft\windows nt\currentversion\winlogon",
+        r"software\microsoft\windows\currentversion\uninstall",
+        r"software\microsoft\windows\currentversion\installer",
+        r"software\microsoft\windows\currentversion\sidebyside",
+        r"software\microsoft\windows\currentversion\run",
+        r"software\microsoft\windows\currentversion\runonce",
+        r"software\policies",
+    ];
+    let subtree = |child: &str, parent: &str| {
+        child == parent
+            || child
+                .strip_prefix(parent)
+                .is_some_and(|s| s.starts_with('\\'))
+    };
+    if PROTECTED
+        .iter()
+        .any(|p| subtree(&path, p) || (recursive && subtree(p, &path)))
+    {
+        Risk::Blocked
+    } else {
+        Risk::Safe
+    }
+}
 fn classify_file_str(input: &str) -> Risk {
     let expanded = expand_env(input);
     if has_parent_dir(&expanded) {
@@ -216,7 +267,18 @@ fn safe_file_roots() -> Vec<String> {
 }
 
 fn env_path(name: &str) -> Option<String> {
-    std::env::var_os(name).map(|value| normalize(&value.to_string_lossy()))
+    let path = match name.to_ascii_uppercase().as_str() {
+        "WINDIR" | "SYSTEMROOT" => crate::win::paths::windows_dir(),
+        "USERPROFILE" => crate::win::paths::profile(),
+        "APPDATA" => crate::win::paths::roaming_app_data(),
+        "LOCALAPPDATA" => crate::win::paths::local_app_data(),
+        "PROGRAMDATA" => crate::win::paths::program_data(),
+        "PROGRAMFILES" | "PROGRAMW6432" => crate::win::paths::program_files(),
+        "PROGRAMFILES(X86)" => crate::win::paths::program_files_x86(),
+        "TEMP" | "TMP" => crate::win::paths::user_temp(),
+        _ => std::env::var_os(name).map(PathBuf::from),
+    }?;
+    Some(normalize(&path.to_string_lossy()))
 }
 
 fn normalize(input: &str) -> String {
@@ -289,8 +351,8 @@ pub(crate) fn expand_env(input: &str) -> String {
         let after = &after[1..];
         if let Some(end) = after.find('%') {
             let name = &after[..end];
-            if let Some(value) = std::env::var_os(name) {
-                result.push_str(&value.to_string_lossy());
+            if let Some(value) = known_env_value(name) {
+                result.push_str(&value);
             } else {
                 result.push('%');
                 result.push_str(name);
@@ -307,24 +369,41 @@ pub(crate) fn expand_env(input: &str) -> String {
     result
 }
 
+/// Known folders come from the shell API, not from a user-controlled
+/// environment block. This matters for an elevated process that classifies or
+/// cleans paths: a `%TEMP%` pointing at `C:\Windows` must not be trusted.
+fn known_env_value(name: &str) -> Option<String> {
+    let path = match name.to_ascii_uppercase().as_str() {
+        "LOCALAPPDATA" => crate::win::paths::local_app_data(),
+        "APPDATA" => crate::win::paths::roaming_app_data(),
+        "PROGRAMDATA" => crate::win::paths::program_data(),
+        "USERPROFILE" => crate::win::paths::profile(),
+        "WINDIR" | "SYSTEMROOT" => crate::win::paths::windows_dir(),
+        "SYSTEMDRIVE" => crate::win::paths::system_drive(),
+        "TEMP" | "TMP" => crate::win::paths::user_temp(),
+        _ => std::env::var_os(name).map(PathBuf::from),
+    }?;
+    Some(path.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::win::paths;
 
-    fn env(name: &str) -> String {
-        std::env::var(name).unwrap()
+    fn local_data() -> PathBuf {
+        paths::local_app_data().expect("Windows LocalAppData known folder is required")
     }
 
     #[test]
     fn classifies_file_roots() {
-        let temp = PathBuf::from(env("TEMP"));
+        let temp = local_data().join("Temp");
         assert_eq!(classify_file(&temp.join("cache.tmp")), Risk::Safe);
 
-        let local = PathBuf::from(env("LOCALAPPDATA"));
+        let local = local_data();
         assert_eq!(classify_file(&local.join("App\\cache.bin")), Risk::Safe);
 
-        let windows = PathBuf::from(env("WINDIR"));
+        let windows = paths::windows_dir().expect("Windows known folder is required");
         assert_eq!(
             classify_file(&windows.join("System32\\kernel32.dll")),
             Risk::Blocked
@@ -350,7 +429,8 @@ mod tests {
         assert_eq!(classify_file(Path::new(&verbatim)), Risk::Blocked);
         let padded = format!(r"{}\System32. \kernel32.dll", windows.display());
         assert_eq!(classify_file(Path::new(&padded)), Risk::Blocked);
-        let startup = PathBuf::from(env("APPDATA"))
+        let startup = paths::roaming_app_data()
+            .expect("Windows RoamingAppData known folder is required")
             .join(r"Microsoft\Windows\Start Menu\Programs\Startup\evil.lnk");
         assert_eq!(classify_file(&startup), Risk::Blocked);
         assert_eq!(
@@ -365,16 +445,114 @@ mod tests {
 
     #[test]
     fn classifies_file_patterns() {
-        let temp = PathBuf::from(env("TEMP"));
+        let temp = local_data().join("Temp");
         let pattern = format!("{}\\*.*", temp.display());
         assert_eq!(classify_file_pattern(&pattern), Risk::Safe);
 
-        let windows = PathBuf::from(env("WINDIR"));
+        let windows = paths::windows_dir().expect("Windows known folder is required");
         let blocked = format!("{}\\System32\\*", windows.display());
         assert_eq!(classify_file_pattern(&blocked), Risk::Blocked);
 
         let outside = r"C:\ChipCleanOutsideRoot\*\cache";
         assert_eq!(classify_file_pattern(outside), Risk::Outside);
+    }
+
+    #[test]
+    fn redirected_temp_is_not_a_trusted_root() {
+        // Use a child process: mutating TEMP in this parallel test process would
+        // race tempfile users. The probe never creates or removes this directory.
+        const PROBE: &str = "CHIPCLEAN_TEST_REDIRECTED_TEMP";
+        if let Some(raw) = std::env::var_os(PROBE) {
+            let outside = PathBuf::from(raw);
+            assert_eq!(
+                std::env::var_os("TEMP").as_deref(),
+                Some(outside.as_os_str())
+            );
+            assert_eq!(
+                std::env::var_os("TMP").as_deref(),
+                Some(outside.as_os_str())
+            );
+            let canonical = std::fs::canonicalize(&outside).expect("existing untrusted directory");
+            assert!(canonical.is_dir());
+            for trusted in [
+                local_data().join("Temp"),
+                paths::windows_dir()
+                    .expect("Windows known folder")
+                    .join("Temp"),
+            ] {
+                if let Ok(trusted) = std::fs::canonicalize(trusted) {
+                    assert!(!crate::core::path_guard::is_within(&canonical, &trusted));
+                }
+            }
+            assert!(paths::user_temp().is_none());
+            assert_eq!(classify_file(&outside.join("cache.tmp")), Risk::Outside);
+            assert_ne!(classify_file_pattern(r"%TEMP%\*.tmp"), Risk::Safe);
+            println!("redirected-temp-policy-checked");
+            return;
+        }
+
+        // A missing directory would be rejected by canonicalize before the
+        // allowlist. Prefer the actual runner scratch, falling back locally to
+        // an existing drive root. Neither location is modified.
+        let outside = std::env::var_os("RUNNER_TEMP")
+            .map(PathBuf::from)
+            .filter(|root| root.is_dir() && classify_file(root) == Risk::Outside)
+            .unwrap_or_else(|| paths::system_drive().expect("Windows system drive is required"));
+        let (_, test_name) = concat!(module_path!(), "::redirected_temp_is_not_a_trusted_root")
+            .split_once("::")
+            .expect("test module must have a crate prefix");
+        let probe = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(PROBE, &outside)
+            .env("TEMP", &outside)
+            .env("TMP", &outside)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        assert!(
+            probe.status.success() && stdout.contains("redirected-temp-policy-checked"),
+            "probe did not pass: {stdout}\n{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+    }
+
+    #[test]
+    fn recursive_privacy_preview_refuses_protected_descendants_and_whole_keys() {
+        use EditorHive::*;
+        for hive in [Hkcu, Hklm] {
+            for root in [
+                r"Software",
+                r"Software\Microsoft\Windows NT",
+                r"SOFTWARE\Classes",
+                r"Software\Microsoft\Windows\CurrentVersion",
+            ] {
+                assert_eq!(
+                    privacy_registry_scope(hive, root, true, false),
+                    Risk::Blocked
+                );
+            }
+            assert_eq!(
+                privacy_registry_scope(hive, r"Software\Vendor", false, true),
+                Risk::Blocked
+            );
+            assert_eq!(
+                privacy_registry_scope(hive, r"Software\Classes\CLSID\A", false, false),
+                Risk::Blocked
+            );
+            assert_eq!(
+                privacy_registry_scope(hive, r"Software\Classes\CLSIDBackups", true, false),
+                Risk::Safe
+            );
+        }
+        assert_eq!(
+            privacy_registry_scope(
+                Hkcu,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs",
+                true,
+                false
+            ),
+            Risk::Safe
+        );
     }
 
     #[test]
@@ -441,22 +619,37 @@ mod tests {
 
     #[test]
     fn classify_file_canonicalizes_safe_paths() {
-        let temp = tempfile::tempdir().unwrap();
-        let link = temp.path().join("junction");
-        let windows = env("WINDIR");
-        let target = format!("{windows}\\System32");
+        // No recursive cleanup is used around a system junction, even if a
+        // test assertion or mklink fails. Unlink the junction itself first.
+        let holder = tempfile::tempdir_in(local_data()).unwrap().keep();
+        let link = holder.join("junction");
+        let target = paths::windows_dir()
+            .expect("Windows known folder is required")
+            .join("System32");
+        let child = link.join("kernel32.dll");
+        let lexical = classify_file_str(&child.to_string_lossy());
         let output = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
+            .args(["/D", "/C", "mklink", "/J"])
             .arg(&link)
             .arg(&target)
-            .output()
-            .unwrap();
-        if !output.status.success() {
-            // Junction creation can be blocked by policy; nothing to assert then.
-            return;
-        }
-        // Raw path looks Safe (under TEMP), but it resolves into System32.
-        assert_eq!(classify_file(&link.join("kernel32.dll")), Risk::Blocked);
-        let _ = std::fs::remove_dir(&link);
+            .output();
+        let risk = output
+            .as_ref()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|_| classify_file(&child));
+        let unlink = std::fs::remove_dir(&link);
+        let cleanup = std::fs::remove_dir(&holder);
+        let output = output.expect("failed to start mklink");
+        assert!(
+            output.status.success(),
+            "cannot exercise junction safety: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        unlink.expect("remove junction link, not its target");
+        cleanup.expect("remove empty fixture directory");
+        assert_eq!(lexical, Risk::Safe);
+        assert_eq!(risk, Some(Risk::Blocked));
     }
 }

@@ -485,9 +485,7 @@ pub static TWEAKS: &[TweakInfo] = &[
         value: None,
         value_type: ValueType::String,
         kind: TweakKind::Floating {
-            default_value: TweakValue::Text(
-                "&lt;English&gt;Recycle Bin&lt;/English&gt;&lt;Russian&gt;Корзина&lt;/Russian&gt; &lt;French&gt;Corbeille&lt;/French&gt;",
-            ),
+            default_value: TweakValue::Absent,
             min: None,
             max: None,
             unit: "",
