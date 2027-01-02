@@ -167,7 +167,14 @@ fn program_from_values(
         .map(|path| path.trim().trim_matches('"').trim().to_owned())
         .filter(|path| !path.is_empty())
         .map(PathBuf::from);
-    let product_code = get_string("ProductCode").filter(|s| !s.trim().is_empty());
+    // A missing value is optional. A present value is evidence and cannot
+    // be silently substituted for the physical registration or ignored when
+    // malformed. Require literal REG_SZ rather than expandable data.
+    let product_code = match value("ProductCode") {
+        None => Some(None),
+        Some(raw) if raw.ty() == Type::String => get_string("ProductCode").map(Some),
+        Some(_) => None,
+    };
     let uninstall = get_string("UninstallString").filter(|s| !s.trim().is_empty());
     let quiet_uninstall = get_string("QuietUninstallString").filter(|s| !s.trim().is_empty());
     // Protected/eligibility markers that exist but are malformed are not an
@@ -178,12 +185,15 @@ fn program_from_values(
         .iter()
         .all(|name| valid_marker(name))
     {
-        build_program_command(
-            get_u32("WindowsInstaller") == Some(1),
-            product_code.as_deref(),
-            uninstall.as_deref(),
-            quiet_uninstall.as_deref(),
-        )
+        product_code.and_then(|product_code| {
+            build_program_command(
+                subkey_name,
+                one("WindowsInstaller"),
+                product_code.as_deref(),
+                uninstall.as_deref(),
+                quiet_uninstall.as_deref(),
+            )
+        })
     } else {
         None
     };
@@ -191,7 +201,11 @@ fn program_from_values(
         Some((command, display, quiet)) => (Some(command), display, quiet),
         None => (
             None,
-            "Штатный деинсталлятор не найден или не подтверждён".into(),
+            crate::i18n::tr(
+                "Штатный деинсталлятор не найден или не подтверждён",
+                "Registered uninstaller unavailable or unverified",
+            )
+            .into(),
             false,
         ),
     };
@@ -604,6 +618,7 @@ fn executable_line(application: &Path, arguments: &[String]) -> String {
 }
 
 fn build_program_command(
+    subkey_name: &str,
     windows_installer: bool,
     product_code: Option<&str>,
     uninstall: Option<&str>,
@@ -620,13 +635,19 @@ fn build_program_command(
     let expanded = expand_env(command);
     let (executable, arguments) = split_command_line(&expanded).ok()?;
     if is_msi_executable(&executable, crate::win::paths::windows_dir().as_deref()) {
-        let code = extract_msi_product_code(&arguments)?;
-        if windows_installer
-            && let Some(expected) = product_code
-            && (!valid_product_code(expected) || !expected.eq_ignore_ascii_case(&code))
+        let requested_code = extract_msi_product_code(&arguments)?;
+        // Windows Installer's ARP subkey itself is identified by its product
+        // code. Never remove the product named in a different command, even
+        // when there is no optional ProductCode value to corroborate it.
+        if !valid_product_code(subkey_name)
+            || !requested_code.eq_ignore_ascii_case(subkey_name)
+            || product_code.is_some_and(|value| {
+                !valid_product_code(value) || !value.eq_ignore_ascii_case(subkey_name)
+            })
         {
             return None;
         }
+        let code = subkey_name.to_ascii_uppercase();
         return Some((
             ProgramCommand::Msi {
                 product_code: code.clone(),
@@ -634,6 +655,11 @@ fn build_program_command(
             format!("msiexec.exe /X {code}"),
             false,
         ));
+    }
+    // A record explicitly marked as MSI cannot bypass the fixed, verified
+    // MSI route by supplying a generic command instead.
+    if windows_installer {
+        return None;
     }
     parse_command(command).map(|(command, display)| (command, display, quiet))
 }
@@ -832,13 +858,20 @@ mod tests {
             let path = format!(r"C:\Tools\{name}.exe");
             assert!(resolve_executable(&path).is_err(), "{name}");
             assert!(
-                build_program_command(false, None, Some(&format!("{path} /ignored")), None)
-                    .is_none()
+                build_program_command(
+                    "Fixture",
+                    false,
+                    None,
+                    Some(&format!("{path} /ignored")),
+                    None
+                )
+                .is_none()
             );
         }
         let code = "{11111111-2222-3333-4444-555555555555}";
         assert!(
             build_program_command(
+                code,
                 false,
                 None,
                 Some(&format!("msiexec.exe /X {code} CUSTOM=1")),
@@ -851,6 +884,7 @@ mod tests {
     #[test]
     fn builds_msi_uninstall_command() {
         let (command, display, quiet) = build_program_command(
+            "{11111111-2222-3333-4444-555555555555}",
             true,
             Some("{11111111-2222-3333-4444-555555555555}"),
             Some(r#"MsiExec.exe /I{11111111-2222-3333-4444-555555555555}"#),
@@ -866,6 +900,7 @@ mod tests {
     #[test]
     fn builds_msi_from_uninstall_string_without_flag() {
         let (command, display, quiet) = build_program_command(
+            "{11111111-2222-3333-4444-555555555555}",
             false,
             None,
             Some(r"MsiExec.exe /I{11111111-2222-3333-4444-555555555555}"),
@@ -899,10 +934,10 @@ mod tests {
         assert!(extract_msi_product_code(&["/I{ABC}".into()]).is_none());
         assert!(extract_msi_product_code(&["/install".into(), code.into()]).is_none());
         assert!(extract_msi_product_code(&[format!("/I{code}"), format!("/X{code}")]).is_none());
-        assert!(build_program_command(true, Some(code), None, None).is_none());
+        assert!(build_program_command(code, true, Some(code), None, None).is_none());
         let ordinary = format!(r"C:\Tools\remove.exe /info msiexec /I{code}");
         assert!(matches!(
-            build_program_command(false, None, Some(&ordinary), None)
+            build_program_command("Fixture", false, None, Some(&ordinary), None)
                 .unwrap()
                 .0,
             ProgramCommand::Command { .. }
@@ -910,6 +945,7 @@ mod tests {
         let other = "{00000000-0000-0000-0000-000000000000}";
         assert!(
             build_program_command(
+                code,
                 true,
                 Some(other),
                 Some(&format!("msiexec.exe /I{code}")),
@@ -919,6 +955,96 @@ mod tests {
         );
     }
 
+    #[test]
+    fn exact_physical_msi_registration_is_required_even_without_product_code() {
+        let registered = "{A1101111-2222-3333-4444-555555555555}";
+        let lower = registered.to_ascii_lowercase();
+        let other = "{B2201111-2222-3333-4444-555555555555}";
+        let record = |subkey: &str, requested: &str, optional: Option<Value>, msi_marker: bool| {
+            let mut values = vec![
+                ("DisplayName".into(), Value::from("Product A")),
+                (
+                    "UninstallString".into(),
+                    Value::from(format!("msiexec.exe /I{requested}").as_str()),
+                ),
+            ];
+            if let Some(value) = optional {
+                values.push(("ProductCode".into(), value));
+            }
+            if msi_marker {
+                values.push(("WindowsInstaller".into(), Value::from(1_u32)));
+            }
+            program_from_values(ProgramSource::LocalMachine32, subkey, &values)
+                .unwrap()
+                .unwrap()
+        };
+        let expected = Some(ProgramCommand::Msi {
+            product_code: registered.into(),
+        });
+        for marker in [true, false] {
+            let matching = record(&lower, registered, None, marker);
+            assert_eq!(matching.command, expected);
+            assert_eq!(matching.registration.as_ref().unwrap().subkey_name, lower);
+            assert_eq!(
+                record(
+                    registered,
+                    &lower,
+                    Some(Value::from(lower.as_str())),
+                    marker
+                )
+                .command,
+                expected
+            );
+            assert!(record(registered, other, None, marker).command.is_none());
+            assert!(
+                record(registered, other, Some(Value::from(other)), marker)
+                    .command
+                    .is_none()
+            );
+            assert!(
+                record(registered, registered, Some(Value::from(other)), marker)
+                    .command
+                    .is_none()
+            );
+            assert!(
+                record(
+                    "ProductA",
+                    registered,
+                    Some(Value::from(registered)),
+                    marker
+                )
+                .command
+                .is_none()
+            );
+            assert!(
+                record("{not-a-guid}", registered, None, marker)
+                    .command
+                    .is_none()
+            );
+            for malformed in [
+                Value::from(""),
+                Value::from("not-a-guid"),
+                Value::from(1_u32),
+                Value::from(registered.as_bytes()),
+            ] {
+                assert!(
+                    record(registered, registered, Some(malformed), marker)
+                        .command
+                        .is_none()
+                );
+            }
+        }
+        assert!(
+            build_program_command(
+                registered,
+                true,
+                None,
+                Some(r"C:\Vendor\uninstall.exe"),
+                None
+            )
+            .is_none()
+        );
+    }
     #[test]
     fn expands_environment_variables() {
         let expanded = expand_env(r"%WINDIR%\System32\notepad.exe");
