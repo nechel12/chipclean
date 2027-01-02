@@ -68,6 +68,7 @@ pub struct RegistryState {
     pub categories: Vec<RegistryCategory>,
     pub selected: BTreeSet<RegistryCategoryId>,
     pub scanned_categories: BTreeSet<RegistryCategoryId>,
+    finished_categories: BTreeSet<RegistryCategoryId>,
     pub findings: Vec<RegistryFinding>,
     ignored: BTreeSet<String>,
     pub scan: RegistryScanState,
@@ -87,6 +88,10 @@ pub struct RegistryState {
 
 impl RegistryState {
     pub fn new() -> Self {
+        Self::with_ignored(load_ignored())
+    }
+
+    pub(crate) fn with_ignored(ignored: BTreeSet<String>) -> Self {
         let categories = registry::catalog();
         let selected = categories
             .iter()
@@ -98,8 +103,9 @@ impl RegistryState {
             categories,
             selected,
             scanned_categories: BTreeSet::new(),
+            finished_categories: BTreeSet::new(),
             findings: Vec::new(),
-            ignored: load_ignored(),
+            ignored,
             scan: RegistryScanState::Idle,
             clean: RegistryCleanState::Idle,
             pending_confirmation: false,
@@ -124,6 +130,7 @@ impl RegistryState {
 
         self.findings.clear();
         self.scanned_categories = self.selected.clone();
+        self.finished_categories.clear();
         self.undo_status = None;
         self.pending_confirmation = false;
         self.confirm_ack = false;
@@ -167,13 +174,8 @@ impl RegistryState {
         }
     }
 
-    pub fn can_clean(&self) -> bool {
-        !self.is_scanning()
-            && !self.is_cleaning()
-            && self
-                .findings
-                .iter()
-                .any(|finding| finding.cleanup_selected())
+    pub fn scan_matches_selection(&self) -> bool {
+        !self.scanned_categories.is_empty()
             && self.selected == self.scanned_categories
             && matches!(
                 self.scan,
@@ -182,6 +184,16 @@ impl RegistryState {
                     ..
                 }
             )
+    }
+
+    pub fn can_clean(&self) -> bool {
+        !self.is_scanning()
+            && !self.is_cleaning()
+            && self
+                .findings
+                .iter()
+                .any(|finding| finding.cleanup_selected())
+            && self.scan_matches_selection()
     }
 
     pub fn selected_count(&self) -> usize {
@@ -399,8 +411,11 @@ impl RegistryState {
                         finding.selected = !finding.ignored && finding.actionable();
                     }
                     self.findings.extend(findings);
-                    if let RegistryScanState::Scanning { done, .. } = &mut self.scan {
-                        *done += 1;
+                    if let RegistryScanState::Scanning { done, current, .. } = &mut self.scan
+                        && let Some(id) = current.take()
+                    {
+                        self.finished_categories.insert(id);
+                        *done = self.finished_categories.len();
                     }
                 }
                 Ok(RegistryScanEvent::Finished {
@@ -408,10 +423,24 @@ impl RegistryState {
                     elapsed,
                     cancelled,
                 }) => {
-                    self.scan = RegistryScanState::Done {
-                        findings: total_findings,
-                        elapsed,
-                        cancelled,
+                    let complete = matches!(self.scan, RegistryScanState::Scanning { total, done, .. }
+                        if done == total && total == self.scanned_categories.len())
+                        && self.finished_categories == self.scanned_categories
+                        && total_findings == self.findings.len();
+                    self.scan = if !cancelled && !complete {
+                        RegistryScanState::Failed(
+                            crate::i18n::tr(
+                                "Проверка завершилась без полного отчёта. Повторите проверку.",
+                                "The scan ended without a complete report. Scan again.",
+                            )
+                            .into(),
+                        )
+                    } else {
+                        RegistryScanState::Done {
+                            findings: total_findings,
+                            elapsed,
+                            cancelled,
+                        }
                     };
                     terminal = true;
                     break;
@@ -573,5 +602,65 @@ impl Drop for RegistryState {
         if let Some(handle) = self.undo_handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod completeness_tests {
+    use super::*;
+    #[test]
+    fn terminal_message_without_all_category_replies_is_not_success() {
+        let mut state = RegistryState::with_ignored(BTreeSet::new());
+        state.scanned_categories = state.selected.clone();
+        state.scan = RegistryScanState::Scanning {
+            total: state.selected.len(),
+            done: 0,
+            current: None,
+            started: Instant::now(),
+        };
+        let (tx, rx) = unbounded();
+        state.rx = Some(rx);
+        tx.send(RegistryScanEvent::Finished {
+            total_findings: 0,
+            elapsed: Duration::ZERO,
+            cancelled: false,
+        })
+        .unwrap();
+        state.poll_scan();
+        assert!(matches!(state.scan, RegistryScanState::Failed(_)));
+        assert!(!state.scan_matches_selection());
+        assert!(!state.can_clean());
+    }
+    #[test]
+    fn duplicate_category_replies_do_not_complete_two_different_categories() {
+        let mut state = RegistryState::with_ignored(BTreeSet::new());
+        state.selected =
+            BTreeSet::from([RegistryCategoryId::Startup, RegistryCategoryId::AppPaths]);
+        state.scanned_categories = state.selected.clone();
+        state.scan = RegistryScanState::Scanning {
+            total: 2,
+            done: 0,
+            current: None,
+            started: Instant::now(),
+        };
+        let (tx, rx) = unbounded();
+        state.rx = Some(rx);
+        for _ in 0..2 {
+            tx.send(RegistryScanEvent::CategoryStarted {
+                id: RegistryCategoryId::Startup,
+            })
+            .unwrap();
+            tx.send(RegistryScanEvent::CategoryFinished { findings: vec![] })
+                .unwrap();
+        }
+        tx.send(RegistryScanEvent::Finished {
+            total_findings: 0,
+            elapsed: Duration::ZERO,
+            cancelled: false,
+        })
+        .unwrap();
+        state.poll_scan();
+        assert!(matches!(state.scan, RegistryScanState::Failed(_)));
+        assert!(!state.can_clean());
     }
 }

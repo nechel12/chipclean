@@ -34,6 +34,7 @@ pub mod scanner;
 pub mod schedule;
 pub mod services;
 pub mod shell;
+pub mod source_list;
 pub mod startup;
 pub mod startup_state;
 pub mod state;

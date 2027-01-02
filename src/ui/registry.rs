@@ -332,8 +332,18 @@ fn status_line(ui: &mut Ui, state: &RegistryState) {
                         format::records(*findings as u64),
                         format::elapsed(*elapsed)
                     )
+                } else if !state.scan_matches_selection() {
+                    crate::i18n::tr(
+                        "Набор проверок изменён. Проверьте текущий выбор.",
+                        "The selection has changed. Scan the current selection.",
+                    )
+                    .to_owned()
                 } else if *findings == 0 {
-                    format!("Проблем не найдено · {}", format::elapsed(*elapsed))
+                    crate::trf!(
+                        "В проверенных разделах находок нет · {}",
+                        "No findings reported in the scanned categories · {}",
+                        format::elapsed(*elapsed)
+                    )
                 } else {
                     format!(
                         "Найдено {} · {}",
@@ -369,14 +379,14 @@ fn categories(ui: &mut Ui, state: &mut RegistryState) {
     ui.add_space(6.0);
 
     let busy = state.is_scanning() || state.is_cleaning();
-    let scanned = matches!(state.scan, RegistryScanState::Done { .. });
+    let scanned = state.scan_matches_selection();
     let categories = &state.categories;
     let selected = &mut state.selected;
     let findings = &state.findings;
 
     for category in categories {
         let checked = selected.contains(&category.id);
-        let count = if scanned {
+        let count = if scanned && state.scanned_categories.contains(&category.id) {
             Some(
                 findings
                     .iter()
@@ -422,6 +432,31 @@ fn findings(ui: &mut Ui, state: &mut RegistryState) {
         return;
     }
 
+    if !state.scan_matches_selection() {
+        ui.label(
+            RichText::new(
+                if matches!(
+                    state.scan,
+                    RegistryScanState::Done {
+                        cancelled: true,
+                        ..
+                    }
+                ) {
+                    crate::i18n::tr(
+                        "Проверка остановлена. Полного результата нет.",
+                        "Scan stopped. No complete result is available.",
+                    )
+                } else {
+                    crate::i18n::tr(
+                        "Результат не относится к текущему выбору. Запустите проверку снова.",
+                        "This result does not cover the current selection. Scan again.",
+                    )
+                },
+            )
+            .color(WARNING),
+        );
+        return;
+    }
     if state.findings.is_empty() {
         Frame::new()
             .fill(SURFACE)
@@ -436,9 +471,12 @@ fn findings(ui: &mut Ui, state: &mut RegistryState) {
                             .color(SUCCESS),
                     );
                     ui.label(
-                        RichText::new("Проблем не найдено. Реестр выглядит чисто.")
-                            .font(font(11.0))
-                            .color(TEXT_MUTED),
+                        RichText::new(crate::i18n::tr(
+                            "В проверенных разделах находок нет.",
+                            "No findings reported in the scanned categories.",
+                        ))
+                        .font(font(11.0))
+                        .color(TEXT_MUTED),
                     );
                 });
             });
@@ -859,5 +897,45 @@ fn shorten(text: &str, max_chars: usize) -> String {
 fn open_dir(path: &Path) {
     if let Err(err) = config::open_dir(path) {
         tracing::warn!(%err, path = %path.display(), "failed to open directory");
+    }
+}
+
+#[cfg(test)]
+mod source_status_tests {
+    use super::*;
+    #[test]
+    fn only_a_completed_matching_scan_gets_the_no_findings_message() {
+        let mut state = RegistryState::with_ignored(Default::default());
+        state.scanned_categories = state.selected.clone();
+        let set_done = |s: &mut RegistryState, cancelled| {
+            s.scan = RegistryScanState::Done {
+                findings: 0,
+                elapsed: Default::default(),
+                cancelled,
+            };
+        };
+        let no_findings = |s: &str| {
+            s.contains("В проверенных разделах находок нет")
+                || s.contains("No findings reported in the scanned categories")
+        };
+        let render = |s: &mut RegistryState| {
+            crate::ui::painted_labels(|ui| {
+                status_line(ui, s);
+                findings(ui, s);
+            })
+        };
+        set_done(&mut state, true);
+        let labels = render(&mut state);
+        assert!(labels.contains("Полного результата нет") || labels.contains("No complete result"));
+        assert!(!no_findings(&labels));
+        set_done(&mut state, false);
+        assert!(no_findings(&render(&mut state)));
+        state.selected.clear();
+        let labels = render(&mut state);
+        assert!(
+            labels.contains("не относится к текущему")
+                || labels.contains("does not cover the current")
+        );
+        assert!(!no_findings(&labels));
     }
 }
