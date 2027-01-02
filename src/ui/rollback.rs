@@ -28,6 +28,22 @@ pub fn show(ui: &mut Ui, state: &mut RollbackState) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             info_card(ui, state);
+            if state.show_restore_guide {
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(crate::core::restore_point::guidance()).wrap());
+                if widgets::secondary_button(
+                    ui,
+                    crate::i18n::tr(
+                        "Скопировать ссылку на справку Microsoft",
+                        "Copy Microsoft support link",
+                    ),
+                )
+                .clicked()
+                {
+                    ui.ctx()
+                        .copy_text(crate::core::restore_point::SUPPORT_URL.to_owned());
+                }
+            }
             ui.add_space(14.0);
             summary(ui, state);
             ui.add_space(14.0);
@@ -64,12 +80,15 @@ fn info_card(ui: &mut Ui, state: &mut RollbackState) {
         |ui| {
             if widgets::secondary_button_icon(
                 ui,
-                crate::i18n::tr("Точка восстановления", "Restore point"),
+                crate::i18n::tr(
+                    "Как создать точку восстановления",
+                    "How to create a restore point",
+                ),
                 ph::SHIELD_CHECK,
             )
             .clicked()
             {
-                state.create_restore_point();
+                state.show_restore_guide = !state.show_restore_guide;
             }
             if let Some(message) = &state.message {
                 ui.add(

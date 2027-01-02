@@ -58,11 +58,9 @@ impl ServiceEntry {
                 && !self.managed
                 && valid_restore(config.start_type, config.delayed)
         } else if self.managed {
-            self.recovery.as_ref().is_some_and(|record| {
-                valid_restore(record.original_start_type, record.delayed)
-                    && record.binary_path == config.binary_path
-                    && config.start_type == SERVICE_DISABLED.0
-            })
+            self.recovery
+                .as_ref()
+                .is_some_and(|record| record.matches_disabled(&self.name, config))
         } else {
             self.recovery.is_none() && config.start_type == SERVICE_DISABLED.0
         }
@@ -100,6 +98,7 @@ impl ServiceEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DisabledService {
     pub name: String,
     pub display_name: String,
@@ -107,9 +106,68 @@ pub struct DisabledService {
     pub original_start_type: u32,
     pub delayed: bool,
     pub disabled_at: String,
+    // Preserve unrecognized future payloads verbatim when saving other records.
+    // Missing or uninterpretable provenance is display-only, never inferred.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<StoredOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredOrigin {
+    Known(Box<ServiceOrigin>),
+    Unrecognized(serde_json::Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceOrigin {
+    version: u32,
+    service_name: String,
+    config: ServiceConfig,
+}
+
+impl DisabledService {
+    fn new(name: &str, observed: &ServiceConfig, disabled_at: String) -> Self {
+        Self {
+            name: name.to_owned(),
+            display_name: observed.display_name.clone(),
+            binary_path: observed.binary_path.clone(),
+            original_start_type: observed.start_type,
+            delayed: observed.delayed,
+            disabled_at,
+            origin: Some(StoredOrigin::Known(Box::new(ServiceOrigin {
+                version: 1,
+                service_name: name.to_owned(),
+                config: observed.clone(),
+            }))),
+        }
+    }
+
+    fn matches_disabled(&self, name: &str, live: &ServiceConfig) -> bool {
+        let Some(StoredOrigin::Known(origin)) = &self.origin else {
+            return false;
+        };
+        let original = &origin.config;
+        if origin.version != 1
+            || !self.name.eq_ignore_ascii_case(name)
+            || origin.service_name != self.name
+            || original.display_name != self.display_name
+            || original.binary_path != self.binary_path
+            || original.start_type != self.original_start_type
+            || original.delayed != self.delayed
+            || !valid_restore(original.start_type, original.delayed)
+            || original.account.is_empty()
+            || original.binary_path.is_empty()
+        {
+            return false;
+        }
+        live.start_type == SERVICE_DISABLED.0 && !live.delayed && original.same_definition(live)
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DisabledServiceStore {
     entries: Vec<DisabledService>,
 }
@@ -120,7 +178,8 @@ impl DisabledServiceStore {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServiceConfig {
     display_name: String,
     binary_path: String,
@@ -132,6 +191,33 @@ struct ServiceConfig {
     load_group: String,
     tag_id: u32,
     dependencies: Vec<u16>,
+}
+
+impl ServiceConfig {
+    // All configured fields except the two ChipClean actually changes. An added
+    // service field forces an explicit decision here through exhaustive matching.
+    fn same_definition(&self, other: &Self) -> bool {
+        let Self {
+            display_name,
+            binary_path,
+            account,
+            service_type,
+            error_control,
+            load_group,
+            tag_id,
+            dependencies,
+            start_type: _,
+            delayed: _,
+        } = self;
+        display_name == &other.display_name
+            && binary_path == &other.binary_path
+            && account == &other.account
+            && *service_type == other.service_type
+            && *error_control == other.error_control
+            && load_group == &other.load_group
+            && *tag_id == other.tag_id
+            && dependencies == &other.dependencies
+    }
 }
 
 fn unique_recovery(store: &DisabledServiceStore, name: &str) -> Result<Option<DisabledService>> {
@@ -157,7 +243,8 @@ fn change_verified_start(
     mut query: impl FnMut() -> Result<ServiceConfig>,
     write: impl FnOnce(SERVICE_START_TYPE, bool) -> Result<()>,
 ) -> Result<()> {
-    if !valid_restore(start_type, delayed) && !(start_type == SERVICE_DISABLED.0 && !delayed) {
+    let disabling = start_type == SERVICE_DISABLED.0 && !delayed;
+    if !(disabling || valid_restore(start_type, delayed)) {
         bail!("Недопустимый тип запуска службы");
     }
     let before = query()?;
@@ -199,6 +286,10 @@ pub fn scan_services() -> Result<Vec<ServiceEntry>> {
         let managed = disabled && known_record;
         let ambiguous = recovery.is_err();
         let recovery = recovery.ok().flatten();
+        let unverified_origin = managed
+            && !recovery
+                .as_ref()
+                .is_some_and(|r| r.matches_disabled(&name, &config));
         seen_names.push(name.clone());
         entries.push(ServiceEntry {
             title: if display_name.trim().is_empty() {
@@ -214,6 +305,11 @@ pub fn scan_services() -> Result<Vec<ServiceEntry>> {
             command: config.binary_path.clone(),
             status: if ambiguous {
                 "Неоднозначные записи восстановления"
+            } else if unverified_origin {
+                crate::i18n::tr(
+                    "Исходная конфигурация не подтверждена; запись только для чтения",
+                    "Original configuration not verified; recovery record is read-only",
+                )
             } else if known_record && !disabled {
                 "Есть прежняя запись восстановления"
             } else if disabled {
@@ -312,14 +408,7 @@ fn disable_service(entry: &ServiceEntry) -> Result<String> {
     if unique_recovery(&store, &entry.name)?.is_some() {
         bail!("Существует прежняя запись восстановления; операция отменена");
     }
-    let disabled = DisabledService {
-        name: entry.name.clone(),
-        display_name: entry.title.clone(),
-        binary_path: expected.binary_path.clone(),
-        original_start_type: expected.start_type,
-        delayed: expected.delayed,
-        disabled_at: Utc::now().to_rfc3339(),
-    };
+    let disabled = DisabledService::new(&entry.name, expected, Utc::now().to_rfc3339());
     let prior = store.clone();
     store.entries.push(disabled.clone());
     persist_store(&store_path, &prior, &store)
@@ -347,10 +436,7 @@ fn enable_service(entry: &ServiceEntry) -> Result<String> {
         .recovery
         .as_ref()
         .context("Запись восстановления не подтверждена")?;
-    if !valid_restore(original.original_start_type, original.delayed)
-        || expected.start_type != SERVICE_DISABLED.0
-        || expected.binary_path != original.binary_path
-    {
+    if !original.matches_disabled(&entry.name, expected) {
         bail!("Запись восстановления не соответствует службе");
     }
     let store_path = DisabledServiceStore::path();
@@ -774,6 +860,7 @@ mod tests {
             original_start_type: SERVICE_AUTO_START.0,
             delayed: false,
             disabled_at: Utc::now().to_rfc3339(),
+            origin: None,
         });
         save_store(&path, &store).unwrap();
         let loaded = load_store(&path).unwrap();
@@ -781,6 +868,59 @@ mod tests {
         assert_eq!(loaded.entries[0].name, "TestService");
     }
 
+    #[test]
+    fn only_a_matching_complete_service_origin_can_restore() {
+        let before = ServiceConfig {
+            display_name: "Example".into(),
+            binary_path: r"C:\App\service.exe".into(),
+            start_type: SERVICE_AUTO_START.0,
+            delayed: true,
+            account: "NT SERVICE\\Example".into(),
+            service_type: 16,
+            error_control: 1,
+            load_group: "Group A".into(),
+            tag_id: 3,
+            dependencies: vec![65, 0, 0],
+        };
+        let record = DisabledService::new("Example", &before, "test".into());
+        let mut disabled = before.clone();
+        disabled.start_type = SERVICE_DISABLED.0;
+        disabled.delayed = false;
+        assert!(record.matches_disabled("Example", &disabled));
+        assert!(!record.matches_disabled("Elsewhere", &disabled));
+        for change in [
+            (|c: &mut ServiceConfig| c.account.push('x')) as fn(&mut ServiceConfig),
+            |c| c.binary_path.push('x'),
+            |c| c.display_name.push('x'),
+            |c| c.service_type += 1,
+            |c| c.error_control += 1,
+            |c| c.load_group.clear(),
+            |c| c.tag_id += 1,
+            |c| c.dependencies.clear(),
+            |c| c.delayed = true,
+            |c| c.start_type = SERVICE_DEMAND_START.0,
+        ] {
+            let mut other = disabled.clone();
+            change(&mut other);
+            assert!(!record.matches_disabled("Example", &other));
+        }
+        let mut inconsistent = record.clone();
+        inconsistent.delayed = false;
+        assert!(!inconsistent.matches_disabled("Example", &disabled));
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy.as_object_mut().unwrap().remove("origin");
+        let retained: DisabledService = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(!retained.matches_disabled("Example", &disabled));
+        assert_eq!(serde_json::to_value(retained).unwrap(), legacy);
+        let mut future = record;
+        future.origin = Some(StoredOrigin::Unrecognized(
+            serde_json::json!({"version": 29, "unknown": [3, 5]}),
+        ));
+        assert!(!future.matches_disabled("Example", &disabled));
+        let round: DisabledService =
+            serde_json::from_value(serde_json::to_value(&future).unwrap()).unwrap();
+        assert_eq!(future, round);
+    }
     #[test]
     fn labels_are_human_readable() {
         assert_eq!(start_type_label(SERVICE_AUTO_START.0, false), "Авто");
@@ -921,6 +1061,7 @@ mod tests {
             original_start_type: SERVICE_AUTO_START.0,
             delayed: false,
             disabled_at: "fixture".into(),
+            origin: None,
         });
         save_store(&path, &external).unwrap();
         assert!(persist_store(&path, &before, &before).is_err());

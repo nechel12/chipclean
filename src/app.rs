@@ -135,24 +135,12 @@ impl ChipCleanApp {
             app.schedule_warning = Some(warning.to_owned());
             app.toast(warning);
         }
-        app.handle_preview_reg_arg();
         app
     }
 
-    /// Обрабатывает запуск из контекстного меню Проводника
-    /// (`chipclean.exe --preview-reg <файл>`).
-    fn handle_preview_reg_arg(&mut self) {
-        let args: Vec<String> = std::env::args().collect();
-        let Some(position) = args.iter().position(|arg| arg == "--preview-reg") else {
-            return;
-        };
-        let Some(path) = args.get(position + 1) else {
-            return;
-        };
-        if self
-            .registry_editor
-            .enqueue_import_path(std::path::PathBuf::from(path))
-        {
+    /// Queue the already parsed Explorer request. It opens a preview, not an import.
+    pub(crate) fn preview_registry_file(&mut self, path: std::path::PathBuf) {
+        if self.registry_editor.enqueue_import_path(path) {
             self.page = Page::RegistryEditor;
         } else {
             self.toast(crate::i18n::tr(
