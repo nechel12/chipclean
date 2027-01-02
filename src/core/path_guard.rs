@@ -776,6 +776,32 @@ pub(crate) fn delete_file_scoped(
     if file.stamp()? != expected || !file.metadata()?.is_file() {
         return Err(io::Error::other("Файл изменился после проверки"));
     }
+    if scope == Some(expected.identity) {
+        // A single-file root identifies an object, not which of its hard-link
+        // names was approved. Do not select any name of a multiply linked
+        // object. Query the actual held DELETE handle; uncertainty is a veto.
+        use windows::Win32::Storage::FileSystem::{FILE_STANDARD_INFO, FileStandardInfo};
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: this live handle is the exact file whose stamp was checked.
+        unsafe {
+            GetFileInformationByHandleEx(
+                file.handle(),
+                FileStandardInfo,
+                (&mut info as *mut FILE_STANDARD_INFO).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        }
+        .map_err(io::Error::other)?;
+        if info.NumberOfLinks != 1 || info.DeletePending || info.Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                crate::i18n::tr(
+                    "У файла нет подтверждённого единственного имени. Файл пропущен.",
+                    "Could not confirm a single name for this file. It was skipped.",
+                ),
+            ));
+        }
+    }
     match file.remove_and_confirm_absence(false, expected.identity, name)? {
         RemovalOutcome::Confirmed => Ok(()),
         RemovalOutcome::Unconfirmed(err) => Err(io::Error::other(format!(
@@ -945,6 +971,29 @@ pub(crate) mod tests {
         delete_file_scoped(&file, stamp, Some(stamp.identity)).unwrap();
         assert_eq!(fs::read(&sibling).unwrap(), b"other");
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn exact_single_file_scope_refuses_both_names_of_one_hard_linked_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let other_dir = temp.path().join("other");
+        fs::create_dir(&other_dir).unwrap();
+        let approved = temp.path().join("approved.txt");
+        let alias = other_dir.join("alias.txt");
+        fs::write(&approved, b"preserve").unwrap();
+        fs::hard_link(&approved, &alias).unwrap();
+        // Observe after link creation so a stamp difference cannot do the refusing.
+        let stamp = GuardedPath::observe(&approved).unwrap().stamp().unwrap();
+        assert_eq!(
+            stamp,
+            GuardedPath::observe(&alias).unwrap().stamp().unwrap()
+        );
+        for path in [&alias, &approved] {
+            let err = delete_file_scoped(path, stamp, Some(stamp.identity)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
+        assert_eq!(fs::read(&approved).unwrap(), b"preserve");
+        assert_eq!(fs::read(&alias).unwrap(), b"preserve");
     }
 
     #[test]
