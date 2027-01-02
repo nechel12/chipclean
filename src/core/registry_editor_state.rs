@@ -135,6 +135,7 @@ pub struct EditorState {
     import_job: Option<Job<ImportEvent>>,
     import_applying: bool,
     queued_imports: VecDeque<std::path::PathBuf>,
+    previews_paused: bool,
     export_job: Option<Job<ExportEvent>>,
     mutation_job: Option<Job<MutationEvent>>,
     stats_job: Option<Job<StatsEvent>>,
@@ -188,6 +189,7 @@ impl EditorState {
             import_job: None,
             import_applying: false,
             queued_imports: VecDeque::new(),
+            previews_paused: false,
             export_job: None,
             mutation_job: None,
             stats_job: None,
@@ -427,6 +429,7 @@ impl EditorState {
     pub fn poll_monitor(&mut self) {
         let mut changed = 0_usize;
         let mut failed = None;
+        let mut stopped = false;
         if let Some(monitor) = &self.monitor {
             loop {
                 match monitor.try_recv() {
@@ -437,7 +440,11 @@ impl EditorState {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        failed = Some("поток монитора завершился".to_owned());
+                        if monitor.stopping() {
+                            stopped = true;
+                        } else {
+                            failed = Some("поток монитора завершился".to_owned());
+                        }
                         break;
                     }
                 }
@@ -448,7 +455,11 @@ impl EditorState {
             self.set_error(format!("Монитор остановлен: {err}"));
             return;
         }
-        if changed > 0 {
+        if stopped {
+            self.stop_monitor();
+            return;
+        }
+        if changed > 0 && !self.previews_paused {
             if self.dialog.is_some() || self.is_mutating() {
                 // A monitor reload may select a parent when the original key
                 // vanished. Do not silently retarget an open mutation dialog.
@@ -465,6 +476,39 @@ impl EditorState {
                 is_error: false,
             });
         }
+    }
+
+    /// Keep every handle until its own poller consumes the terminal result.
+    /// Never request cancellation of import/apply, replace/apply, export or mutation.
+    pub fn pause_for_close(&mut self) {
+        self.previews_paused = true;
+        if let Some(job) = &self.search_job {
+            job.cancel();
+        }
+        if let Some(job) = &self.stats_job {
+            job.cancel();
+        }
+        if !self.replace_applying
+            && let Some(job) = &self.replace_job
+        {
+            job.cancel();
+        }
+        if !self.import_applying
+            && let Some(job) = &self.import_job
+        {
+            job.cancel();
+        }
+        if let Some(monitor) = &self.monitor {
+            monitor.request_stop();
+        }
+    }
+
+    pub fn resume_after_close(&mut self) {
+        self.previews_paused = false;
+    }
+
+    pub fn has_close_review(&self) -> bool {
+        !self.queued_imports.is_empty() || self.dialog.is_some() || self.replace_open
     }
 
     pub fn is_busy(&self) -> bool {
@@ -826,7 +870,7 @@ impl EditorState {
     /// Returns true only when the bounded UI queue accepts the request.
     pub fn enqueue_import_path(&mut self, path: std::path::PathBuf) -> bool {
         const MAX_QUEUED_IMPORTS: usize = 32;
-        if self.queued_imports.len() >= MAX_QUEUED_IMPORTS {
+        if self.previews_paused || self.queued_imports.len() >= MAX_QUEUED_IMPORTS {
             return false;
         }
         self.queued_imports.push_back(path);
@@ -834,6 +878,9 @@ impl EditorState {
     }
 
     pub fn open_import_path(&mut self, path: std::path::PathBuf) {
+        if self.previews_paused {
+            return;
+        }
         // An IPC request can arrive while a different import is writing.
         // Never detach that worker or discard its completion.
         if self.import_job.is_some()
@@ -922,7 +969,8 @@ impl EditorState {
     }
 
     pub fn poll_import(&mut self) {
-        if self.import_job.is_none()
+        if !self.previews_paused
+            && self.import_job.is_none()
             && self.dialog.is_none()
             && !self.is_mutating()
             && !self.replace_applying
@@ -1616,5 +1664,87 @@ mod tests {
             &state.dialog,
             Some(EditorDialog::Import { error: Some(_), .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod close_guard_tests {
+    use super::*;
+    use std::{
+        sync::mpsc::{self, Receiver, Sender},
+        time::Duration,
+    };
+
+    /// Terminal errors prevent any registry reload in these fixture jobs.
+    fn held<T: Send + 'static>(event: T) -> (Job<T>, Sender<()>, Receiver<bool>) {
+        let (open, wait) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let job = Job::spawn("test-close-fixture", move |cancel, tx| {
+            wait.recv_timeout(Duration::from_secs(8))
+                .expect("fixture did not release worker");
+            tx.send(event).expect("worker handle was detached early");
+            done.send(cancel.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap();
+        });
+        (job, open, result)
+    }
+    #[test]
+    fn close_retains_apply_handles_and_results_and_never_starts_queued_preview() {
+        let mut e = EditorState::new();
+        let (imp, release_i, cancel_i) =
+            held(ImportEvent::Imported(Err("fixture import outcome".into())));
+        let (rep, release_r, cancel_r) = held(ReplaceEvent::Replaced(Err(
+            "fixture replace outcome".into(),
+        )));
+        let (read, release_s, cancel_s) = held(SearchEvent::Finished {
+            hive: e.hive,
+            query: String::new(),
+            result: Err("fixture search outcome".into()),
+        });
+        e.import_applying = true;
+        e.replace_applying = true;
+        e.import_job = Some(imp);
+        e.replace_job = Some(rep);
+        e.search_job = Some(read);
+        assert!(e.enqueue_import_path("queued-fixture.reg".into()));
+        e.pause_for_close();
+        assert!(
+            e.has_close_review()
+                && e.is_busy()
+                && e.is_importing()
+                && e.is_replace_busy()
+                && e.is_searching()
+        );
+        assert!(!e.enqueue_import_path("second-fixture.reg".into()));
+        e.poll_import();
+        e.poll_replace();
+        e.poll_search();
+        assert_eq!(e.queued_imports.len(), 1);
+        assert!(e.is_importing() && e.is_replace_busy() && e.is_searching());
+        for release in [release_i, release_r, release_s] {
+            release.send(()).unwrap();
+        }
+        assert!(!cancel_i.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(!cancel_r.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(cancel_s.recv_timeout(Duration::from_secs(5)).unwrap());
+        e.poll_import();
+        e.poll_replace();
+        e.poll_search();
+        assert!(!e.is_busy());
+        assert!(
+            matches!(e.dialog,Some(EditorDialog::Import{error:Some(ref s),..}) if s=="fixture import outcome")
+        );
+        assert!(
+            e.replace_message
+                .as_ref()
+                .is_some_and(|m| m.is_error && m.text == "fixture replace outcome")
+        );
+        e.dialog = None;
+        e.poll_import();
+        assert!(!e.is_importing() && e.queued_imports.len() == 1);
+        e.resume_after_close();
+        assert!(e.enqueue_import_path("second-fixture.reg".into()));
+        // No real preview was issued; both paths are inert queue entries.
+        assert_eq!(e.queued_imports.len(), 2);
     }
 }

@@ -325,7 +325,7 @@ impl TracesState {
         self.mutation_job.is_some()
     }
 
-    pub fn poll_mutation(&mut self) {
+    pub fn poll_mutation(&mut self, allow_followup: bool) {
         let (events, disconnected) = job::drain(&self.mutation_job);
         let mut finished = false;
         for event in events {
@@ -349,7 +349,9 @@ impl TracesState {
                 is_error: true,
             });
         }
-        self.start_scan();
+        if allow_followup {
+            self.start_scan();
+        }
     }
 
     pub fn poll(&mut self) {

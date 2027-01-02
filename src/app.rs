@@ -1,4 +1,5 @@
 use crate::{
+    close_guard::{CloseGuard, Inventory},
     config::{self, Settings},
     core::community_state::CommunityState,
     core::disk_analysis_state::DiskAnalysisState,
@@ -83,6 +84,7 @@ pub struct ChipCleanApp {
     pub elevated: bool,
     toast: Option<Toast>,
     schedule_warning: Option<String>,
+    close: CloseGuard,
 }
 
 const DISK_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
@@ -126,6 +128,7 @@ impl ChipCleanApp {
             elevated: win::elevation::is_elevated(),
             toast: None,
             schedule_warning: None,
+            close: CloseGuard::default(),
         };
         if app.elevated
             && let Err(err) = crate::core::schedule::migrate_legacy(&app.settings)
@@ -170,6 +173,82 @@ impl ChipCleanApp {
         });
     }
 
+    /// Includes background/off-tab jobs, not just controls on the visible page.
+    fn close_inventory(&self) -> Inventory {
+        Inventory::from_sections([
+            (
+                Page::Cleanup,
+                self.cleanup.is_scanning() || self.cleanup.is_cleaning(),
+                self.cleanup.pending_cleanup.is_some(),
+            ),
+            (
+                Page::Registry,
+                self.registry.is_scanning()
+                    || self.registry.is_cleaning()
+                    || self.registry.is_undoing(),
+                self.registry.pending_confirmation,
+            ),
+            (
+                Page::RegistryEditor,
+                self.registry_editor.is_busy() || self.registry_editor.is_monitoring(),
+                self.registry_editor.has_close_review(),
+            ),
+            (
+                Page::Snapshots,
+                self.snapshots.is_busy(),
+                self.snapshots.pending_restore.is_some() || self.snapshots.pending_delete.is_some(),
+            ),
+            (
+                Page::Rollback,
+                self.rollback.is_busy(),
+                self.rollback.pending.is_some(),
+            ),
+            (
+                Page::Privacy,
+                self.privacy.is_scanning() || self.privacy.is_cleaning(),
+                self.privacy.pending_clean,
+            ),
+            (
+                Page::Community,
+                self.community.busy(),
+                self.community.pending_clean,
+            ),
+            (Page::DiskAnalysis, self.disk_analysis.is_scanning(), false),
+            (
+                Page::Startup,
+                self.startup.has_active_jobs(),
+                self.startup.pending.is_some(),
+            ),
+            (
+                Page::Traces,
+                self.traces.is_scanning() || self.traces.is_mutating(),
+                self.traces.pending_action.is_some(),
+            ),
+            (
+                Page::Tweaks,
+                self.tweaks.busy,
+                self.tweaks.pending_count() > 0 || self.tweaks.editing.is_some(),
+            ),
+            (
+                Page::Programs,
+                self.programs.is_loading(),
+                self.programs.has_close_review(),
+            ),
+        ])
+    }
+
+    fn stop_readers_for_close(&mut self) {
+        self.cleanup.cancel_scan();
+        self.registry.cancel_scan();
+        self.registry_editor.pause_for_close();
+        self.snapshots.cancel_comparison_for_close();
+        self.privacy.cancel_scan();
+        self.community.cancel_scan();
+        self.disk_analysis.cancel_scan();
+        self.traces.cancel_scan();
+        // Non-cancellable readers (and all writers) drain normally.
+    }
+
     fn draw_toast(&mut self, ctx: &egui::Context) {
         let expired = self
             .toast
@@ -207,7 +286,19 @@ impl ChipCleanApp {
 }
 
 impl eframe::App for ChipCleanApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if self.close.intercept(input, &self.close_inventory()) {
+            self.stop_readers_for_close();
+            ctx.request_repaint();
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.close.apply_native_cancel(ctx);
+        if self.close.exiting() {
+            return;
+        }
+        let allow_followup = !self.close.holding();
         self.cleanup.poll();
         self.cleanup.poll_clean();
         self.registry.poll_scan();
@@ -230,15 +321,15 @@ impl eframe::App for ChipCleanApp {
         self.disk_analysis.poll();
         self.startup.poll();
         self.traces.poll();
-        self.traces.poll_mutation();
+        self.traces.poll_mutation(allow_followup);
         self.programs.poll();
 
-        if let Some(program) = self.programs.take_traces_request() {
+        if allow_followup && let Some(program) = self.programs.take_traces_request() {
             self.traces.scan_after_uninstall(&program);
             self.page = Page::Traces;
         }
 
-        if self.disk_refreshed.elapsed() >= DISK_REFRESH_INTERVAL {
+        if allow_followup && self.disk_refreshed.elapsed() >= DISK_REFRESH_INTERVAL {
             if let Ok(disk) = win::disk::system_drive_space() {
                 self.disk = Some(disk);
             }
@@ -246,7 +337,8 @@ impl eframe::App for ChipCleanApp {
         }
         ctx.request_repaint_after(DISK_REFRESH_INTERVAL);
 
-        if self.cleanup.is_scanning()
+        if self.close.holding()
+            || self.cleanup.is_scanning()
             || self.cleanup.is_cleaning()
             || self.registry.is_scanning()
             || self.registry.is_cleaning()
@@ -268,6 +360,17 @@ impl eframe::App for ChipCleanApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.close.exiting() {
+            return;
+        }
+        if self.close.holding() {
+            let inventory = self.close_inventory();
+            self.close.show(ui, &inventory);
+            if !self.close.holding() {
+                self.registry_editor.resume_after_close();
+            }
+            return;
+        }
         let settings_before = self.settings.clone();
 
         ui::sidebar::show(self, ui);

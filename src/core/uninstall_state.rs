@@ -288,6 +288,12 @@ impl UninstallState {
         }
     }
 
+    pub fn has_close_review(&self) -> bool {
+        self.pending_uninstall.is_some()
+            || self.traces_request.is_some()
+            || self.tracked_before.is_some()
+    }
+
     pub fn take_traces_request(&mut self) -> Option<String> {
         self.traces_request.take()
     }
