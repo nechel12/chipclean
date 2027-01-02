@@ -359,6 +359,16 @@ fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> ProgramRowAct
                     )
                     .wrap(),
                 );
+                if entry.command.is_none() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(crate::i18n::tr(
+                                "Для удаления используйте раздел «Приложения» в параметрах Windows.",
+                                "To uninstall, use Apps in Windows Settings.",
+                            )).font(font(10.5)).color(WARNING)
+                        ).wrap()
+                    );
+                }
                 ui.horizontal_wrapped(|ui| {
                     let mut action = ProgramRowAction::None;
                     // The state performs the guarded local-folder lookup only on
@@ -387,8 +397,8 @@ fn program_row(ui: &mut Ui, entry: &ProgramEntry, index: usize) -> ProgramRowAct
                         entry.command_display.as_str()
                     } else {
                         crate::i18n::tr(
-                            "Штатный деинсталлятор не найден",
-                            "Registered uninstaller unavailable",
+                            "Штатный деинсталлятор не подтверждён. Используйте параметры Windows.",
+                            "Registered uninstaller unavailable or unverified. Use Windows Settings.",
                         )
                     })
                     .clicked()
@@ -600,6 +610,57 @@ mod dialog_layout_tests {
         result
     }
 
+    #[test]
+    fn blocked_row_displays_windows_settings_guidance_without_an_uninstall_action() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        let proportional = fonts.families[&egui::FontFamily::Proportional].clone();
+        fonts
+            .families
+            .insert(egui::FontFamily::Name("semibold".into()), proportional);
+        ctx.set_fonts(fonts);
+        let entry = ProgramEntry {
+            display_name: "Synthetic rejected registration".into(),
+            version: "1".into(),
+            publisher: "Fixture".into(),
+            size_kb: 0,
+            source: crate::core::uninstall::ProgramSource::CurrentUser,
+            install_location: None,
+            command: None,
+            command_display: "Unavailable".into(),
+            quiet: false,
+            key_display: "HKCU\\Fixture".into(),
+            registration: None,
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 660.0));
+        let mut output = None;
+        for i in 0..3 {
+            output = Some(ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(i) * 0.1),
+                    ..Default::default()
+                },
+                |ui| {
+                    assert!(matches!(program_row(ui, &entry, 0), ProgramRowAction::None));
+                },
+            ));
+            if i != 2 {
+                output.take().unwrap().drop_without_applying_deltas();
+            }
+        }
+        let output = output.unwrap();
+        assert!(
+            visible_label(
+                &output,
+                &["в параметрах Windows.", "in Windows Settings."],
+                screen
+            )
+            .is_some()
+        );
+        assert!(visible_label(&output, &["Недоступно", "Unavailable"], screen).is_some());
+        output.drop_without_applying_deltas();
+    }
     #[test]
     fn extreme_command_and_metadata_keep_footer_visible_and_copy_exact_command() {
         let ctx = egui::Context::default();

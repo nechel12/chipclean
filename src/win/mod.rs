@@ -3,6 +3,7 @@ pub mod dialog;
 pub mod disk;
 pub mod elevation;
 pub mod file_dialog;
+pub(crate) mod launch_path;
 pub mod paths;
 pub mod profile;
 pub mod recycle_bin;

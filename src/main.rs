@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod cli;
 mod close_guard;
 mod config;
 mod core;
@@ -16,12 +17,21 @@ use std::sync::{Arc, atomic::AtomicBool};
 use tracing_subscriber::EnvFilter;
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    let background = match args.as_slice() {
-        [_, arg] if arg == core::schedule::DAILY_ARG => Some(false),
-        [_, arg] if arg == core::schedule::LOGON_ARG => Some(true),
-        [_, arg] if arg == core::schedule::LEGACY_ARG => return Ok(()),
-        _ => None,
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let mode = match cli::parse(&args) {
+        Ok(mode) => mode,
+        Err(err) => {
+            win::dialog::error(
+                "ChipClean",
+                &format!("Некорректные параметры запуска.\n{err:#}"),
+            );
+            return Err(err);
+        }
+    };
+    let (background, preview) = match mode {
+        cli::Mode::Gui(preview) => (None, preview),
+        cli::Mode::Background { logon } => (Some(logon), None),
+        cli::Mode::OldTask => return Ok(()),
     };
 
     let instance = match SingleInstance::new("ru.chipclean.single-instance") {
@@ -43,7 +53,7 @@ fn main() -> Result<()> {
             return Ok(());
         }
         // No legacy disk spool: the user may open the file manually in the editor.
-        if preview_reg_argument(&args).is_some() {
+        if preview.is_some() {
             win::dialog::error(
                 "ChipClean",
                 "Передача файла открытому окну временно отключена. Откройте .reg вручную в редакторе реестра.\nForwarding to an open window is temporarily disabled. Open the .reg manually in the registry editor.",
@@ -78,12 +88,31 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    if let Some(logon) = background {
-        // A scheduled task never elevates. Verify the interactive actor and
-        // pin both application roots before reading settings or opening logs.
-        if win::elevation::is_elevated() {
-            return Ok(());
+    // A manually supplied task flag is not evidence that the caller has the
+    // scheduler's ordinary token. Check it before opening any settings or log.
+    let verified_actor = if background.is_some() {
+        win::unelevated::verify_current_interactive_medium()
+    } else {
+        win::unelevated::verify_current_interactive_actor()
+    };
+    if let Err(err) = verified_actor {
+        if background.is_some() {
+            return Err(err).context(
+                "Не удалось подтвердить интерактивного пользователя; очистка не запущена",
+            );
         }
+        win::dialog::error(
+            "ChipClean",
+            &format!(
+                "Не удалось подтвердить текущего пользователя Windows. Данные профиля не изменены.\n{err:#}"
+            ),
+        );
+        return Err(err);
+    }
+
+    if let Some(logon) = background {
+        // The ordinary interactive actor was verified above. Pin both
+        // application roots before reading settings or opening logs.
         config::initialize_paths().context(
             "Фоновая очистка не запущена: каталоги данных недоступны или перенаправлены",
         )?;
@@ -98,7 +127,7 @@ fn main() -> Result<()> {
     if !elevated && !dev_elevation_bypass() {
         drop(machine_instance);
         drop(instance);
-        if let Err(err) = win::elevation::relaunch_elevated() {
+        if let Err(err) = win::elevation::relaunch_elevated(preview.as_deref()) {
             tracing::warn!(%err, "elevation failed");
             win::dialog::error(
                 "ChipClean",
@@ -141,7 +170,13 @@ fn main() -> Result<()> {
     let result = eframe::run_native(
         "ChipClean",
         options,
-        Box::new(move |cc| Ok(Box::new(app::ChipCleanApp::new(cc, settings)))),
+        Box::new(move |cc| {
+            let mut app = app::ChipCleanApp::new(cc, settings);
+            if let Some(path) = preview {
+                app.preview_registry_file(path);
+            }
+            Ok(Box::new(app))
+        }),
     );
 
     if let Err(err) = result {
@@ -157,14 +192,6 @@ fn main() -> Result<()> {
 
 fn dev_elevation_bypass() -> bool {
     cfg!(debug_assertions) && std::env::var_os("CHIPCLEAN_SKIP_ELEVATION").is_some()
-}
-
-fn preview_reg_argument(args: &[String]) -> Option<String> {
-    args.iter()
-        .position(|arg| arg == "--preview-reg")
-        .and_then(|position| args.get(position + 1))
-        .cloned()
-        .filter(|path| !path.is_empty())
 }
 
 fn checked_gui_startup() -> Result<(
