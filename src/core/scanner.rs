@@ -224,12 +224,10 @@ pub(crate) fn collect_plan(
             }
         }
         if matches!(target, ScanTarget::ChipCleanQuarantine) {
-            let stats = crate::core::quarantine::stats();
-            plan.outcome.errors = plan
-                .outcome
-                .errors
-                .saturating_add(stats.errors)
-                .saturating_add(u64::from(stats.files > 0 || stats.bytes > 0));
+            // Legacy bulk quarantine purge is disabled. Do not enumerate
+            // unapproved recovery folders merely to show a misleading total.
+            plan.outcome.errors = plan.outcome.errors.saturating_add(1);
+            plan.warnings.push(crate::i18n::tr("Карантин не сканируется в общей очистке: требуется отдельный проверенный режим. Файлы и записи восстановления сохранены.","Quarantine is unavailable in general cleanup: it requires a separate verified mode. Recovery files and records are preserved.").to_owned());
         }
     }
     let stats = walk_category_files(
@@ -258,7 +256,7 @@ pub(crate) fn collect_plan(
         ));
     }
     plan.outcome.errors = plan.outcome.errors.saturating_add(stats.errors);
-    plan.warnings = stats.warnings;
+    plan.warnings.extend(stats.warnings);
     Ok(plan)
 }
 
@@ -400,45 +398,38 @@ where
             self.stats.errors += 1;
             return true;
         };
-        let children = match std::fs::read_dir(path) {
-            Ok(children) => children,
-            Err(err) => {
-                tracing::trace!(%err,path=%path.display(),"directory scan unavailable");
-                self.stats.errors += 1;
-                return true;
-            }
-        };
-        for child in children {
+        let result = guard.for_each_child_name(|name| {
             if self.cancel.load(Ordering::Relaxed) {
                 self.stats.cancelled = true;
-                return false;
+                return Ok(false);
             }
-            let Ok(child) = child else {
-                self.stats.errors += 1;
-                continue;
-            };
-            let path = child.path();
-            let Ok(child_guard) = guard.pin_child(&child.file_name()) else {
+            let child_path = path.join(&name);
+            let Ok(child_guard) = guard.pin_child(&name) else {
                 self.stats.examined = self.stats.examined.saturating_add(1);
                 if self.stats.examined > 500_000 {
                     self.stats.limit_exceeded = true;
-                    return false;
+                    return Ok(false);
                 }
                 self.stats.errors += 1;
-                continue;
+                return Ok(true);
             };
             if !child_guard
                 .parent_in_scope(parent_id, true)
                 .unwrap_or(false)
             {
                 self.stats.errors += 1;
-                continue;
+                return Ok(true);
             }
-            if !self.walk(&path, &child_guard, depth + 1) {
-                return false;
+            Ok(self.walk(&child_path, &child_guard, depth + 1))
+        });
+        match result {
+            Ok(complete) => complete,
+            Err(err) => {
+                tracing::trace!(%err,path=%path.display(),"directory scan unavailable");
+                self.stats.errors += 1;
+                true
             }
         }
-        true
     }
 }
 
@@ -470,6 +461,27 @@ mod tests {
         let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
         assert!(is_older_than(Some(old), 7));
         assert!(!is_older_than(Some(old), 30));
+    }
+
+    #[test]
+    fn disabled_quarantine_plan_never_claims_an_available_total() {
+        let category = crate::core::catalog::catalog()
+            .into_iter()
+            .find(|category| category.id == CategoryId::Quarantine)
+            .unwrap();
+        let plan = collect_plan(
+            &category,
+            7,
+            None,
+            &AtomicBool::new(false),
+            &mut PlanBudget::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.outcome.files, 0);
+        assert_eq!(plan.outcome.bytes, 0);
+        assert_eq!(plan.outcome.errors, 1);
+        assert!(plan.files.is_empty() && plan.recycle_bin.is_none() && !plan.warnings.is_empty());
     }
 
     #[test]

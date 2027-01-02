@@ -487,6 +487,118 @@ mod tests {
     }
 
     #[test]
+    fn shared_reader_uses_independent_oracle_for_confirmed_cleanup_counts() {
+        use std::{
+            fs,
+            os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+        };
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+                FileStandardInfo, GetFileInformationByHandleEx,
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.tmp");
+        fs::write(&path, b"old").unwrap();
+        let root = path_guard::GuardedPath::pin(dir.path()).unwrap();
+        let mut category = crate::core::catalog::catalog()
+            .into_iter()
+            .find(|category| category.id == CategoryId::Thumbnails)
+            .unwrap();
+        category.targets = vec![crate::core::model::ScanTarget::path(PathSource::Literal(
+            dir.path().to_path_buf(),
+        ))];
+        let cancel = AtomicBool::new(false);
+        let plan = scanner::collect_plan(
+            &category,
+            7,
+            None,
+            &cancel,
+            &mut PlanBudget::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.files.len(), 1);
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+            .open(&path)
+            .unwrap();
+        let journal_dir = tempfile::tempdir().unwrap();
+        let journal_path = journal_dir.path().join("journal.jsonl");
+        let mut journal = Journal::open_at(journal_path.clone()).unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut fatal = None;
+        let out = clean_planned_category(
+            &category,
+            &plan,
+            false,
+            &cancel,
+            &mut journal,
+            &tx,
+            1,
+            0,
+            CleanOutcome::default(),
+            &mut Instant::now(),
+            &mut fatal,
+        );
+        assert!(fatal.is_none());
+        journal.flush().unwrap();
+        // Independent observations: enumerate the known synthetic parent and
+        // query the already-open original reader, never repeat the postcondition
+        // helper whose result the cleaner used.
+        let mut listed = false;
+        root.for_each_child_name(|name| {
+            listed |= name == "shared.tmp";
+            Ok(true)
+        })
+        .unwrap();
+        let fixture_listed = fs::read_dir(dir.path())
+            .unwrap()
+            .any(|entry| entry.unwrap().file_name() == "shared.tmp");
+        assert_eq!(listed, fixture_listed);
+        let mut info = FILE_STANDARD_INFO::default();
+        unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(reader.as_raw_handle()),
+                FileStandardInfo,
+                (&mut info as *mut FILE_STANDARD_INFO).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        }
+        .unwrap();
+        let marked = info.DeletePending;
+        let events = fs::read_to_string(&journal_path).unwrap();
+        let event: serde_json::Value =
+            serde_json::from_str(events.lines().next().unwrap()).unwrap();
+        if listed {
+            assert_eq!(out.files, 0);
+            assert_eq!(out.bytes, 0);
+            assert!(out.errors > 0);
+        }
+        if out.files > 0 {
+            assert!(!listed);
+            assert_eq!(out.files, 1);
+            assert_eq!(out.bytes, 3);
+            assert_eq!(out.errors, 0);
+            assert_eq!(event["result"], "ok");
+        } else {
+            assert_eq!(out.bytes, 0);
+            assert!(out.errors > 0);
+            assert_eq!(event["result"], "error");
+            assert_eq!(event["bytes"], 0);
+        }
+        drop(reader);
+        if marked || out.files > 0 {
+            assert!(!path.try_exists().unwrap());
+        } else {
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+        }
+    }
+
+    #[test]
     fn cleans_a_temporary_tree_and_writes_journal() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();

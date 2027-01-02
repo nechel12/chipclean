@@ -197,7 +197,7 @@ fn verified_temp_in_roots(temp: &Path, roots: &[PathBuf]) -> Result<(PathBuf, Gu
                 && guard.metadata()?.is_dir()
                 && guard.within_root(root.identity()?)?
             {
-                return Ok((path_guard::canonical_existing(temp)?, guard));
+                return Ok((temp.to_path_buf(), guard));
             }
         }
     }
@@ -245,13 +245,10 @@ mod tests {
     #[test]
     fn temp_is_only_accepted_from_the_known_temp_roots() {
         if let Some(temp) = user_temp() {
-            let local = local_app_data()
-                .and_then(|path| path_guard::canonical_existing(&path.join("Temp")).ok());
-            assert!(
-                local
-                    .as_ref()
-                    .is_some_and(|root| crate::core::path_guard::is_within(&temp, root))
-            );
+            let local = local_app_data().unwrap().join("Temp");
+            let root = GuardedPath::pin(&local).unwrap();
+            let actual = GuardedPath::pin(&temp).unwrap();
+            assert!(actual.within_root(root.identity().unwrap()).unwrap());
         }
     }
 

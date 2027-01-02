@@ -1,8 +1,9 @@
 use std::{
+    ffi::OsString,
     fs::{self, File, Metadata, OpenOptions},
     io,
     os::windows::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
@@ -21,17 +22,18 @@ use windows::{
     },
     Win32::{
         Foundation::{
-            HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-            STATUS_NOT_A_DIRECTORY, UNICODE_STRING,
+            ERROR_NO_MORE_FILES, HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE,
+            RtlNtStatusToDosError, STATUS_NOT_A_DIRECTORY, UNICODE_STRING,
         },
         Storage::FileSystem::{
             DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE,
-            FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE,
-            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
-            FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, SYNCHRONIZE,
-            SetFileInformationByHandle,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_FULL_DIR_INFO,
+            FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+            FileBasicInfo, FileDispositionInfo, FileFullDirectoryInfo,
+            FileFullDirectoryRestartInfo, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
+            SYNCHRONIZE, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -52,6 +54,14 @@ pub(crate) struct FileStamp {
     modified: i64,
     changed: i64,
     attrs: u32,
+}
+
+/// A successful disposition call may still leave a delete-pending name or
+/// an object held by a reader. Report only a confirmed old-name removal.
+#[derive(Debug)]
+pub(crate) enum RemovalOutcome {
+    Confirmed,
+    Unconfirmed(io::Error),
 }
 
 /// The directory handles keep each ancestor in place until the operation ends.
@@ -192,6 +202,49 @@ impl GuardedPath {
         Ok(guard)
     }
 
+    /// Enumerate exactly this held directory file object, never a pathname
+    /// that might be reprobed through a new reparse point. Returning false
+    /// from the visitor stops enumeration. The callback must not re-enumerate
+    /// this same file object concurrently (its search cursor is shared).
+    pub(crate) fn for_each_child_name(
+        &self,
+        mut visit: impl FnMut(OsString) -> Result<bool>,
+    ) -> Result<bool> {
+        if !self.metadata()?.is_dir() {
+            return Err(invalid_path().into());
+        }
+        const BUFFER_BYTES: usize = 64 * 1024;
+        let mut buffer = vec![0u64; BUFFER_BYTES / std::mem::size_of::<u64>()];
+        let mut class = FileFullDirectoryRestartInfo;
+        loop {
+            self.validate_chain()?;
+            buffer.fill(0);
+            // SAFETY: the aligned writable buffer holds BUFFER_BYTES bytes,
+            // the directory handle is alive, and the query is synchronous.
+            let result = unsafe {
+                GetFileInformationByHandleEx(
+                    self.handle(),
+                    class,
+                    buffer.as_mut_ptr().cast(),
+                    BUFFER_BYTES as u32,
+                )
+            };
+            match result {
+                Ok(()) => {}
+                Err(err) if err.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(true),
+                Err(err) => return Err(io::Error::other(err).into()),
+            }
+            class = FileFullDirectoryInfo;
+            // SAFETY: the integer storage is fully initialized, aligned, and
+            // remains alive for the borrowed byte view below.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), BUFFER_BYTES) };
+            if !decode_directory_batch(bytes, &mut visit)? {
+                return Ok(false);
+            }
+        }
+    }
+
     fn validate_chain(&self) -> io::Result<()> {
         for parent in &self._parents {
             let metadata = parent.metadata()?;
@@ -267,6 +320,36 @@ impl GuardedPath {
         })
     }
 
+    fn parent_guard(&self) -> io::Result<Self> {
+        self.validate_chain()?;
+        let (parent, ancestors) = self._parents.split_last().ok_or_else(invalid_path)?;
+        let guard = Self {
+            _parents: ancestors
+                .iter()
+                .map(File::try_clone)
+                .collect::<io::Result<Vec<_>>>()?,
+            file: parent.try_clone()?,
+        };
+        guard.validate_chain()?;
+        Ok(guard)
+    }
+
+    /// Issue disposition on the exact selected handle, close it, then check
+    /// the old name relative to its original held parent. Err means no
+    /// successful disposition; Unconfirmed means it was issued but absence
+    /// cannot yet be established. A replacement object is never removed.
+    pub(crate) fn remove_and_confirm_absence(
+        self,
+        directory: bool,
+        expected: FileIdentity,
+        leaf_name: &std::ffi::OsStr,
+    ) -> io::Result<RemovalOutcome> {
+        let parent = self.parent_guard()?;
+        self.remove(directory, expected)?;
+        drop(self);
+        Ok(confirm_old_name_absence(&parent, leaf_name, expected))
+    }
+
     pub(crate) fn remove(&self, directory: bool, expected: FileIdentity) -> io::Result<()> {
         let metadata = self.metadata()?;
         if self.identity()? != expected
@@ -285,6 +368,67 @@ impl GuardedPath {
             )
         }
         .map_err(io::Error::other)
+    }
+}
+
+fn confirm_old_name_absence(
+    parent: &GuardedPath,
+    name: &std::ffi::OsStr,
+    expected: FileIdentity,
+) -> RemovalOutcome {
+    match parent.pin_child(name) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => RemovalOutcome::Confirmed,
+        Err(err) => RemovalOutcome::Unconfirmed(err),
+        Ok(current) => match current.identity() {
+            Ok(actual) if actual != expected => RemovalOutcome::Confirmed,
+            Ok(_) => {
+                RemovalOutcome::Unconfirmed(io::Error::other("Исходный объект ещё существует"))
+            }
+            Err(err) => RemovalOutcome::Unconfirmed(err),
+        },
+    }
+}
+
+fn decode_directory_batch(
+    bytes: &[u8],
+    visit: &mut impl FnMut(OsString) -> Result<bool>,
+) -> Result<bool> {
+    const NAME_LENGTH: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+    const NAME: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+    let mut entry = bytes;
+    loop {
+        let next = entry
+            .get(..4)
+            .and_then(|value| value.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(invalid_path)? as usize;
+        let length = entry
+            .get(NAME_LENGTH..NAME_LENGTH + 4)
+            .and_then(|value| value.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or_else(invalid_path)? as usize;
+        let end = NAME.checked_add(length).ok_or_else(invalid_path)?;
+        if length == 0
+            || !length.is_multiple_of(2)
+            || end > entry.len()
+            || (next != 0 && (next < end || next > entry.len() || !next.is_multiple_of(8)))
+        {
+            return Err(invalid_path().into());
+        }
+        let wide: Vec<_> = entry[NAME..end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        let name = OsString::from_wide(&wide);
+        if name != "." && name != ".." && !visit(name)? {
+            return Ok(false);
+        }
+        if next == 0 {
+            return Ok(true);
+        }
+        entry = &entry[next..];
     }
 }
 
@@ -511,7 +655,16 @@ pub(crate) fn delete_file_scoped(
     if file.stamp()? != expected || !file.metadata()?.is_file() {
         return Err(io::Error::other("Файл изменился после проверки"));
     }
-    file.remove(false, expected.identity)
+    match file.remove_and_confirm_absence(
+        false,
+        expected.identity,
+        path.file_name().ok_or_else(invalid_path)?,
+    )? {
+        RemovalOutcome::Confirmed => Ok(()),
+        RemovalOutcome::Unconfirmed(err) => Err(io::Error::other(format!(
+            "Удаление запрошено, но отсутствие файла не подтверждено: {err}"
+        ))),
+    }
 }
 
 pub fn canonical_existing(path: &Path) -> Result<PathBuf> {
@@ -708,6 +861,90 @@ pub(crate) mod tests {
             fs::read(dir.path().join("other-folder/keep.txt")).unwrap(),
             b"keep"
         );
+    }
+
+    #[test]
+    fn postcondition_accepts_removed_old_name_without_touching_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, b"old").unwrap();
+        let old = GuardedPath::pin(&path).unwrap().identity().unwrap();
+        let parent = GuardedPath::pin(dir.path()).unwrap();
+        assert!(matches!(
+            confirm_old_name_absence(&parent, std::ffi::OsStr::new("file"), old),
+            RemovalOutcome::Unconfirmed(_)
+        ));
+        // Keep the original in a different name so its ID cannot be reused.
+        fs::rename(&path, dir.path().join("saved")).unwrap();
+        fs::write(&path, b"new").unwrap();
+        assert!(matches!(
+            confirm_old_name_absence(&parent, std::ffi::OsStr::new("file"), old),
+            RemovalOutcome::Confirmed
+        ));
+        assert_eq!(fs::read(path).unwrap(), b"new");
+    }
+
+    #[test]
+    fn handle_directory_enumeration_is_complete_and_restartable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut expected = std::collections::BTreeSet::new();
+        let guard = GuardedPath::pin(dir.path()).unwrap();
+        let mut empty = 0;
+        assert!(
+            guard
+                .for_each_child_name(|_| {
+                    empty += 1;
+                    Ok(true)
+                })
+                .unwrap()
+        );
+        assert_eq!(empty, 0);
+        for i in 0..600 {
+            let name = format!("entry-{i:04}-{}-[я].bin", "x".repeat(80));
+            fs::write(dir.path().join(&name), b"x").unwrap();
+            expected.insert(OsString::from(name));
+        }
+        let mut one = 0;
+        assert!(
+            !guard
+                .for_each_child_name(|_| {
+                    one += 1;
+                    Ok(false)
+                })
+                .unwrap()
+        );
+        assert_eq!(one, 1);
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(
+            guard
+                .for_each_child_name(|name| {
+                    assert!(seen.insert(name));
+                    Ok(true)
+                })
+                .unwrap()
+        );
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn directory_batch_rejects_truncation_and_invalid_offsets() {
+        const NAME: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+        const LEN: usize = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileNameLength);
+        let mut buffer = vec![0u8; NAME + 8];
+        buffer[LEN..LEN + 4].copy_from_slice(&2u32.to_le_bytes());
+        buffer[NAME..NAME + 2].copy_from_slice(&u16::from(b'x').to_le_bytes());
+        let mut seen = Vec::new();
+        assert!(
+            decode_directory_batch(&buffer, &mut |name| {
+                seen.push(name);
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(seen, [OsString::from("x")]);
+        assert!(decode_directory_batch(&buffer[..NAME], &mut |_| Ok(true)).is_err());
+        buffer[..4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(decode_directory_batch(&buffer, &mut |_| Ok(true)).is_err());
     }
 
     pub(crate) fn create_test_junction(link: &Path, target: &Path) {
