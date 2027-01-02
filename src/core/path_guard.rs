@@ -56,6 +56,13 @@ pub(crate) struct FileStamp {
     attrs: u32,
 }
 
+impl FileStamp {
+    /// FILE_BASIC_INFO creation, last write and metadata change, as NT FILETIME ticks.
+    pub(crate) fn basic_times(self) -> [i64; 3] {
+        [self.created, self.modified, self.changed]
+    }
+}
+
 /// A successful disposition call may still leave a delete-pending name or
 /// an object held by a reader. Report only a confirmed old-name removal.
 #[derive(Debug)]

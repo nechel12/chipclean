@@ -28,6 +28,7 @@ pub(crate) struct PlannedFile {
     pub path: PathBuf,
     pub stamp: FileStamp,
     pub root: FileIdentity,
+    pub minimum_days: u32,
 }
 
 #[derive(Debug)]
@@ -117,6 +118,7 @@ pub(crate) struct WalkStats {
     pub warnings: Vec<String>,
     limit_exceeded: bool,
     examined: usize,
+    invalid_time_reported: bool,
 }
 
 pub fn spawn(
@@ -205,6 +207,12 @@ pub(crate) fn collect_plan(
     allow_bulk: bool,
 ) -> Result<CategoryPlan> {
     let mut plan = CategoryPlan::empty(category.id);
+    // Check the category before resolving even one target supplied by a caller.
+    if let Some(reason) = category.id.general_guidance() {
+        plan.outcome.errors = 1;
+        plan.warnings.push(reason.to_owned());
+        return Ok(plan);
+    }
     for target in &category.targets {
         if matches!(target, ScanTarget::RecycleBin) {
             if allow_bulk {
@@ -223,19 +231,13 @@ pub(crate) fn collect_plan(
                 plan.outcome.errors += 1;
             }
         }
-        if matches!(target, ScanTarget::ChipCleanQuarantine) {
-            // Legacy bulk quarantine purge is disabled. Do not enumerate
-            // unapproved recovery folders merely to show a misleading total.
-            plan.outcome.errors = plan.outcome.errors.saturating_add(1);
-            plan.warnings.push(crate::i18n::tr("Карантин не сканируется в общей очистке: требуется отдельный проверенный режим. Файлы и записи восстановления сохранены.","Quarantine is unavailable in general cleanup: it requires a separate verified mode. Recovery files and records are preserved.").to_owned());
-        }
     }
     let stats = walk_category_files(
         category,
         downloads_days,
         cancel,
         cutoff,
-        |path, metadata, stamp, root| {
+        |path, metadata, stamp, root, minimum_days| {
             if !budget.add(path) {
                 return false;
             }
@@ -245,6 +247,7 @@ pub(crate) fn collect_plan(
                 path: path.to_path_buf(),
                 stamp,
                 root,
+                minimum_days,
             });
             true
         },
@@ -260,12 +263,12 @@ pub(crate) fn collect_plan(
     Ok(plan)
 }
 
-pub(crate) fn walk_category_files(
+fn walk_category_files(
     category: &CleanupCategory,
     downloads_days: u32,
     cancel: &AtomicBool,
     not_modified_after: Option<SystemTime>,
-    mut visit: impl FnMut(&Path, &std::fs::Metadata, FileStamp, FileIdentity) -> bool,
+    mut visit: impl FnMut(&Path, &std::fs::Metadata, FileStamp, FileIdentity, u32) -> bool,
 ) -> WalkStats {
     let mut stats = WalkStats {
         errors: 0,
@@ -273,6 +276,7 @@ pub(crate) fn walk_category_files(
         warnings: Vec::new(),
         limit_exceeded: false,
         examined: 0,
+        invalid_time_reported: false,
     };
 
     'targets: for target in &category.targets {
@@ -290,11 +294,9 @@ pub(crate) fn walk_category_files(
             break;
         }
 
-        let days = if category.id == CategoryId::Downloads {
-            downloads_days
-        } else {
-            *min_age_days
-        };
+        let days = category
+            .id
+            .manual_minimum_days(*min_age_days, downloads_days);
 
         let roots = match source.resolve(cancel) {
             Ok(roots) => roots,
@@ -353,8 +355,19 @@ struct GuardedWalk<'a, F> {
 
 impl<F> GuardedWalk<'_, F>
 where
-    F: FnMut(&Path, &std::fs::Metadata, FileStamp, FileIdentity) -> bool,
+    F: FnMut(&Path, &std::fs::Metadata, FileStamp, FileIdentity, u32) -> bool,
 {
+    fn record_invalid_time(&mut self) {
+        self.stats.errors = self.stats.errors.saturating_add(1);
+        if !self.stats.invalid_time_reported {
+            self.stats.invalid_time_reported = true;
+            self.stats.warnings.push(crate::i18n::tr(
+                "Некоторые файлы пропущены: не удалось подтвердить их даты или дата находится в будущем.",
+                "Some files were skipped because their timestamps were unavailable or in the future.",
+            ).to_owned());
+        }
+    }
+
     fn walk(&mut self, path: &Path, guard: &GuardedPath, depth: usize) -> bool {
         if self.cancel.load(Ordering::Relaxed) {
             self.stats.cancelled = true;
@@ -374,22 +387,22 @@ where
             return true;
         };
         if metadata.is_file() {
-            if self.days > 0 && !is_older_than(metadata.modified().ok(), self.days) {
-                return true;
-            }
-            if let Some(cutoff) = self.cutoff
-                && metadata
-                    .modified()
-                    .map(|modified| modified > cutoff)
-                    .unwrap_or(true)
-            {
-                return true;
-            }
-            let Ok(stamp) = guard.stamp() else {
-                self.stats.errors += 1;
-                return true;
+            let stamp = match guard.stamp() {
+                Ok(stamp) => stamp,
+                Err(_) => {
+                    self.record_invalid_time();
+                    return true;
+                }
             };
-            return (self.visit)(path, &metadata, stamp, self.root_id);
+            let now = SystemTime::now();
+            return match classify_times(stamp.basic_times(), self.days, self.cutoff, now) {
+                FileAge::Eligible => (self.visit)(path, &metadata, stamp, self.root_id, self.days),
+                FileAge::Recent => true,
+                FileAge::Unavailable => {
+                    self.record_invalid_time();
+                    true
+                }
+            };
         }
         if !metadata.is_dir() || (self.max_depth > 0 && depth >= self.max_depth) {
             return true;
@@ -433,12 +446,58 @@ where
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FileAge {
+    Eligible,
+    Recent,
+    Unavailable,
+}
+
+// NT FILETIME expresses 100 ns ticks since 1601. Zero is not evidence that a
+// file is old; convert without a lossy "before epoch means zero" fallback.
+fn file_time(raw: i64) -> Option<SystemTime> {
+    const UNIX_OFFSET: i64 = 116_444_736_000_000_000;
+    if raw <= 0 {
+        return None;
+    }
+    let from_unix = raw - UNIX_OFFSET;
+    let ticks = from_unix.unsigned_abs();
+    let span = std::time::Duration::new(ticks / 10_000_000, ((ticks % 10_000_000) * 100) as u32);
+    if from_unix < 0 {
+        SystemTime::UNIX_EPOCH.checked_sub(span)
+    } else {
+        SystemTime::UNIX_EPOCH.checked_add(span)
+    }
+}
+
+pub(crate) fn classify_times(
+    raw: [i64; 3],
+    days: u32,
+    cutoff: Option<SystemTime>,
+    now: SystemTime,
+) -> FileAge {
+    let times = raw.map(file_time);
+    let at = cutoff.unwrap_or(now).min(now);
+    if times.iter().all(|&time| is_older_than_at(time, days, at)) {
+        FileAge::Eligible
+    } else if times.iter().any(|time| time.is_none_or(|t| t > now)) {
+        FileAge::Unavailable
+    } else {
+        FileAge::Recent
+    }
+}
+
+#[cfg(test)]
 fn is_older_than(modified: Option<SystemTime>, days: u32) -> bool {
+    is_older_than_at(modified, days, SystemTime::now())
+}
+
+fn is_older_than_at(modified: Option<SystemTime>, days: u32, at: SystemTime) -> bool {
     let Some(modified) = modified else {
         return false;
     };
 
-    match SystemTime::now().duration_since(modified) {
+    match at.duration_since(modified) {
         Ok(age) => age.as_secs() >= u64::from(days) * 86_400,
         Err(_) => false,
     }
@@ -464,13 +523,151 @@ mod tests {
     }
 
     #[test]
-    fn disabled_quarantine_plan_never_claims_an_available_total() {
-        let category = crate::core::catalog::catalog()
+    fn all_three_metadata_times_must_reach_the_exact_cutoff() {
+        let unix = SystemTime::UNIX_EPOCH;
+        const EPOCH: i64 = 116_444_736_000_000_000;
+        const DAY: i64 = 86_400 * 10_000_000;
+        let now = unix + Duration::from_secs(40 * 86_400);
+        let now_ticks = EPOCH + 40 * DAY;
+        assert_eq!(file_time(EPOCH), Some(unix));
+        assert_eq!(
+            file_time(EPOCH - 1),
+            unix.checked_sub(Duration::from_nanos(100))
+        );
+        for days in [0_u32, 1, 7, 30] {
+            let at_limit = now_ticks - i64::from(days) * DAY;
+            assert_eq!(
+                classify_times([at_limit; 3], days, None, now),
+                FileAge::Eligible
+            );
+            for field in 0..3 {
+                for (value, wanted) in [
+                    (0, FileAge::Unavailable),
+                    (-1, FileAge::Unavailable),
+                    (now_ticks + 1, FileAge::Unavailable),
+                ] {
+                    let mut times = [at_limit; 3];
+                    times[field] = value;
+                    assert_eq!(
+                        classify_times(times, days, None, now),
+                        wanted,
+                        "field {field}"
+                    );
+                }
+                if days > 0 {
+                    let mut times = [at_limit; 3];
+                    times[field] += 1;
+                    assert_eq!(
+                        classify_times(times, days, None, now),
+                        FileAge::Recent,
+                        "field {field}"
+                    );
+                }
+            }
+        }
+        let earlier_scan = now - Duration::from_secs(86_400);
+        assert_eq!(
+            classify_times([now_ticks - DAY; 3], 1, Some(earlier_scan), now),
+            FileAge::Recent
+        );
+        assert_eq!(
+            classify_times(
+                [now_ticks - DAY; 3],
+                1,
+                Some(now + Duration::from_secs(1)),
+                now
+            ),
+            FileAge::Eligible
+        );
+        assert_eq!(
+            classify_times(
+                [now_ticks + 1; 3],
+                0,
+                Some(now + Duration::from_secs(1)),
+                now
+            ),
+            FileAge::Unavailable
+        );
+    }
+
+    #[test]
+    fn manual_minimum_is_scoped_to_temp_or_a_stricter_configured_target() {
+        for id in [CategoryId::TempUser, CategoryId::TempWindows] {
+            assert_eq!(id.manual_minimum_days(0, 30), 1);
+            assert_eq!(id.manual_minimum_days(10, 30), 10);
+        }
+        assert_eq!(CategoryId::ChromeCache.manual_minimum_days(0, 30), 0);
+        assert_eq!(CategoryId::ChromeCache.manual_minimum_days(7, 30), 7);
+        assert_eq!(CategoryId::Downloads.manual_minimum_days(2, 30), 30);
+        assert_eq!(CategoryId::Downloads.manual_minimum_days(20, 7), 20);
+    }
+
+    #[test]
+    fn general_plan_refuses_managed_data_and_does_not_call_bulk_or_path_targets() {
+        use crate::core::model::PathSource;
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("keep.tmp");
+        std::fs::write(&file, b"keep").unwrap();
+        let baseline = crate::core::catalog::catalog();
+        let mut proposal = baseline
+            .iter()
+            .find(|c| c.id == CategoryId::Thumbnails)
+            .unwrap()
+            .clone();
+        proposal.targets = vec![ScanTarget::path(PathSource::Literal(
+            temp.path().to_owned(),
+        ))];
+        for id in CategoryId::WINDOWS_MANAGED
             .into_iter()
-            .find(|category| category.id == CategoryId::Quarantine)
+            .chain([CategoryId::Quarantine])
+        {
+            assert!(!baseline.iter().any(|c| c.id == id));
+            proposal.id = id;
+            for allow_bulk in [true, false] {
+                let plan = collect_plan(
+                    &proposal,
+                    7,
+                    None,
+                    &AtomicBool::new(false),
+                    &mut PlanBudget::default(),
+                    allow_bulk,
+                )
+                .unwrap();
+                assert_eq!(
+                    (plan.outcome.files, plan.outcome.bytes, plan.outcome.errors),
+                    (0, 0, 1)
+                );
+                assert!(
+                    plan.files.is_empty()
+                        && plan.recycle_bin.is_none()
+                        && !plan.warnings.is_empty()
+                );
+            }
+        }
+
+        // Reuse this same disposable fixture. An old LastWriteTime must not
+        // make the newly created file eligible in manual Temp.
+        let f = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(30 * 86_400))
             .unwrap();
-        let plan = collect_plan(
-            &category,
+        drop(f);
+        for id in [CategoryId::TempUser, CategoryId::TempWindows] {
+            proposal.id = id;
+            let plan = collect_plan(
+                &proposal,
+                7,
+                None,
+                &AtomicBool::new(false),
+                &mut PlanBudget::default(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(plan.outcome.files, 0);
+            assert!(plan.files.is_empty());
+        }
+        proposal.id = CategoryId::Thumbnails;
+        let ordinary = collect_plan(
+            &proposal,
             7,
             None,
             &AtomicBool::new(false),
@@ -478,10 +675,8 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(plan.outcome.files, 0);
-        assert_eq!(plan.outcome.bytes, 0);
-        assert_eq!(plan.outcome.errors, 1);
-        assert!(plan.files.is_empty() && plan.recycle_bin.is_none() && !plan.warnings.is_empty());
+        assert_eq!(ordinary.files.len(), 1);
+        assert_eq!(std::fs::read(file).unwrap(), b"keep");
     }
 
     #[test]
@@ -532,7 +727,7 @@ mod tests {
         std::fs::write(dir.path().join("a"), b"a").unwrap();
         std::fs::write(dir.path().join("b"), b"b").unwrap();
         let category = CleanupCategory {
-            id: CategoryId::TempUser,
+            id: CategoryId::Thumbnails,
             title: "test",
             summary: "test",
             icon: "",

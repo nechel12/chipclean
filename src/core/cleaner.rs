@@ -54,7 +54,6 @@ type ApprovedCategories = Vec<(CleanupCategory, Arc<CategoryPlan>)>;
 
 enum CleanupInput {
     Scheduled {
-        categories: Vec<CleanupCategory>,
         cutoff: Option<SystemTime>,
     },
     Approved {
@@ -67,7 +66,6 @@ enum CleanupInput {
 /// The scheduled operation builds a fresh plan of safe defaults, without any
 /// bulk or sensitive targets. The GUI always calls spawn_approved instead.
 pub fn spawn(
-    categories: Vec<CleanupCategory>,
     downloads_days: u32,
     not_modified_after: Option<SystemTime>,
     cancel: Arc<AtomicBool>,
@@ -75,7 +73,6 @@ pub fn spawn(
 ) -> JoinHandle<()> {
     spawn_worker(
         CleanupInput::Scheduled {
-            categories,
             cutoff: not_modified_after,
         },
         downloads_days,
@@ -120,7 +117,21 @@ fn spawn_worker(
                     bulk_confirmed,
                     scan_errors,
                 } => (categories, bulk_confirmed, scan_errors),
-                CleanupInput::Scheduled { categories, cutoff } => {
+                CleanupInput::Scheduled { cutoff } => {
+                    // Materialize the reviewed path allowlist here; this worker
+                    // never accepts caller-supplied paths or category descriptors.
+                    let categories = crate::background_categories();
+                    if categories.is_empty() {
+                        let _ = tx.send(CleanEvent::Failed(
+                            crate::i18n::tr(
+                                "Нет разрешённых правил фоновой очистки.",
+                                "No categories are approved for scheduled cleanup.",
+                            )
+                            .to_owned(),
+                        ));
+                        return;
+                    }
+                    tracing::info!(categories = categories.len(), "background cleanup start");
                     let mut budget = PlanBudget::default();
                     let mut approved = Vec::new();
                     let cutoff = Some(cutoff.unwrap_or_else(SystemTime::now));
@@ -319,6 +330,23 @@ fn validate_recycle_bin(
     Ok(())
 }
 
+fn validate_general_plan(
+    category: CategoryId,
+    plan: CategoryId,
+    includes_bin: bool,
+) -> Result<(), &'static str> {
+    if let Some(reason) = category.general_guidance() {
+        return Err(reason);
+    }
+    if plan != category || (includes_bin && category != CategoryId::RecycleBin) {
+        return Err(crate::i18n::tr(
+            "Раздел плана не совпадает с выбранным. Повторите сканирование.",
+            "The plan does not match the selected category. Scan again.",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clean_planned_category(
     category: &CleanupCategory,
@@ -334,11 +362,8 @@ fn clean_planned_category(
     fatal: &mut Option<String>,
 ) -> CleanOutcome {
     let mut outcome = CleanOutcome::default();
-    // A scheduled or forged request cannot invoke the currently disabled purge.
-    if category.id == CategoryId::Quarantine {
-        if let Err(err) = crate::core::quarantine::purge() {
-            *fatal = Some(err.to_string());
-        }
+    if let Err(reason) = validate_general_plan(category.id, plan.id, plan.recycle_bin.is_some()) {
+        *fatal = Some(reason.to_owned());
         return outcome;
     }
     if let Some(expected) = plan.recycle_bin {
@@ -384,7 +409,22 @@ fn clean_planned_category(
         if fatal.is_some() || cancel.load(Ordering::Relaxed) {
             break;
         }
-        match path_guard::delete_file_scoped(&entry.path, entry.stamp, Some(entry.root)) {
+        // The plan freezes the stricter target / Downloads / scheduled floor.
+        // Fail closed on a backward clock step; the exact file stamp is still
+        // compared on the held delete handle before any disposition.
+        let days = category.id.manual_minimum_days(entry.minimum_days, 0);
+        let result =
+            if scanner::classify_times(entry.stamp.basic_times(), days, None, SystemTime::now())
+                == scanner::FileAge::Eligible
+            {
+                path_guard::delete_file_scoped(&entry.path, entry.stamp, Some(entry.root))
+            } else {
+                Err(std::io::Error::other(crate::i18n::tr(
+                    "Срок хранения файла больше не подтверждён. Файл пропущен.",
+                    "File age could not be confirmed again. The file was skipped.",
+                )))
+            };
+        match result {
             Ok(()) => {
                 outcome.bytes = outcome.bytes.saturating_add(entry.stamp.size);
                 outcome.files = outcome.files.saturating_add(1);
@@ -463,6 +503,23 @@ fn clean_category(
 mod tests {
     use super::*;
     use crate::core::model::{Group, PathSource, Risk, ScanTarget};
+    #[test]
+    fn applying_a_plan_still_checks_the_category_and_bulk_kind() {
+        for id in CategoryId::WINDOWS_MANAGED
+            .into_iter()
+            .chain([CategoryId::Quarantine])
+        {
+            assert!(validate_general_plan(id, id, false).is_err());
+            assert!(validate_general_plan(id, id, true).is_err());
+            assert!(validate_general_plan(CategoryId::TempUser, id, false).is_err());
+        }
+        assert!(validate_general_plan(CategoryId::TempUser, CategoryId::TempUser, true).is_err());
+        assert!(validate_general_plan(CategoryId::TempUser, CategoryId::TempUser, false).is_ok());
+        assert!(
+            validate_general_plan(CategoryId::RecycleBin, CategoryId::RecycleBin, true).is_ok()
+        );
+    }
+
     #[test]
     fn deletes_regular_files_and_refuses_directories() {
         let dir = tempfile::tempdir().unwrap();
@@ -607,7 +664,7 @@ mod tests {
         std::fs::write(root.join("nested").join("b.tmp"), b"123456").unwrap();
 
         let category = CleanupCategory {
-            id: CategoryId::TempUser,
+            id: CategoryId::Thumbnails,
             title: "test",
             summary: "test",
             icon: "",
@@ -708,7 +765,7 @@ mod tests {
         std::fs::write(&unchanged, b"old").unwrap();
         std::fs::write(&replaced, b"old").unwrap();
         let category = CleanupCategory {
-            id: CategoryId::TempUser,
+            id: CategoryId::Thumbnails,
             title: "test",
             summary: "test",
             icon: "",
@@ -790,7 +847,7 @@ mod tests {
         std::fs::write(&file, b"1234").unwrap();
 
         let category = CleanupCategory {
-            id: CategoryId::TempUser,
+            id: CategoryId::Thumbnails,
             title: "test",
             summary: "test",
             icon: "",

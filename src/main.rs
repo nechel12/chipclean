@@ -252,6 +252,12 @@ fn background_categories() -> Vec<core::model::CleanupCategory> {
                     if allowed.contains(sub))
                 });
             }
+            // The same minimum applies to every scheduled cache, not just Temp.
+            for target in &mut category.targets {
+                if let ScanTarget::Path { min_age_days, .. } = target {
+                    *min_age_days = (*min_age_days).max(7);
+                }
+            }
             (!category.targets.is_empty()).then_some(category)
         })
         .collect()
@@ -317,22 +323,9 @@ fn background_outcome(
 fn run_background_cleanup(settings: config::Settings) -> Result<()> {
     let _log_guard = init_logging()?;
 
-    let categories = background_categories();
-    if categories.is_empty() {
-        anyhow::bail!("нет разрешённых правил фоновой очистки");
-    }
-
-    tracing::info!(categories = categories.len(), "background cleanup start");
-
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = unbounded();
-    let handle = core::cleaner::spawn(
-        categories,
-        settings.downloads_older_than_days,
-        None,
-        cancel,
-        tx,
-    );
+    let handle = core::cleaner::spawn(settings.downloads_older_than_days, None, cancel, tx);
 
     let mut outcome = background_outcome(rx);
     if handle.join().is_err() {
@@ -373,8 +366,8 @@ mod tests {
             assert!(!category.requires_admin && !category.extra_confirmation && !category.max_only);
             for target in category.targets {
                 assert!(
-                    matches!(target, ScanTarget::Path { source: PathSource::Env { var: "LOCALAPPDATA", sub }, .. }
-                    if !sub.contains("CacheStorage"))
+                    matches!(target, ScanTarget::Path { source: PathSource::Env { var: "LOCALAPPDATA", sub }, min_age_days, .. }
+                    if min_age_days >= 7 && !sub.contains("CacheStorage"))
                 );
             }
         }
