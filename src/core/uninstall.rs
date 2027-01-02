@@ -483,7 +483,7 @@ fn directory_dos_path(location: &crate::core::path_guard::GuardedPath) -> Result
     }
     // The DOS result normally starts with the Win32 verbatim prefix. Refuse
     // UNC, device and unsupported paths rather than substituting a cached name.
-    let prefix = [b'\\', b'\\', b'?', b'\\'].map(u16::from);
+    let prefix = (*b"\\\\?\\").map(u16::from);
     let actual = buffer[..length]
         .strip_prefix(&prefix[..])
         .context("no verified local DOS path")?;
