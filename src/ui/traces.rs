@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut TracesState) {
+    let was_open = state.pending_action.is_some();
     state.ensure_loaded();
     common::page_header(ui, Page::Traces);
 
@@ -21,14 +22,23 @@ pub fn show(ui: &mut Ui, state: &mut TracesState) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             info_card(ui);
+            if !state.mutations_enabled() {
+                ui.add_space(10.0);
+                widgets::inline_hint(ui, ph::WARNING, "В повышенном режиме доступна только диагностика следов. Перемещение в карантин, удаление и автоматическое восстановление отключены; ранее сохранённые записи не изменяются.", WARNING);
+            }
             if let Some(program) = &state.focus_program {
                 ui.add_space(10.0);
                 widgets::inline_hint(
                     ui,
                     ph::FOOTPRINTS,
-                    &format!("Следы после удаления «{program}»"),
+                    &format!("Общая диагностика после удаления «{program}» · только просмотр"),
                     ACCENT,
                 );
+            }
+            if state.focus_program.is_some()
+                && widgets::secondary_button(ui, "Начать отдельную проверку").clicked()
+            {
+                state.start_independent_scan();
             }
             ui.add_space(14.0);
             summary(ui, state);
@@ -37,58 +47,36 @@ pub fn show(ui: &mut Ui, state: &mut TracesState) {
             ui.add_space(14.0);
             findings(ui, state);
             ui.add_space(14.0);
-            quarantine(ui, state);
+            if state.focus_program.is_none() && state.mutations_enabled() {
+                quarantine(ui, state);
+            } else if !state.quarantined.is_empty() {
+                ui.label(format!("Сохранено в карантине: {}. В этом режиме записи доступны только для диагностики.", state.quarantined.len()));
+            }
         });
 
-    if state.pending_action.is_some() {
+    if widgets::modal_ready(ui.ctx(), "traces", was_open, state.pending_action.is_some()) {
         confirmation_modal(ui.ctx(), state);
     }
 }
 
 fn info_card(ui: &mut Ui) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(11), ACCENT_SOFT);
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    ph::FOOTPRINTS,
-                    FontId::new(22.0, FontFamily::Proportional),
-                    ACCENT,
-                );
-
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Следы удалённых программ")
-                            .font(font_semibold(15.0))
-                            .color(TEXT),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "Битые ярлыки, папки Program Files без записи Uninstall и тестовый глубокий поиск по AppData/ProgramData. Можно переместить в карантин или удалить сразу после подтверждения.",
-                        )
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
-
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        widgets::badge(ui, "3 проверки", WARNING);
-                    },
-                );
-            });
-        });
+    widgets::info_panel(
+        ui,
+        ph::FOOTPRINTS,
+        crate::i18n::tr("Следы программ", "Program traces"),
+        crate::i18n::tr(
+            "Это возможные следы по результатам эвристической проверки, а не доказательство ненужности. Проверяйте точные пути и доступный режим восстановления.",
+            "These are heuristic matches, not proof that data is disposable. Review exact paths and available recovery options.",
+        ),
+        WARNING,
+        |ui| {
+            widgets::badge(
+                ui,
+                crate::i18n::tr("Требуется проверка", "Review required"),
+                WARNING,
+            );
+        },
+    );
 }
 
 fn summary(ui: &mut Ui, state: &mut TracesState) {
@@ -98,7 +86,7 @@ fn summary(ui: &mut Ui, state: &mut TracesState) {
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -123,7 +111,7 @@ fn summary(ui: &mut Ui, state: &mut TracesState) {
                     }
                 });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if state.is_scanning() {
                         if widgets::primary_button(ui, "Остановить", ph::X, true).clicked()
                         {
@@ -343,7 +331,7 @@ fn categories(ui: &mut Ui, state: &mut TracesState) {
     }
 }
 
-fn findings(ui: &mut Ui, state: &TracesState) {
+fn findings(ui: &mut Ui, state: &mut TracesState) {
     if !matches!(state.scan, TraceScanState::Done { .. }) {
         return;
     }
@@ -378,11 +366,29 @@ fn findings(ui: &mut Ui, state: &TracesState) {
     );
     ui.add_space(6.0);
 
+    let can_select = state.mutations_enabled()
+        && state.focus_program.is_none()
+        && !state.is_mutating()
+        && state.selected == state.scanned_categories
+        && matches!(
+            state.scan,
+            TraceScanState::Done {
+                cancelled: false,
+                ..
+            }
+        );
+    ui.label(
+        RichText::new("Выберите отдельные объекты после проверки их назначения.")
+            .font(font(9.5))
+            .color(TEXT_DIM),
+    );
+
     for category in &state.categories {
         let items: Vec<_> = state
             .entries
             .iter()
-            .filter(|entry| entry.category == category.id)
+            .enumerate()
+            .filter(|(_, entry)| entry.category == category.id)
             .collect();
         if items.is_empty() {
             continue;
@@ -395,8 +401,24 @@ fn findings(ui: &mut Ui, state: &TracesState) {
         );
         ui.add_space(4.0);
 
-        for entry in items {
-            trace_row(ui, entry);
+        for (index, entry) in items {
+            ui.horizontal(|ui| {
+                let mut selected = state.selected_rows.contains(&index);
+                if ui
+                    .add_enabled(
+                        can_select && state.selected.contains(&entry.category),
+                        egui::Checkbox::new(&mut selected, ""),
+                    )
+                    .changed()
+                {
+                    if selected {
+                        state.selected_rows.insert(index);
+                    } else {
+                        state.selected_rows.remove(&index);
+                    }
+                }
+                ui.vertical(|ui| trace_row(ui, entry));
+            });
             ui.add_space(5.0);
         }
         ui.add_space(8.0);
@@ -478,61 +500,32 @@ fn quarantine(ui: &mut Ui, state: &mut TracesState) {
 }
 
 fn quarantine_row(ui: &mut Ui, entry: &QuarantinedTrace, index: usize) -> bool {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(9), SURFACE);
-
-    ui.painter().text(
-        rect.left_center() + Vec2::new(14.0, -8.0),
-        Align2::LEFT_CENTER,
-        shorten(&entry.title, 54),
-        font_semibold(10.5),
-        TEXT_MUTED,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(14.0, 9.0),
-        Align2::LEFT_CENTER,
-        shorten(&entry.original_path.display().to_string(), 90),
-        FontId::new(8.0, FontFamily::Monospace),
-        TEXT_DIM,
-    );
-
-    let button_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.right() - 58.0, rect.center().y),
-        Vec2::new(92.0, 28.0),
-    );
-    let response = ui.interact(
-        button_rect,
-        ui.id().with(("trace-restore", index)),
-        Sense::click(),
-    );
-    ui.painter().rect_filled(
-        button_rect,
-        CornerRadius::same(7),
-        if response.hovered() {
-            ACCENT_SOFT
-        } else {
-            SURFACE_3
-        },
-    );
-    ui.painter().text(
-        button_rect.center(),
-        Align2::CENTER_CENTER,
-        "Вернуть",
-        font(9.5),
-        TEXT,
-    );
-
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            true,
-            format!("Вернуть {}", entry.title),
-        )
-    });
-    widgets::focus_ring(ui, &response, button_rect, 7);
-
-    response.clicked()
+    ui.push_id(("trace-restore", index), |ui| {
+        Frame::new()
+            .fill(SURFACE)
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(&entry.title)
+                        .font(font_semibold(12.0))
+                        .color(TEXT),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(entry.original_path.display().to_string())
+                            .font(FontId::new(11.0, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+                widgets::secondary_button(ui, crate::i18n::tr("Вернуть", "Restore")).clicked()
+            })
+            .inner
+    })
+    .inner
 }
 
 fn confirmation_modal(ctx: &egui::Context, state: &mut TracesState) {
@@ -619,8 +612,11 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut TracesState) {
 
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ready = !needs_ack || state.confirm_ack;
+            ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Отмена").clicked() {
+                    action = Action::Cancel;
+                }
+let ready = !needs_ack || state.confirm_ack;
                 if widgets::primary_button(
                     ui,
                     if delete { "Удалить навсегда" } else { "В карантин" },
@@ -632,11 +628,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut TracesState) {
                 {
                     action = Action::Start;
                 }
-                ui.add_space(8.0);
-                if widgets::secondary_button(ui, "Отмена").clicked() {
-                    action = Action::Cancel;
-                }
-            });
+});
         });
     });
 
@@ -692,22 +684,21 @@ fn modal_stat(ui: &mut Ui, label: &str, value: &str, color: Color32) {
 }
 
 fn modal_trace_row(ui: &mut Ui, entry: &TraceEntry) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::hover());
-    ui.painter().text(
-        egui::pos2(rect.left() + 8.0, rect.center().y - 7.0),
-        Align2::LEFT_CENTER,
-        shorten(&entry.title, 60),
-        font_semibold(10.0),
-        TEXT,
+    ui.label(
+        RichText::new(&entry.title)
+            .font(font_semibold(12.0))
+            .color(TEXT),
     );
-    ui.painter().text(
-        egui::pos2(rect.left() + 8.0, rect.center().y + 7.0),
-        Align2::LEFT_CENTER,
-        shorten(&entry.path.display().to_string(), 82),
-        FontId::new(8.0, FontFamily::Monospace),
-        TEXT_DIM,
+    ui.add(
+        egui::Label::new(
+            RichText::new(entry.path.display().to_string())
+                .font(FontId::new(11.0, FontFamily::Monospace))
+                .color(TEXT_MUTED),
+        )
+        .wrap()
+        .selectable(true),
     );
-    ui.add_space(3.0);
+    ui.separator();
 }
 
 fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
@@ -722,13 +713,13 @@ fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(ph::WARNING)
                         .font(FontId::new(13.0, FontFamily::Proportional))
                         .color(color),
                 );
-                ui.label(RichText::new(text).font(font(9.5)).color(color));
+                ui.add(egui::Label::new(RichText::new(text).font(font(11.0)).color(color)).wrap());
             });
         });
 }
@@ -748,14 +739,4 @@ fn category_risk(id: TraceCategoryId) -> crate::core::model::Risk {
             crate::core::model::Risk::Advanced
         }
     }
-}
-
-fn shorten(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-
-    let mut shortened: String = text.chars().take(max_chars).collect();
-    shortened.push('…');
-    shortened
 }

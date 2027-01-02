@@ -1879,45 +1879,6 @@ fn undo_entry(
     })
 }
 
-pub(crate) fn export_registry_key(
-    hive: RegistryHive,
-    key_path: &str,
-    base_dir: &Path,
-    tag: &str,
-) -> Result<PathBuf> {
-    let dir = base_dir.join(format!("{tag}-{}", Utc::now().format("%Y%m%d-%H%M%S-%3f")));
-    fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
-
-    let filename = format!(
-        "{}-{}.reg",
-        sanitize_filename(tag),
-        sanitize_filename(key_path)
-    );
-    export_key_to(hive, key_path, &dir, filename, true)
-}
-
-fn export_key_to(
-    hive: RegistryHive,
-    key_path: &str,
-    dir: &Path,
-    filename: String,
-    recurse: bool,
-) -> Result<PathBuf> {
-    let full = format!("{}\\{}", hive.reg_name(), key_path);
-    let path = dir.join(filename);
-    let text = crate::core::registry_export::export_key_text(
-        hive.root(),
-        hive.reg_name(),
-        key_path,
-        recurse,
-    )
-    .with_context(|| format!("не удалось сформировать экспорт для {full}"))?;
-    let encoded = crate::core::registry_export::encode_reg_file(&text);
-    crate::core::fs_atomic::write_bytes_atomic(&path, &encoded)
-        .with_context(|| format!("не удалось записать экспорт в {}", path.display()))?;
-    Ok(path)
-}
-
 fn capture_precondition(finding: &RegistryFinding) -> Result<RegistryPrecondition> {
     match &finding.action {
         RegistryAction::DeleteValue {

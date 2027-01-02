@@ -33,7 +33,7 @@ fn guide_html(lang: Lang) -> String {
     let (title, intro, sections, safety, license) = match lang {
         Lang::Ru => (
             "ChipClean — Руководство",
-            "ChipClean — сканер и безопасная очистка Windows, вдохновлённая Reg Organizer. Всё работает локально.",
+            "ChipClean — сканер и безопасная очистка Windows, вдохновлённая Reg Organizer. Обновление правил требует подключения к интернету.",
             vec![
                 (
                     "Очистка системы",
@@ -71,13 +71,13 @@ fn guide_html(lang: Lang) -> String {
             ],
             vec![
                 "ChipClean — свободная программа (Apache-2.0).",
-                "Твики и совместимые правила перенесены из открытого конфигурационного файла Reg Organizer (ChemTable Software).",
+                "Происхождение и условия использования сторонних правил требуют отдельной проверки.",
                 "Используйте на свой риск; проверяйте выбранные секции очистки.",
             ],
         ),
         Lang::En => (
             "ChipClean — User Guide",
-            "ChipClean — a scanner and safe Windows cleaner inspired by Reg Organizer. Everything runs locally.",
+            "ChipClean — a scanner and safe Windows cleaner inspired by Reg Organizer. Rule updates download the database over the internet.",
             vec![
                 (
                     "System Cleanup",
@@ -118,7 +118,7 @@ fn guide_html(lang: Lang) -> String {
             ],
             vec![
                 "ChipClean is free software (Apache-2.0).",
-                "Tweaks and compatible rules were ported from the open configuration file of Reg Organizer (ChemTable Software).",
+                "The provenance and usage terms of third-party rules require separate review.",
                 "Use at your own risk; review selected cleanup sections.",
             ],
         ),

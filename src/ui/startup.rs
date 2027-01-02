@@ -1,6 +1,6 @@
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect, RichText,
-    Sense, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, RichText, Sense,
+    Stroke, Ui, Vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -18,6 +18,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut StartupState) {
+    let was_open = state.pending.is_some();
     state.ensure_loaded();
     common::page_header(ui, Page::Startup);
 
@@ -26,59 +27,32 @@ pub fn show(ui: &mut Ui, state: &mut StartupState) {
     tabs(ui, state);
     ui.add_space(10.0);
     summary(ui, state);
+    if state.tab == StartupTab::Run {
+        ui.label(RichText::new(crate::i18n::tr("Автозагрузка в этом окне доступна только для просмотра. Используйте штатное управление автозагрузкой Windows. Переадресованные папки не проверяются; ранее сохранённые записи восстановления не удаляются.", "Startup entries in this window are read-only. Use Windows startup management. Redirected folders are not scanned; existing recovery records are preserved.")).font(font(10.0)).color(WARNING));
+    }
     ui.add_space(14.0);
     list(ui, state);
 
-    if state.pending.is_some() {
+    if widgets::modal_ready(ui.ctx(), "startup", was_open, state.pending.is_some()) {
         let ctx = ui.ctx().clone();
         confirmation_modal(&ctx, state);
     }
 }
 
 fn info_card(ui: &mut Ui) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(11), ACCENT_SOFT);
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    ph::ROCKET_LAUNCH,
-                    FontId::new(22.0, FontFamily::Proportional),
-                    ACCENT,
-                );
-
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Автозагрузка Windows")
-                            .font(font_semibold(15.0))
-                            .color(TEXT),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "Run/RunOnce, папки «Автозагрузка», задачи планировщика и службы. Отключение обратимо: реестр — .reg-бэкап, файлы — карантин, задачи и службы — переключатель ChipClean.",
-                        )
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
-
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        widgets::badge(ui, "3 источника", SUCCESS);
-                    },
-                );
-            });
-        });
+    widgets::info_panel(
+        ui,
+        ph::ROCKET_LAUNCH,
+        crate::i18n::tr("Автозагрузка Windows", "Windows startup"),
+        crate::i18n::tr(
+            "Записи Run/RunOnce, папки автозагрузки, задачи и службы. Пользовательская автозагрузка здесь доступна только для просмотра; сохранённые записи восстановления не изменяются.",
+            "Run/RunOnce, startup folders, tasks and services. User startup is read-only here; existing recovery records are preserved.",
+        ),
+        ACCENT,
+        |ui| {
+            widgets::badge(ui, crate::i18n::tr("3 источника", "3 sources"), TEXT_MUTED);
+        },
+    );
 }
 
 fn tabs(ui: &mut Ui, state: &mut StartupState) {
@@ -167,7 +141,7 @@ fn summary(ui: &mut Ui, state: &mut StartupState) {
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(summary_title(state.tab, total))
@@ -191,7 +165,7 @@ fn summary(ui: &mut Ui, state: &mut StartupState) {
                     }
                 });
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if widgets::secondary_button_icon(ui, "Обновить", ph::ARROW_CLOCKWISE).clicked()
                     {
                         state.refresh();
@@ -244,14 +218,15 @@ fn summary_title(tab: StartupTab, total: usize) -> String {
 
 fn hint(tab: StartupTab) -> &'static str {
     match tab {
-        StartupTab::Run => {
-            "Каждое изменение подтверждается; отключение можно отменить этим же переключателем. Для реестра создаётся .reg-бэкап."
-        }
+        StartupTab::Run => crate::i18n::tr(
+            "Только диагностика в этом окне. Для изменений используйте управление автозагрузкой Windows.",
+            "Diagnostics only in this window. To make changes, use Windows startup management.",
+        ),
         StartupTab::Tasks => {
-            "Отключение задачи не останавливает уже запущенный экземпляр. Задача не удаляется."
+            "Изменяется только подтверждённое состояние задачи с одним проверенным действием. Сложные или недоступные определения — только просмотр. Отключение не останавливает уже запущенную задачу."
         }
         StartupTab::Services => {
-            "Меняется только тип запуска; работающая служба продолжит работу до перезагрузки. Службы, отключённые вне ChipClean, отмечены предупреждением и переводятся только в ручной запуск."
+            "Меняется только подтверждённый тип запуска; работающая служба не останавливается. Неоднозначные или недоступные конфигурации и записи восстановления — только просмотр."
         }
     }
 }
@@ -320,136 +295,75 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut StartupState) {
         ph::CALENDAR_CHECK
     };
     let title = if pending.manual_restore {
-        "Вернуть службу в ручной запуск?"
+        crate::i18n::tr(
+            "Вернуть службу в ручной запуск?",
+            "Set the service to Manual startup?",
+        )
     } else if pending.enabling {
         match pending.tab {
-            StartupTab::Run => "Включить автозагрузку?",
-            StartupTab::Tasks => "Включить задачу?",
-            StartupTab::Services => "Включить службу?",
+            StartupTab::Run => crate::i18n::tr("Включить автозагрузку?", "Enable startup entry?"),
+            StartupTab::Tasks => crate::i18n::tr("Включить задачу?", "Enable task?"),
+            StartupTab::Services => crate::i18n::tr("Включить службу?", "Enable service?"),
         }
     } else {
         match pending.tab {
-            StartupTab::Run => "Отключить автозагрузку?",
-            StartupTab::Tasks => "Отключить задачу?",
-            StartupTab::Services => "Отключить службу?",
+            StartupTab::Run => crate::i18n::tr("Отключить автозагрузку?", "Disable startup entry?"),
+            StartupTab::Tasks => crate::i18n::tr("Отключить задачу?", "Disable task?"),
+            StartupTab::Services => crate::i18n::tr("Отключить службу?", "Disable service?"),
         }
     };
     let subtitle = if pending.manual_restore {
-        "Служба была отключена вне ChipClean; автозапуск не включится."
-    } else if pending.enabling {
-        "Автозапуск будет восстановлен."
-    } else {
-        "Автозапуск будет отключён; отмена доступна этим же переключателем."
-    };
-
-    let modal = egui::Modal::new(egui::Id::new("startup-confirm"))
-        .frame(
-            Frame::new()
-                .fill(SURFACE)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(Margin::same(20)),
+        crate::i18n::tr(
+            "Служба была отключена вне ChipClean; автозапуск не включится.",
+            "The service was disabled outside ChipClean; automatic startup will not be enabled.",
         )
+    } else if pending.enabling {
+        crate::i18n::tr(
+            "Проверьте точную запись перед восстановлением.",
+            "Review the exact entry before restoring startup.",
+        )
+    } else {
+        crate::i18n::tr(
+            "Проверьте точную запись перед отключением.",
+            "Review the exact entry before disabling startup.",
+        )
+    };
+    let modal = egui::Modal::new(egui::Id::new("startup-confirm"))
+        .frame(Frame::new().fill(SURFACE).stroke(Stroke::new(1.0,BORDER)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(20)))
         .show(ctx, |ui| {
-        ui.set_min_width(540.0);
-        ui.set_max_width(620.0);
-
-        modal_header(ui, icon, title, subtitle, color);
-
-        ui.add_space(14.0);
-        Frame::new()
-            .fill(BG)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(&pending.title)
-                        .font(font_semibold(12.0))
-                        .color(TEXT),
-                );
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new(&pending.command)
-                        .font(FontId::new(9.0, FontFamily::Monospace))
-                        .color(TEXT_DIM),
-                );
-                if pending.system {
-                    ui.add_space(5.0);
-                    ui.label(
-                        RichText::new("Системный компонент Windows")
-                            .font(font(9.5))
-                            .color(WARNING),
-                    );
-                }
-            });
-
-        ui.add_space(10.0);
-        let warning = if pending.manual_restore {
-            "Служба останется остановленной. Тип запуска станет «Вручную»: её сможет запустить Windows или приложение, но автоматически при старте системы она запускаться не будет."
-        } else if service {
-            "Служба может быть нужна Windows или другому приложению. Работающая служба продолжит работу до остановки или перезагрузки."
-        } else if run {
-            "Запись может запускать обновления или фоновые компоненты при входе в систему. Для реестра создаётся .reg-бэкап, файл папки перемещается в карантин."
-        } else {
-            "Задача может выполнять обновления или обслуживание. Уже запущенный экземпляр не останавливается."
-        };
-        Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(255, 179, 71, 18))
-            .stroke(Stroke::new(
-                1.0,
-                Color32::from_rgba_unmultiplied(255, 179, 71, 60),
-            ))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(ph::WARNING)
-                            .font(FontId::new(15.0, FontFamily::Proportional))
-                            .color(WARNING),
-                    );
-                    ui.label(RichText::new(warning).font(font(10.0)).color(TEXT_MUTED));
+            ui.set_width((ctx.content_rect().width()-70.0).clamp(240.0,620.0));
+            modal_header(ui,icon,title,subtitle,color);
+            let warning = if run {
+                crate::i18n::tr("Записи автозагрузки доступны здесь только для просмотра.", "Startup entries are read-only in this window.")
+            } else if pending.manual_restore {
+                crate::i18n::tr("Служба останется остановленной. Тип запуска станет «Вручную»: её сможет запустить Windows или приложение, но автоматически при старте системы она запускаться не будет.","The service will remain stopped. Manual startup allows Windows or an application to start it, but it will not start automatically with the system.")
+            } else if service {
+                crate::i18n::tr("Служба может быть нужна Windows или другому приложению. Работающая служба продолжит работу до остановки или перезагрузки.","Windows or another application may need this service. A running service continues until stopped or restarted.")
+            } else {
+                crate::i18n::tr("Задача может выполнять обновления или обслуживание. Уже запущенный экземпляр не останавливается.","The task may perform updates or maintenance. Disable does not stop a running instance.")
+            };
+            ui.add_space(8.0);
+            widgets::inline_hint(ui,ph::WARNING,warning,WARNING);
+            ui.add_space(8.0);
+            Frame::new().fill(BG).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui,|ui| {
+                egui::ScrollArea::vertical().id_salt("startup-confirm-target").max_height((ctx.content_rect().height()-300.0).clamp(100.0,240.0)).auto_shrink([false,true]).show(ui,|ui|{
+                    ui.add(egui::Label::new(RichText::new(&pending.title).font(font_semibold(13.0)).color(TEXT)).wrap().selectable(true));
+                    ui.add(egui::Label::new(RichText::new(&pending.identifier).monospace().color(TEXT_MUTED)).wrap().selectable(true));
+                    ui.add(egui::Label::new(RichText::new(&pending.command).monospace().color(TEXT_MUTED)).wrap().selectable(true));
+                    if pending.system {widgets::badge(ui,crate::i18n::tr("Системный компонент Windows","Windows system component"),WARNING);}
                 });
             });
-
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::primary_button(
-                    ui,
-                    if pending.manual_restore {
-                        "В ручной запуск"
-                    } else if pending.enabling {
-                        "Включить"
-                    } else if run {
-                        "Отключить автозагрузку"
-                    } else if service {
-                        "Отключить службу"
-                    } else {
-                        "Отключить задачу"
-                    },
-                    ph::POWER,
-                    true,
-                )
-                .clicked()
-                {
-                    action = ModalAction::Confirm;
-                }
-                ui.add_space(8.0);
-                if widgets::secondary_button(ui, "Отмена").clicked() {
-                    action = ModalAction::Cancel;
-                }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui|{
+                if widgets::secondary_button(ui,crate::i18n::tr("Отмена","Cancel")).clicked(){action=ModalAction::Cancel;}
+                if widgets::secondary_button(ui,crate::i18n::tr("Копировать запись","Copy entry")).clicked(){ui.ctx().copy_text(format!("{}\n{}\n{}",pending.title,pending.identifier,pending.command));}
+                let label=if pending.manual_restore{crate::i18n::tr("В ручной запуск","Set to Manual")}else if pending.enabling{crate::i18n::tr("Включить","Enable")}else if run{crate::i18n::tr("Отключить автозагрузку","Disable startup entry")}else if service{crate::i18n::tr("Отключить службу","Disable service")}else{crate::i18n::tr("Отключить задачу","Disable task")};
+                if widgets::primary_button(ui,label,ph::POWER,!run).clicked() && !run {action=ModalAction::Confirm;}
             });
         });
-    });
 
     if action == ModalAction::None && modal.should_close() {
         action = ModalAction::Cancel;
-    }
-    if action == ModalAction::None
-        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-    {
-        action = ModalAction::Confirm;
     }
 
     match action {
@@ -530,6 +444,7 @@ fn startup_row(ui: &mut Ui, entry: &StartupEntry, index: usize) -> bool {
         entry.enabled,
         entry.source.short_label(),
         false,
+        false,
         entry_icon(entry),
         if entry.enabled {
             source_color(entry.source)
@@ -559,6 +474,7 @@ fn task_row(ui: &mut Ui, entry: &TaskEntry, index: usize) -> bool {
             "Задача"
         },
         false,
+        entry.can_toggle(),
         if entry.enabled {
             ph::CALENDAR_CHECK
         } else {
@@ -588,6 +504,7 @@ fn service_row(ui: &mut Ui, entry: &ServiceEntry, index: usize) -> bool {
         entry.enabled,
         source,
         manual_restore,
+        entry.can_toggle(),
         if entry.enabled {
             ph::GEAR_SIX
         } else {
@@ -617,98 +534,71 @@ fn toggle_row(
     enabled: bool,
     source: &str,
     manual_restore: bool,
+    can_toggle: bool,
     icon: &str,
     accent: Color32,
     tooltip: &str,
 ) -> bool {
-    let (rect, row_response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::hover());
-    if row_response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(9), SURFACE_2);
-    }
-
-    ui.painter().text(
-        rect.left_center() + Vec2::new(20.0, 0.0),
-        Align2::LEFT_CENTER,
-        icon,
-        FontId::new(19.0, FontFamily::Proportional),
-        accent,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, -10.0),
-        Align2::LEFT_CENTER,
-        shorten(title, 40),
-        font_semibold(12.0),
-        if enabled { TEXT } else { TEXT_MUTED },
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, 9.0),
-        Align2::LEFT_CENTER,
-        shorten(if command.is_empty() { "—" } else { command }, 70),
-        FontId::new(9.0, FontFamily::Monospace),
-        TEXT_DIM,
-    );
-
-    let switch_rect = Rect::from_center_size(
-        egui::pos2(rect.right() - 27.0, rect.center().y),
-        Vec2::new(38.0, 21.0),
-    );
-    let switch_response = ui.interact(
-        switch_rect,
-        ui.id().with(("startup-toggle", id_salt, index)),
-        Sense::click(),
-    );
-    let t = ui.ctx().animate_bool(switch_response.id, enabled);
-    let background = if enabled {
-        ACCENT
-    } else {
-        Color32::from_rgb(72, 72, 82)
-    };
-    ui.painter()
-        .rect_filled(switch_rect, CornerRadius::same(11), background);
-    let knob_x = switch_rect.left() + 11.0 + (switch_rect.width() - 22.0) * t;
-    ui.painter().circle_filled(
-        egui::pos2(knob_x, switch_rect.center().y),
-        7.5,
-        Color32::WHITE,
-    );
-
-    ui.painter().text(
-        egui::pos2(switch_rect.left() - 10.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        source,
-        font(9.0),
-        if enabled || manual_restore {
-            accent
-        } else {
-            TEXT_DIM
-        },
-    );
-
-    let switch_response = switch_response
-        .on_hover_text(if enabled {
-            "Отключить автозапуск"
-        } else if manual_restore {
-            "Вернуть в ручной запуск"
-        } else {
-            "Включить автозапуск"
-        })
-        .on_hover_cursor(CursorIcon::PointingHand);
-
-    let _ = row_response.on_hover_text(tooltip);
-
-    switch_response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            true,
-            enabled,
-            format!("{title}. {source}"),
+    ui.push_id(("startup-toggle", id_salt, index), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(icon).font(font(16.0)).color(accent));
+            ui.label(RichText::new(title).font(font_semibold(12.0)).color(TEXT));
+            widgets::badge(
+                ui,
+                source,
+                if enabled || manual_restore {
+                    accent
+                } else {
+                    TEXT_MUTED
+                },
+            );
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(if command.is_empty() { "—" } else { command })
+                    .font(FontId::new(11.0, FontFamily::Monospace))
+                    .color(TEXT_DIM),
+            )
+            .wrap()
+            .selectable(true),
         )
-    });
-    widgets::focus_ring(ui, &switch_response, switch_rect, 11);
-
-    switch_response.clicked()
+        .on_hover_text(tooltip);
+        // A diagnostic-only row must not expose a mutation control.
+        if !can_toggle {
+            widgets::badge(
+                ui,
+                crate::i18n::tr("Только просмотр", "Read-only"),
+                TEXT_MUTED,
+            );
+            ui.label(if enabled {
+                crate::i18n::tr("Автозапуск включён", "Startup enabled")
+            } else {
+                crate::i18n::tr(
+                    "Автозапуск выключен или недоступен",
+                    "Startup disabled or unavailable",
+                )
+            });
+            return false;
+        }
+        // Local checkbox only requests the same existing confirmation.
+        let mut requested = enabled;
+        let response = ui.checkbox(
+            &mut requested,
+            RichText::new(crate::i18n::tr("Автозапуск включён", "Startup enabled"))
+                .font(font(11.5)),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Checkbox,
+                true,
+                enabled,
+                format!("{title}. {source}"),
+            )
+        });
+        widgets::focus_ring(ui, &response, response.rect, 7);
+        response.changed()
+    })
+    .inner
 }
 
 fn entry_icon(entry: &StartupEntry) -> &'static str {
@@ -731,14 +621,4 @@ fn source_color(source: StartupSource) -> Color32 {
         | StartupSource::HklmRunOnce => ACCENT,
         StartupSource::UserFolder | StartupSource::CommonFolder => WARNING,
     }
-}
-
-fn shorten(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-
-    let mut shortened: String = text.chars().take(max_chars).collect();
-    shortened.push('…');
-    shortened
 }

@@ -16,11 +16,13 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut TweaksState) {
-    if !state.scanned && !state.busy {
-        state.scan();
-    }
-
     common::page_header(ui, Page::Tweaks);
+    ui.label(
+        RichText::new(crate::core::tweaks::legacy_disabled_reason())
+            .font(font(10.0))
+            .color(WARNING),
+    );
+    ui.add_space(8.0);
 
     toolbar(ui, state);
 
@@ -56,7 +58,7 @@ pub fn show(ui: &mut Ui, state: &mut TweaksState) {
                     }
                     TweakRowAction::None => {}
                 }
-                if state.editing == Some(index) {
+                if crate::core::tweaks::legacy_edit_enabled() && state.editing == Some(index) {
                     edit_panel(ui, state, index);
                 }
                 ui.add_space(4.0);
@@ -112,7 +114,7 @@ fn toolbar(ui: &mut Ui, state: &mut TweaksState) {
             } else {
                 t("no_changes").to_owned()
             };
-            let enabled = pending > 0 && !state.busy;
+            let enabled = crate::core::tweaks::legacy_edit_enabled() && pending > 0 && !state.busy;
             if ui
                 .add_enabled(
                     enabled,
@@ -136,8 +138,15 @@ fn toolbar(ui: &mut Ui, state: &mut TweaksState) {
 
 fn tweak_row(ui: &mut Ui, entry: &TweakEntry, state: &TweaksState) -> TweakRowAction {
     let info = entry.info;
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 58.0), Sense::click());
+    let editable = crate::core::tweaks::legacy_edit_enabled();
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width(), 58.0),
+        if editable {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
 
     let hovered = response.hovered();
     if hovered {
@@ -195,6 +204,17 @@ fn tweak_row(ui: &mut Ui, entry: &TweakEntry, state: &TweaksState) -> TweakRowAc
         font(10.0),
         TEXT_DIM,
     );
+
+    if !editable {
+        ui.painter().text(
+            rect.right_center() - Vec2::new(10.0, 0.0),
+            Align2::RIGHT_CENTER,
+            crate::i18n::tr("Только просмотр", "Read-only"),
+            font(9.5),
+            TEXT_DIM,
+        );
+        return TweakRowAction::None;
+    }
 
     // правая часть: чекбокс для фиксированных; действия для плавающих
     if is_fixed {

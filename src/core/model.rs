@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 use std::{
-    fs, io,
+    io,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -256,9 +256,10 @@ fn expand_sub(
                 Ok(())
             };
             if wildcard {
-                for entry in fs::read_dir(&parent.path)? {
-                    add_child(entry?.path())?;
-                }
+                parent.guard.for_each_child_name(|name| {
+                    add_child(parent.path.join(name))?;
+                    Ok(true)
+                })?;
             } else {
                 add_child(parent.path.join(name))?;
             }
@@ -271,6 +272,7 @@ fn expand_sub(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn wildcards_never_interpret_the_literal_base_path() {

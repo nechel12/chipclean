@@ -1,6 +1,6 @@
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect, RichText,
-    Sense, Stroke, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Sense, Stroke, Ui,
+    Vec2,
 };
 use egui_phosphor::regular as ph;
 
@@ -15,6 +15,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
+    let was_open = state.pending_clean;
     state.ensure_loaded();
     common::page_header(ui, Page::Privacy);
 
@@ -34,20 +35,7 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
                 for target in targets.iter().filter(|target| target.group == group) {
                     let scan = state.scans.get(&target.id);
                     if let Some(reason) = target.read_only_reason() {
-                        ui.label(RichText::new(&target.title).font(font_semibold(11.5)));
-                        ui.label(reason);
-                        if let Some(scan) = scan {
-                            let text = if scan.errors > 0 {
-                                "Проверка неполная. Проверьте права доступа; для истории Firefox закройте браузер и повторите.".to_owned()
-                            } else if scan.blocked_count > 0 {
-                                format!("Проверка неполная: защищённые разделы или пути пропущены ({}).", scan.blocked_count)
-                            } else if !target.registry.is_empty() {
-                                format!("Найдено записей реестра: {}", scan.registry)
-                            } else {
-                                format!("Посещений по данным завершённой проверки: {}",scan.history)
-                            };
-                            ui.label(text);
-                        }
+                        read_only_target_row(ui, target, scan, reason);
                     } else if target_row(ui, target, scan, state.is_selected(target)) {
                         state.toggle(&target.id);
                     }
@@ -57,52 +45,83 @@ pub fn show(ui: &mut Ui, state: &mut PrivacyState) {
             }
         });
 
-    if state.pending_clean {
+    if widgets::modal_ready(ui.ctx(), "privacy", was_open, state.pending_clean) {
         confirmation_modal(ui.ctx(), state);
     }
 }
 
+fn read_only_target_row(ui: &mut Ui, target: &DataTarget, scan: Option<&TargetScan>, reason: &str) {
+    use crate::{
+        core::privacy::{FIREFOX_MANUAL, REGISTRY_READ_ONLY},
+        i18n::tr,
+    };
+
+    ui.label(RichText::new(&target.title).font(font_semibold(11.5)));
+    widgets::badge(ui, tr("Только проверка", "Scan only"), WARNING);
+    let explanation = match reason {
+        FIREFOX_MANUAL => tr(
+            FIREFOX_MANUAL,
+            "Firefox history is not modified. In Firefox press Ctrl+Shift+Delete, select browsing history and review the other checkboxes before confirming.",
+        ),
+        REGISTRY_READ_ONLY => tr(
+            REGISTRY_READ_ONLY,
+            "Registry history can only be viewed here. ChipClean does not delete these records or keys.",
+        ),
+        _ => reason,
+    };
+    ui.add(egui::Label::new(explanation).wrap());
+    match scan {
+        None => {
+            ui.label(tr("Не проверено", "Not scanned"));
+        }
+        Some(scan) if scan.errors > 0 || scan.blocked_count > 0 => {
+            ui.label(format::target_scan_summary(Some(scan)));
+            if reason == FIREFOX_MANUAL {
+                ui.add(
+                    egui::Label::new(tr(
+                        "Закройте Firefox и повторите проверку, чтобы получить число посещений.",
+                        "Close Firefox and scan again to retrieve the visit count.",
+                    ))
+                    .wrap(),
+                );
+            }
+        }
+        Some(scan) => {
+            if !target.registry.is_empty() {
+                ui.label(crate::trf!(
+                    "Записей реестра по данным проверки: {}",
+                    "Registry records in the scan: {}",
+                    scan.registry
+                ));
+            } else {
+                ui.label(crate::trf!(
+                    "Посещений по данным завершённой проверки: {}",
+                    "Visits in the completed scan: {}",
+                    scan.history
+                ));
+            }
+        }
+    }
+}
+
 fn info_card(ui: &mut Ui) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(13))
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(10), ACCENT_SOFT);
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    ph::FINGERPRINT,
-                    FontId::new(21.0, FontFamily::Proportional),
-                    ACCENT,
-                );
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Чистка личных данных")
-                            .font(font_semibold(14.0))
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "История браузеров, списки файлов, недавние документы и кэш уведомлений. История Firefox и история в реестре доступны только для проверки. Удаление личных данных необратимо; браузеры лучше закрыть.",
-                        )
-                        .font(font(10.0))
-                        .color(TEXT_MUTED),
-                    );
-                });
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        widgets::badge(ui, "Приватность", ACCENT);
-                    },
-                );
-            });
-        });
+    widgets::info_panel(
+        ui,
+        ph::FINGERPRINT,
+        crate::i18n::tr("Чистка личных данных", "Privacy cleanup"),
+        crate::i18n::tr(
+            "Проверьте профиль и выбранные данные: история Firefox и записи реестра доступны только для просмотра. Удаление других личных данных может быть необратимым; закройте браузеры перед очисткой.",
+            "Review the profile and selected data. Firefox history and registry records are scan-only. Other personal data may be permanently deleted; close browsers before cleaning.",
+        ),
+        ACCENT,
+        |ui| {
+            widgets::badge(
+                ui,
+                crate::i18n::tr("Личные данные", "Personal data"),
+                WARNING,
+            );
+        },
+    );
 }
 
 fn summary(ui: &mut Ui, state: &mut PrivacyState) {
@@ -113,7 +132,7 @@ fn summary(ui: &mut Ui, state: &mut PrivacyState) {
         .corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -141,7 +160,7 @@ fn summary(ui: &mut Ui, state: &mut PrivacyState) {
                         );
                     }
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if state.is_scanning() || state.is_cleaning() {
                         if widgets::secondary_button(ui, "Отмена").clicked() {
                             if state.is_scanning() {
@@ -252,111 +271,30 @@ fn group_header(ui: &mut Ui, group: &str, targets: &[DataTarget], state: &Privac
 }
 
 fn target_row(ui: &mut Ui, target: &DataTarget, scan: Option<&TargetScan>, selected: bool) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), SURFACE_2);
-    }
-
-    let checkbox =
-        Rect::from_center_size(rect.left_center() + Vec2::new(18.0, 0.0), Vec2::splat(18.0));
-    if selected {
-        ui.painter()
-            .rect_filled(checkbox, CornerRadius::same(5), ACCENT);
-        ui.painter().text(
-            checkbox.center(),
-            Align2::CENTER_CENTER,
-            ph::CHECK,
-            FontId::new(11.0, FontFamily::Proportional),
-            Color32::WHITE,
-        );
+    let right = format::target_scan_summary(scan);
+    let icon = if target.warning.is_some()
+        || scan.is_some_and(|s| s.errors > 0 || s.blocked_count > 0 || s.risky_count > 0)
+    {
+        ph::WARNING
     } else {
-        ui.painter()
-            .rect_filled(checkbox, CornerRadius::same(5), BORDER);
-        ui.painter()
-            .rect_filled(checkbox.shrink(1.0), CornerRadius::same(4), BG);
-    }
-
-    let color = group_color(&target.group);
-    ui.painter().text(
-        rect.left_center() + Vec2::new(46.0, 0.0),
-        Align2::LEFT_CENTER,
-        if target.warning.is_some() {
-            ph::WARNING
-        } else {
-            ph::FINGERPRINT
-        },
-        FontId::new(17.0, FontFamily::Proportional),
-        color,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(72.0, -9.0),
-        Align2::LEFT_CENTER,
-        &target.title,
-        font_semibold(11.5),
-        TEXT,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(72.0, 9.0),
-        Align2::LEFT_CENTER,
-        &target.summary,
-        font(9.5),
-        TEXT_DIM,
-    );
-
-    let right = match scan {
-        Some(scan) => {
-            let mut parts = Vec::new();
-            if scan.bytes > 0 {
-                parts.push(format::bytes(scan.bytes));
-            } else if scan.files > 0 {
-                parts.push(format::files(scan.files));
-            }
-            if scan.history > 0 {
-                parts.push(format::visits(scan.history));
-            }
-            if scan.registry > 0 {
-                parts.push(format!("записей: {}", scan.registry));
-            }
-            if parts.is_empty() {
-                "—".to_owned()
-            } else {
-                parts.join(" · ")
-            }
-        }
-        None => "—".to_owned(),
+        ph::FINGERPRINT
     };
-    ui.painter().text(
-        egui::pos2(rect.right() - 14.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        right,
-        font_semibold(10.0),
-        TEXT_MUTED,
-    );
-
-    let response = response
-        .on_hover_text(format!(
-            "{}\n{}{}",
-            target.title,
-            target.summary,
-            target
-                .warning
-                .as_ref()
-                .map(|warning| format!("\n{warning}"))
-                .unwrap_or_default()
-        ))
-        .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            true,
-            selected,
-            format!("{} — {}", target.title, target.summary),
-        )
-    });
-    widgets::focus_ring(ui, &response, rect, 8);
-    response.clicked()
+    let summary = if let Some(warning) = &target.warning {
+        format!("{} · {}", target.summary, warning)
+    } else {
+        target.summary.clone()
+    };
+    widgets::selectable_row(
+        ui,
+        icon,
+        &target.title,
+        &summary,
+        selected,
+        true,
+        group_color(&target.group),
+        Some(&right),
+    )
+    .clicked()
 }
 
 fn confirmation_modal(ctx: &egui::Context, state: &mut PrivacyState) {
@@ -435,15 +373,14 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut PrivacyState) {
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::secondary_button(ui, "Отмена").clicked() {
+                        action = ModalAction::Cancel;
+                    }
                     if widgets::danger_button(ui, "Удалить личные данные", state.confirm_ack)
                         .clicked()
                     {
                         action = ModalAction::Confirm;
-                    }
-                    ui.add_space(8.0);
-                    if widgets::secondary_button(ui, "Отмена").clicked() {
-                        action = ModalAction::Cancel;
                     }
                 });
             });

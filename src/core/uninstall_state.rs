@@ -1,7 +1,7 @@
 use super::{
     job::{self, Job},
     tracked_uninstall::{self, RegistrySnapshotEntry},
-    uninstall::{self, ProgramEntry},
+    uninstall::{self, PreparedUninstall, ProgramEntry},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,12 +32,11 @@ pub struct UninstallState {
     pub query: String,
     pub sort: ProgramSort,
     pub message: Option<Message>,
-    pub pending_uninstall: Option<usize>,
+    pub pending_uninstall: Option<PreparedUninstall>,
     pub last_launched: Option<String>,
     pub snapshot_requested: bool,
     pub tracked_before: Option<Vec<RegistrySnapshotEntry>>,
     pub tracked_results: Option<Vec<RegistrySnapshotEntry>>,
-    pub tracked_pending_clean: bool,
     traces_request: Option<String>,
     job: Option<Job<Result<Vec<ProgramEntry>, String>>>,
 }
@@ -55,7 +54,6 @@ impl UninstallState {
             snapshot_requested: false,
             tracked_before: None,
             tracked_results: None,
-            tracked_pending_clean: false,
             traces_request: None,
             job: None,
         }
@@ -118,6 +116,28 @@ impl UninstallState {
         self.reload();
     }
 
+    pub fn open_install_folder(&mut self, index: usize) {
+        let Some(location) = self
+            .entries
+            .get(index)
+            .and_then(|entry| entry.install_location.as_ref())
+        else {
+            return;
+        };
+        if let Err(err) = uninstall::open_install_directory(location) {
+            self.message = Some(Message {
+                text: format!(
+                    "{}: {err:#}",
+                    crate::i18n::tr(
+                        "Не удалось открыть папку установки",
+                        "Could not open the installation folder"
+                    )
+                ),
+                is_error: true,
+            });
+        }
+    }
+
     pub fn filtered_indices(&self) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
         let mut indices: Vec<usize> = self
@@ -165,6 +185,8 @@ impl UninstallState {
         if self.is_loading() {
             return;
         }
+        self.pending_uninstall = None;
+        self.snapshot_requested = false;
         let Some(entry) = self.entries.get(index) else {
             return;
         };
@@ -177,32 +199,59 @@ impl UninstallState {
             return;
         }
 
-        self.pending_uninstall = Some(index);
+        self.snapshot_requested = false;
+        match uninstall::prepare_uninstall(entry) {
+            Ok(prepared) => self.pending_uninstall = Some(prepared),
+            Err(err) => {
+                self.message = Some(Message {
+                    text: format!(
+                        "{}: {err:#}",
+                        crate::i18n::tr(
+                            "Деинсталлятор не проверен",
+                            "The uninstaller could not be verified"
+                        )
+                    ),
+                    is_error: true,
+                })
+            }
+        }
     }
 
     pub fn cancel_uninstall(&mut self) {
         self.pending_uninstall = None;
+        self.snapshot_requested = false;
     }
 
     pub fn confirm_uninstall(&mut self) {
-        let Some(index) = self.pending_uninstall else {
+        let Some(prepared) = self.pending_uninstall.take() else {
             return;
         };
-        self.pending_uninstall = None;
-
-        let Some(entry) = self.entries.get(index) else {
+        if self.is_loading() || !self.entries.contains(&prepared.entry) {
+            self.snapshot_requested = false;
+            self.message = Some(Message {
+                text: crate::i18n::tr(
+                    "Список программ изменился. Подтвердите выбранную программу заново.",
+                    "The program list changed. Confirm the selected program again.",
+                )
+                .into(),
+                is_error: true,
+            });
             return;
-        };
-
-        if self.snapshot_requested {
-            self.tracked_before = Some(tracked_uninstall::capture_registry_snapshot());
         }
-        self.snapshot_requested = false;
-        self.tracked_results = None;
-        self.tracked_pending_clean = false;
+        let entry = &prepared.entry;
 
-        match uninstall::launch_program(entry) {
+        let before = self
+            .snapshot_requested
+            .then(tracked_uninstall::capture_registry_snapshot);
+        self.snapshot_requested = false;
+        self.tracked_before = None;
+        self.tracked_results = None;
+        self.last_launched = None;
+        self.traces_request = None;
+
+        match uninstall::launch_program(&prepared) {
             Ok(message) => {
+                self.tracked_before = before;
                 self.last_launched = Some(entry.display_name.clone());
                 self.message = Some(Message {
                     text: message,
@@ -231,66 +280,6 @@ impl UninstallState {
             });
         }
         self.tracked_results = Some(removed);
-    }
-
-    pub fn request_clean_traces(&mut self) {
-        if self
-            .tracked_results
-            .as_ref()
-            .is_some_and(|items| !items.is_empty())
-        {
-            self.tracked_pending_clean = true;
-        }
-    }
-
-    pub fn cancel_clean_traces(&mut self) {
-        self.tracked_pending_clean = false;
-    }
-
-    /// Удаляет найденные ключи-следы с записью в журнал.
-    pub fn confirm_clean_traces(&mut self) {
-        let Some(items) = self.tracked_results.take() else {
-            return;
-        };
-        self.tracked_pending_clean = false;
-
-        let Ok(mut journal) = crate::core::journal::Journal::open() else {
-            self.message = Some(Message {
-                text: "Не удалось открыть журнал операций.".to_owned(),
-                is_error: true,
-            });
-            return;
-        };
-
-        let mut removed = 0usize;
-        let mut errors = 0usize;
-        for entry in &items {
-            match tracked_uninstall::remove_entry(entry) {
-                Ok(()) => {
-                    removed += 1;
-                    let _ = journal.record(serde_json::json!({
-                        "ts": chrono::Utc::now().to_rfc3339(),
-                        "event": "uninstall_trace_removed",
-                        "hive": entry.hive,
-                        "path": entry.path,
-                    }));
-                }
-                Err(err) => {
-                    errors += 1;
-                    tracing::warn!(%err, path = %entry.display(), "failed to remove trace key");
-                }
-            }
-        }
-        let _ = journal.flush();
-
-        self.message = Some(Message {
-            text: if errors == 0 {
-                format!("Удалено ключей-следов: {removed}.")
-            } else {
-                format!("Удалено {removed}, ошибок: {errors}.")
-            },
-            is_error: errors > 0,
-        });
     }
 
     pub fn request_traces_scan(&mut self) {
