@@ -837,6 +837,7 @@ pub(crate) fn delete_regular_file(path: &Path, expected: FileStamp) -> io::Resul
     delete_file_scoped(path, expected, None)
 }
 
+#[cfg(test)]
 pub(crate) fn delete_file_scoped(
     path: &Path,
     expected: FileStamp,
