@@ -15,9 +15,10 @@ use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
-            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
-            NtCreateFile,
+            FILE_CASE_SENSITIVE_INFORMATION, FILE_CREATE, FILE_DIRECTORY_FILE,
+            FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+            FILE_SYNCHRONOUS_IO_NONALERT, FileCaseSensitiveInformation,
+            NTCREATEFILE_CREATE_DISPOSITION, NtCreateFile, NtQueryInformationFile,
         },
     },
     Win32::{
@@ -33,7 +34,9 @@ use windows::{
             FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             FILE_STANDARD_INFO, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
             FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo,
-            GetDriveTypeW, GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle,
+            GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+            GetVolumeNameForVolumeMountPointW, SYNCHRONIZE, SetFileInformationByHandle,
+            VOLUME_NAME_GUID,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -104,15 +107,7 @@ impl GuardedPath {
             // be resolved again through a replacement junction.
             let name = child.file_name().ok_or_else(invalid_path)?;
             let next = if is_last {
-                open_child(&file, name, true, delete, share_leaf).or_else(|err| {
-                    if err.raw_os_error()
-                        == Some(unsafe { RtlNtStatusToDosError(STATUS_NOT_A_DIRECTORY) } as i32)
-                    {
-                        open_child(&file, name, false, delete, share_leaf)
-                    } else {
-                        Err(err)
-                    }
-                })?
+                open_leaf(&file, name, delete, share_leaf)?
             } else {
                 open_child(&file, name, true, false, false)?
             };
@@ -130,19 +125,19 @@ impl GuardedPath {
     /// Open a single child directly relative to this held directory. Returned
     /// guard owns duplicates of the entire existing ancestor chain.
     pub(crate) fn pin_child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
-        let mut components = Path::new(name).components();
-        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
-            return Err(invalid_path());
-        }
-        let child = open_child(&self.file, name, true, false, false).or_else(|err| {
-            if err.raw_os_error()
-                == Some(unsafe { RtlNtStatusToDosError(STATUS_NOT_A_DIRECTORY) } as i32)
-            {
-                open_child(&self.file, name, false, false, false)
-            } else {
-                Err(err)
-            }
-        })?;
+        self.open_direct_child(name, false)
+    }
+
+    /// Take DELETE access only to a single name relative to this pinned
+    /// directory. There is deliberately no absolute-path fallback.
+    pub(crate) fn mutate_child(&self, name: &std::ffi::OsStr) -> io::Result<Self> {
+        self.open_direct_child(name, true)
+    }
+
+    fn open_direct_child(&self, name: &std::ffi::OsStr, delete: bool) -> io::Result<Self> {
+        self.validate_chain()?;
+        // open_relative validates the raw UTF-16 component, not a normalized Path.
+        let child = open_leaf(&self.file, name, delete, false)?;
         self.child_guard(child)
     }
 
@@ -275,10 +270,14 @@ impl GuardedPath {
             if is_reparse(&metadata) || !metadata.is_dir() {
                 return Err(invalid_path());
             }
+            require_case_insensitive_directory(parent)?;
         }
         let metadata = self.file.metadata()?;
         if is_reparse(&metadata) || !(metadata.is_file() || metadata.is_dir()) {
             return Err(invalid_path());
+        }
+        if metadata.is_dir() {
+            require_case_insensitive_directory(&self.file)?;
         }
         Ok(())
     }
@@ -555,6 +554,7 @@ fn open_volume_root(path: &Path) -> io::Result<File> {
     if !matches!(kind, 2 | 3 | 5 | 6) {
         return Err(invalid_path());
     }
+    let expected = mount_volume_guid(&wide)?;
     let file = OpenOptions::new()
         .access_mode((FILE_READ_DATA | FILE_READ_ATTRIBUTES | FILE_TRAVERSE | SYNCHRONIZE).0)
         .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
@@ -564,7 +564,122 @@ fn open_volume_root(path: &Path) -> io::Result<File> {
     if is_reparse(&metadata) || !metadata.is_dir() {
         return Err(invalid_path());
     }
+    verify_held_volume_root(&file, &expected)?;
     Ok(file)
+}
+
+// A volume GUID alone (with optional single trailing separator) designates
+// the root. A directory on the same volume must never pass this comparison.
+fn guid_of_root(path: &[u16]) -> io::Result<[u8; 36]> {
+    const PREFIX: &[u8] = br"\\?\Volume{";
+    let name = String::from_utf16(path).map_err(|_| invalid_path())?;
+    let bytes = name.as_bytes();
+    let bytes = bytes.strip_suffix(b"\\").unwrap_or(bytes);
+    let (prefix, rest) = bytes
+        .split_at_checked(PREFIX.len())
+        .ok_or_else(invalid_path)?;
+    if !prefix.eq_ignore_ascii_case(PREFIX) {
+        return Err(invalid_path());
+    }
+    let mut guid: [u8; 36] = rest
+        .strip_suffix(b"}")
+        .and_then(|body| body.try_into().ok())
+        .ok_or_else(invalid_path)?;
+    for (i, ch) in guid.iter_mut().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if *ch != b'-' {
+                return Err(invalid_path());
+            }
+        } else if ch.is_ascii_hexdigit() {
+            ch.make_ascii_lowercase();
+        } else {
+            return Err(invalid_path());
+        }
+    }
+    Ok(guid)
+}
+
+fn mount_volume_guid(dos_root: &[u16; 4]) -> io::Result<[u8; 36]> {
+    // MAX volume GUID root is 49 characters plus the NUL. No path
+    // retrieval or reparsing is attempted for a non-root/surrogate target.
+    let mut mount = [0u16; 64];
+    // SAFETY: the caller passes [letter, ':', '\\', 0]; output is writable.
+    unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(dos_root.as_ptr()), &mut mount) }
+        .map_err(io::Error::other)?;
+    let end = mount
+        .iter()
+        .position(|&c| c == 0)
+        .ok_or_else(invalid_path)?;
+    guid_of_root(&mount[..end])
+}
+
+fn verify_held_volume_root(file: &File, expected: &[u8; 36]) -> io::Result<()> {
+    let mut normalized = [0u16; 64];
+    // SAFETY: only read this open file's normalized volume path. A name
+    // longer than this bounded buffer cannot possibly be a volume root.
+    let count = unsafe {
+        GetFinalPathNameByHandleW(
+            HANDLE(file.as_raw_handle()),
+            &mut normalized,
+            VOLUME_NAME_GUID, // FILE_NAME_NORMALIZED is the zero/default naming mode.
+        )
+    } as usize;
+    if count == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if count >= normalized.len() || &guid_of_root(&normalized[..count])? != expected {
+        return Err(invalid_path());
+    }
+    Ok(())
+}
+
+fn require_case_insensitive_directory(file: &File) -> io::Result<()> {
+    let mut iosb = IO_STATUS_BLOCK::default();
+    let mut mode = FILE_CASE_SENSITIVE_INFORMATION { Flags: u32::MAX };
+    let size = std::mem::size_of_val(&mode);
+    // SAFETY: all directory handles are opened synchronously. Inspect the
+    // held directory itself, never a pathname resolved up front.
+    let status = unsafe {
+        NtQueryInformationFile(
+            HANDLE(file.as_raw_handle()),
+            &mut iosb,
+            (&mut mode as *mut FILE_CASE_SENSITIVE_INFORMATION).cast(),
+            size as u32,
+            FileCaseSensitiveInformation,
+        )
+    };
+    if status.0 != 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    check_case_report(mode.Flags, iosb.Information)
+}
+
+fn check_case_report(flags: u32, length: usize) -> io::Result<()> {
+    // Unknown flags and a truncated/unsupported response do not authorize
+    // a case-insensitive child lookup, even if an apparent flag value is 0.
+    if flags != 0 || length != std::mem::size_of::<FILE_CASE_SENSITIVE_INFORMATION>() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
+fn open_leaf(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    delete: bool,
+    observe: bool,
+) -> io::Result<File> {
+    open_child(parent, name, true, delete, observe).or_else(|err| {
+        if err.raw_os_error()
+            == Some(unsafe { RtlNtStatusToDosError(STATUS_NOT_A_DIRECTORY) } as i32)
+        {
+            open_child(parent, name, false, delete, observe)
+        } else {
+            Err(err)
+        }
+    })
 }
 
 fn open_child(
@@ -626,6 +741,7 @@ fn open_relative(
     if is_reparse(&parent_metadata) || !parent_metadata.is_dir() {
         return Err(invalid_path());
     }
+    require_case_insensitive_directory(parent)?;
     let mut name = child_name_wide(name)?;
     let length = u16::try_from(name.len().saturating_mul(2)).map_err(|_| invalid_path())?;
     let object_name = UNICODE_STRING {
@@ -697,20 +813,48 @@ pub(crate) fn delete_file_scoped(
     expected: FileStamp,
     scope: Option<FileIdentity>,
 ) -> io::Result<()> {
-    let file = GuardedPath::mutate(path)?;
+    let name = path.file_name().ok_or_else(invalid_path)?;
+    let parent = GuardedPath::pin(path.parent().ok_or_else(invalid_path)?)?;
+    // A catalog entry can designate either a directory tree or one file.
+    // In the latter case the file's held stamp must still match in full;
+    // its parent and siblings are not promoted to approved targets.
     if let Some(root) = scope
-        && !file.within_root(root)?
+        && root != expected.identity
+        && !parent.within_root(root)?
     {
         return Err(io::Error::other("Корень объекта изменился после проверки"));
     }
+    let file = parent.mutate_child(name)?;
     if file.stamp()? != expected || !file.metadata()?.is_file() {
         return Err(io::Error::other("Файл изменился после проверки"));
     }
-    match file.remove_and_confirm_absence(
-        false,
-        expected.identity,
-        path.file_name().ok_or_else(invalid_path)?,
-    )? {
+    if scope == Some(expected.identity) {
+        // A single-file root identifies an object, not which of its hard-link
+        // names was approved. Do not select any name of a multiply linked
+        // object. Query the actual held DELETE handle; uncertainty is a veto.
+        use windows::Win32::Storage::FileSystem::{FILE_STANDARD_INFO, FileStandardInfo};
+        let mut info = FILE_STANDARD_INFO::default();
+        // SAFETY: this live handle is the exact file whose stamp was checked.
+        unsafe {
+            GetFileInformationByHandleEx(
+                file.handle(),
+                FileStandardInfo,
+                (&mut info as *mut FILE_STANDARD_INFO).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        }
+        .map_err(io::Error::other)?;
+        if info.NumberOfLinks != 1 || info.DeletePending || info.Directory {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                crate::i18n::tr(
+                    "У файла нет подтверждённого единственного имени. Файл пропущен.",
+                    "Could not confirm a single name for this file. It was skipped.",
+                ),
+            ));
+        }
+    }
+    match file.remove_and_confirm_absence(false, expected.identity, name)? {
         RemovalOutcome::Confirmed => Ok(()),
         RemovalOutcome::Unconfirmed(err) => Err(io::Error::other(format!(
             "Удаление запрошено, но отсутствие файла не подтверждено: {err}"
@@ -903,6 +1047,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn exact_single_file_scope_does_not_authorize_its_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("approved.log");
+        let sibling = temp.path().join("other.log");
+        fs::write(&file, b"old").unwrap();
+        fs::write(&sibling, b"other").unwrap();
+        let stamp = GuardedPath::observe(&file).unwrap().stamp().unwrap();
+        let other = GuardedPath::observe(&sibling).unwrap().stamp().unwrap();
+        assert!(delete_file_scoped(&sibling, other, Some(stamp.identity)).is_err());
+        assert!(delete_file_scoped(&sibling, stamp, Some(stamp.identity)).is_err());
+        delete_file_scoped(&file, stamp, Some(stamp.identity)).unwrap();
+        assert_eq!(fs::read(&sibling).unwrap(), b"other");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn exact_single_file_scope_refuses_both_names_of_one_hard_linked_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let other_dir = temp.path().join("other");
+        fs::create_dir(&other_dir).unwrap();
+        let approved = temp.path().join("approved.txt");
+        let alias = other_dir.join("alias.txt");
+        fs::write(&approved, b"preserve").unwrap();
+        fs::hard_link(&approved, &alias).unwrap();
+        // Observe after link creation so a stamp difference cannot do the refusing.
+        let stamp = GuardedPath::observe(&approved).unwrap().stamp().unwrap();
+        assert_eq!(
+            stamp,
+            GuardedPath::observe(&alias).unwrap().stamp().unwrap()
+        );
+        for path in [&alias, &approved] {
+            let err = delete_file_scoped(path, stamp, Some(stamp.identity)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        }
+        assert_eq!(fs::read(&approved).unwrap(), b"preserve");
+        assert_eq!(fs::read(&alias).unwrap(), b"preserve");
+    }
+
+    #[test]
     fn mismatched_approved_scope_refuses_the_delete() {
         let dir = tempfile::tempdir().unwrap();
         let approved = dir.path().join("approved");
@@ -949,6 +1132,159 @@ pub(crate) mod tests {
             fs::read(dir.path().join("other-folder/keep.txt")).unwrap(),
             b"keep"
         );
+    }
+
+    #[test]
+    fn volume_root_parser_accepts_only_an_exact_guid_root() {
+        let guid = "9F7D6E91-6A8C-4DEA-8B1A-00761E287B93";
+        let root = format!(r"\\?\Volume{{{guid}}}");
+        let parse = |name: &str| guid_of_root(&name.encode_utf16().collect::<Vec<_>>());
+        let expected = *b"9f7d6e91-6a8c-4dea-8b1a-00761e287b93";
+        assert_eq!(parse(&root).unwrap(), expected);
+        assert_eq!(
+            parse(&format!("{}\\", root.to_ascii_lowercase())).unwrap(),
+            expected
+        );
+        for bad in [
+            format!(r"{root}\folder"),
+            format!(r"{root}\\"),
+            format!(r"{root}\."),
+            format!(r"{root}\.."),
+            format!("{root}\0"),
+            root.replace("-", ""),
+            root.replacen('-', "a", 1),
+            root.replacen('9', "Ж", 1),
+            root.replace("Volume", "GLOBALROOT"),
+            format!(r"\\server\Volume{{{guid}}}\"),
+            r"C:\".into(),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?}");
+        }
+        assert!(guid_of_root(&[0xdc00]).is_err());
+    }
+
+    #[test]
+    fn actual_volume_handle_must_be_the_root_of_the_expected_volume() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = checked_prefixes(temp.path()).unwrap().remove(0);
+        let Some(Component::Prefix(prefix)) = root.components().next() else {
+            panic!("local temp volume expected")
+        };
+        let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else {
+            panic!("drive-letter temp volume expected")
+        };
+        let wide = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+        let expected = mount_volume_guid(&wide).unwrap();
+        let root_file = open_volume_root(&root).unwrap();
+        verify_held_volume_root(&root_file, &expected).unwrap();
+        let mut other_volume = expected;
+        other_volume[0] = if expected[0] == b'a' { b'b' } else { b'a' };
+        assert!(verify_held_volume_root(&root_file, &other_volume).is_err());
+        let child = GuardedPath::pin(temp.path()).unwrap();
+        assert!(verify_held_volume_root(child.file(), &expected).is_err());
+    }
+
+    #[test]
+    fn directory_flags_must_be_complete_and_explicitly_case_insensitive() {
+        let len = std::mem::size_of::<FILE_CASE_SENSITIVE_INFORMATION>();
+        assert!(check_case_report(0, len).is_ok());
+        for flags in [1, 2, 0x80000000, u32::MAX] {
+            assert!(check_case_report(flags, len).is_err(), "{flags}");
+        }
+        for reported in [0, len - 1, len + 1] {
+            assert!(check_case_report(0, reported).is_err(), "{reported}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires permission to enable NTFS per-directory case sensitivity on a fresh temporary directory"]
+    fn case_sensitive_directory_is_refused_even_as_a_leaf() {
+        use windows::Wdk::Storage::FileSystem::NtSetInformationFile;
+        use windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+        let temp = tempfile::tempdir().unwrap();
+        let test_dir = temp.path().join("case-sensitive");
+        fs::create_dir(&test_dir).unwrap();
+        let file = OpenOptions::new()
+            .access_mode((FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE).0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(&test_dir)
+            .unwrap();
+        let mut iosb = IO_STATUS_BLOCK::default();
+        let mode = FILE_CASE_SENSITIVE_INFORMATION { Flags: 1 };
+        // SAFETY: this is a fresh empty fixture, not an existing user directory.
+        let status = unsafe {
+            NtSetInformationFile(
+                HANDLE(file.as_raw_handle()),
+                &mut iosb,
+                (&mode as *const FILE_CASE_SENSITIVE_INFORMATION).cast(),
+                std::mem::size_of_val(&mode) as u32,
+                FileCaseSensitiveInformation,
+            )
+        };
+        assert_eq!(
+            status.0, 0,
+            "runner could not enable the temporary case-sensitive fixture: NTSTATUS {status:?}"
+        );
+        assert_eq!(
+            require_case_insensitive_directory(&file)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        drop(file);
+        assert!(GuardedPath::pin(&test_dir).is_err());
+        let parent = GuardedPath::pin(temp.path()).unwrap();
+        assert!(
+            parent
+                .pin_child(std::ffi::OsStr::new("case-sensitive"))
+                .is_err()
+        );
+        assert!(
+            parent
+                .mutate_child(std::ffi::OsStr::new("case-sensitive"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn child_mutation_is_relative_to_the_held_parent_and_cannot_reach_a_sibling() {
+        use std::ffi::OsStr;
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("selected");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&selected).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(selected.join("same.txt"), b"remove").unwrap();
+        fs::write(outside.join("same.txt"), b"keep").unwrap();
+        let parent = GuardedPath::pin(&selected).unwrap();
+        let selected_id = parent.identity().unwrap();
+        let outside_id = GuardedPath::pin(&outside).unwrap().identity().unwrap();
+        let name = OsStr::new("same.txt");
+        let stamp = parent.pin_child(name).unwrap().stamp().unwrap();
+        for invalid in [
+            r"..\outside\same.txt",
+            "same.txt:stream",
+            "same.txt.",
+            "same.txt\\",
+        ] {
+            assert!(
+                parent.mutate_child(OsStr::new(invalid)).is_err(),
+                "{invalid:?}"
+            );
+        }
+        let target = parent.mutate_child(name).unwrap();
+        assert!(target.parent_in_scope(selected_id, true).unwrap());
+        assert!(!target.parent_in_scope(outside_id, false).unwrap());
+        assert_eq!(target.stamp().unwrap(), stamp);
+        assert!(matches!(
+            target
+                .remove_and_confirm_absence(false, stamp.identity, name)
+                .unwrap(),
+            RemovalOutcome::Confirmed
+        ));
+        assert_eq!(fs::read(outside.join("same.txt")).unwrap(), b"keep");
+        assert!(!selected.join("same.txt").exists());
     }
 
     #[test]
