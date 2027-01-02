@@ -15,7 +15,7 @@ use windows::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_IF,
             FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NTCREATEFILE_CREATE_DISPOSITION,
             NtCreateFile,
         },
@@ -29,18 +29,18 @@ use windows::{
             DELETE, FILE_ACCESS_RIGHTS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES, FILE_FULL_DIR_INFO,
-            FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-            FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-            FileBasicInfo, FileDispositionInfo, FileFullDirectoryInfo,
-            FileFullDirectoryRestartInfo, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
-            SYNCHRONIZE, SetFileInformationByHandle,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_STANDARD_INFO, FILE_TRAVERSE, FileBasicInfo, FileDispositionInfo,
+            FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo, FileStandardInfo,
+            GetDriveTypeW, GetFileInformationByHandleEx, SYNCHRONIZE, SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
     core::{PCWSTR, PWSTR},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub(crate) struct FileIdentity {
     pub(crate) volume: u64,
     id: [u8; 16],
@@ -173,6 +173,30 @@ impl GuardedPath {
             FILE_SHARE_READ,
             FILE_CREATE,
         )
+    }
+
+    /// Open the journal relative to its actual directory, for append/rotation.
+    /// No other writer or renamer is admitted while this handle is owned.
+    pub(crate) fn open_journal_child(
+        &self,
+        name: &std::ffi::OsStr,
+        create_only: bool,
+    ) -> io::Result<File> {
+        self.validate_chain()?;
+        let file = open_relative(
+            &self.file,
+            name,
+            false,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE | SYNCHRONIZE,
+            FILE_SHARE_READ,
+            if create_only {
+                FILE_CREATE
+            } else {
+                FILE_OPEN_IF
+            },
+        )?;
+        require_single_link_file(&file)?;
+        Ok(file)
     }
 
     pub(crate) fn try_clone_guard(&self) -> io::Result<Self> {
@@ -430,6 +454,33 @@ fn decode_directory_batch(
         }
         entry = &entry[next..];
     }
+}
+
+/// Refuse app-owned append targets which are alternate names for other
+/// files. Opening a hard link with write access is not permission to append.
+pub(crate) fn require_single_link_file(file: &File) -> io::Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_reparse(&metadata) {
+        return Err(invalid_path());
+    }
+    let mut info = FILE_STANDARD_INFO::default();
+    // SAFETY: the live file handle and exact writable information structure
+    // are valid for the duration of this synchronous metadata query.
+    unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileStandardInfo,
+            (&mut info as *mut FILE_STANDARD_INFO).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    }
+    .map_err(io::Error::other)?;
+    if info.NumberOfLinks != 1 {
+        return Err(io::Error::other(
+            "Journal must be a regular file with one link",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn file_identity(file: &File) -> io::Result<FileIdentity> {

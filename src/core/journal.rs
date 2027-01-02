@@ -1,29 +1,64 @@
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io::{ErrorKind, Write},
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{
+        Arc, LazyLock, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use serde_json::json;
 
 use super::{
     cleaner::CleanOutcome,
+    fs_atomic, fs_move,
     model::{CategoryId, CleanupCategory},
+    path_guard::{self, FileIdentity, GuardedPath},
 };
 
 const MAX_JOURNAL_BYTES: u64 = 10 * 1024 * 1024;
 
-// One shared file per path. Rotation happens only when opening a new
-// generation, not while another worker can still write to its old handle.
-// The application's single-instance contract governs other processes.
-type SharedWriter = Arc<Mutex<File>>;
-static OPEN_JOURNALS: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<File>>>>> =
+// Key writers by actual parent identity, not a path label. Multiple users
+// of one held journal serialize complete JSONL records without re-opening it.
+type SharedWriter = Arc<Mutex<Writer>>;
+type JournalKey = (FileIdentity, OsString);
+struct OpenEntry {
+    writer: Weak<Mutex<Writer>>,
+    failed: Arc<AtomicBool>,
+}
+
+static OPEN_JOURNALS: LazyLock<Mutex<HashMap<JournalKey, OpenEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+struct Writer {
+    // Preserve the actual ancestor chain for the whole writer generation.
+    _parent: GuardedPath,
+    file: File,
+    failed: Arc<AtomicBool>,
+}
+
+impl Writer {
+    fn perform(&mut self, operation: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            bail!("The journal previously failed; restart after resolving the storage problem");
+        }
+        let result = path_guard::require_single_link_file(&self.file)
+            .and_then(|()| operation(&mut self.file));
+        if let Err(err) = result {
+            // A partial or unsuccessfully flushed record must never look like
+            // an available journal for the next mutation in this process.
+            self.failed.store(true, Ordering::Release);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
 
 pub struct Journal {
     writer: SharedWriter,
@@ -40,29 +75,66 @@ impl Journal {
     }
 
     fn open_at_with_limit(path: PathBuf, max_bytes: u64) -> Result<Self> {
-        let parent = path.parent().context("journal parent missing")?;
-        fs::create_dir_all(parent)
-            .with_context(|| format!("не удалось создать {}", parent.display()))?;
-        let key =
-            fs::canonicalize(parent)?.join(path.file_name().context("journal file name missing")?);
-        let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
-        open.retain(|_, writer| writer.strong_count() > 0);
-        if let Some(writer) = open.get(&key).and_then(Weak::upgrade) {
-            return Ok(Self { writer, path });
+        let directory = path.parent().context("journal parent missing")?;
+        let name = path.file_name().context("journal file name missing")?;
+        path_guard::validate_child_name(name)?;
+        let parent =
+            fs_atomic::pin_directory(directory, true)?.context("journal parent unavailable")?;
+        let key = (parent.identity()?, name.to_os_string());
+        let mut open = OPEN_JOURNALS
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal map poisoned"))?;
+        open.retain(|_, entry| {
+            entry.writer.strong_count() > 0 || entry.failed.load(Ordering::Acquire)
+        });
+        if let Some(entry) = open.get(&key) {
+            if entry.failed.load(Ordering::Acquire) {
+                bail!("The journal previously failed; restart after resolving the storage problem");
+            }
+            if let Some(writer) = entry.writer.upgrade() {
+                return Ok(Self { writer, path });
+            }
         }
 
-        // If rotation fails, do not report an available journal for a mutation
-        // or delete the previous archive in the hope that the rename succeeds.
-        rotate_if_needed(&path, max_bytes)
-            .with_context(|| format!("не удалось обновить журнал {}", path.display()))?;
-
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        let mut file = parent
+            .open_journal_child(name, false)
             .with_context(|| format!("не удалось открыть {}", path.display()))?;
-        let writer = Arc::new(Mutex::new(file));
-        open.insert(key, Arc::downgrade(&writer));
+        seek_complete_tail(&mut file)?;
+        if file.metadata()?.len() >= max_bytes {
+            let backup = rotated_name(name);
+            let expected_archive = archive_stamp(&parent, &backup)?;
+            file.sync_all()?;
+            if archive_stamp(&parent, &backup)? != expected_archive {
+                bail!("Journal archive changed while preparing rotation");
+            }
+            // Never reopen the source by name or remove the previous archive.
+            // If native rename reports failure, preserve both possible names
+            // and stop, since the rename's final state may be indeterminate.
+            fs_move::rename_handle_in_directory(
+                &file,
+                &parent,
+                &backup,
+                expected_archive.is_some(),
+            )
+            .context("could not rotate the held journal")?;
+            drop(file);
+            // If another process installed a new journal meanwhile, leave it
+            // untouched. Do not silently append to that replacement.
+            file = parent.open_journal_child(name, true)?;
+        }
+        let failed = Arc::new(AtomicBool::new(false));
+        let writer = Arc::new(Mutex::new(Writer {
+            _parent: parent,
+            file,
+            failed: Arc::clone(&failed),
+        }));
+        open.insert(
+            key,
+            OpenEntry {
+                writer: Arc::downgrade(&writer),
+                failed,
+            },
+        );
         Ok(Self { writer, path })
     }
 
@@ -138,8 +210,8 @@ impl Journal {
     pub fn flush(&mut self) -> Result<()> {
         self.writer
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .sync_data()
+            .map_err(|_| anyhow::anyhow!("journal writer poisoned"))?
+            .perform(|file| file.sync_all())
             .with_context(|| format!("не удалось записать {}", self.path.display()))
     }
 
@@ -152,40 +224,45 @@ impl Journal {
         line.push(b'\n');
         self.writer
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .write_all(&line)
+            .map_err(|_| anyhow::anyhow!("journal writer poisoned"))?
+            .perform(|file| file.write_all(&line))
             .with_context(|| format!("не удалось записать {}", self.path.display()))
     }
 }
 
-fn rotate_if_needed(path: &Path, max_bytes: u64) -> Result<()> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => {
-            return Err(err).with_context(|| format!("не удалось проверить {}", path.display()));
+fn archive_stamp(parent: &GuardedPath, name: &OsStr) -> Result<Option<path_guard::FileStamp>> {
+    match parent.pin_child(name) {
+        Ok(existing) => {
+            path_guard::require_single_link_file(existing.file())?;
+            Ok(Some(existing.stamp()?))
         }
-    };
-    if metadata.len() < max_bytes {
-        return Ok(());
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err.into()),
     }
-
-    let backup = rotated_path(path);
-    // Rename replaces the old archive in one same-directory operation. Do
-    // not unlink it first: a failed rename must preserve both generations.
-    fs::rename(path, &backup).with_context(|| {
-        format!(
-            "не удалось переместить {} в {}",
-            path.display(),
-            backup.display()
-        )
-    })
 }
 
-fn rotated_path(path: &Path) -> PathBuf {
-    let mut name = path.as_os_str().to_os_string();
+fn seek_complete_tail(file: &mut File) -> Result<()> {
+    if file.metadata()?.len() != 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            bail!("The existing journal has an incomplete last record; preserve it for recovery");
+        }
+    }
+    file.seek(SeekFrom::End(0))?;
+    Ok(())
+}
+
+fn rotated_name(name: &OsStr) -> OsString {
+    let mut name = name.to_os_string();
     name.push(".1");
-    PathBuf::from(name)
+    name
+}
+
+#[cfg(test)]
+fn rotated_path(path: &Path) -> PathBuf {
+    path.with_file_name(rotated_name(path.file_name().unwrap()))
 }
 
 fn timestamp() -> String {
@@ -195,6 +272,63 @@ fn timestamp() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn rejects_hardlinked_journal_without_appending_to_other_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("unrelated.jsonl");
+        let path = dir.path().join("operations.jsonl");
+        fs::write(&other, b"preserve\n").unwrap();
+        fs::hard_link(&other, &path).unwrap();
+        assert!(Journal::open_at(path.clone()).is_err());
+        assert_eq!(fs::read(&other).unwrap(), b"preserve\n");
+    }
+
+    #[test]
+    fn redirected_parent_cannot_create_a_journal_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let link = dir.path().join("redirect");
+        path_guard::tests::create_test_junction(&link, other.path());
+        assert!(Journal::open_at(link.join("operations.jsonl")).is_err());
+        assert!(fs::read_dir(other.path()).unwrap().next().is_none());
+        fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn partial_tail_is_preserved_instead_of_appending_or_rotating() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.jsonl");
+        let raw = br#"{"event":"unfinished"#;
+        fs::write(&path, raw).unwrap();
+        assert!(Journal::open_at_with_limit(path.clone(), 4).is_err());
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert!(!rotated_path(&path).exists());
+    }
+
+    #[test]
+    fn failed_write_is_latched_after_all_handles_are_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("operations.jsonl");
+        let mut journal = Journal::open_at(path.clone()).unwrap();
+        let mut second = Journal::open_at(path.clone()).unwrap();
+        journal.record(json!({"event":"valid"})).unwrap();
+        let failure = journal
+            .writer
+            .lock()
+            .unwrap()
+            .perform(|_| Err(std::io::Error::other("fixture storage failure")));
+        assert!(failure.is_err());
+        assert!(second.record(json!({"event":"must not append"})).is_err());
+        assert!(second.flush().is_err());
+        drop(journal);
+        drop(second);
+        assert!(Journal::open_at(path.clone()).is_err());
+        let raw = fs::read_to_string(path).unwrap();
+        assert_eq!(raw.lines().count(), 1);
+        assert!(raw.contains("valid"));
+    }
 
     #[test]
     fn writes_json_lines() {
