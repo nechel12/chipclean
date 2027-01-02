@@ -1,6 +1,6 @@
 use crate::{
     close_guard::{CloseGuard, Inventory},
-    config::{self, Settings},
+    config::Settings,
     core::community_state::CommunityState,
     core::disk_analysis_state::DiskAnalysisState,
     core::privacy_state::PrivacyState,
@@ -288,7 +288,11 @@ impl eframe::App for ChipCleanApp {
         let allow_followup = !self.close.holding();
         // Drain an accepted schedule apply even while the close review is
         // holding the window. It may still need to publish verified settings.
+        let max_before = self.settings.max_cleanup;
         self.schedule.poll(&mut self.settings);
+        if self.settings.max_cleanup != max_before {
+            self.cleanup.set_max_cleanup(self.settings.max_cleanup);
+        }
         self.cleanup.poll();
         self.cleanup.poll_clean();
         self.registry.poll_scan();
@@ -377,7 +381,12 @@ impl eframe::App for ChipCleanApp {
                     .inner_margin(egui::Margin::symmetric(26, 22)),
             )
             .show(ui, |ui| match self.page {
-                Page::Cleanup => ui::cleanup::show(ui, &mut self.cleanup, &mut self.settings),
+                Page::Cleanup => ui::cleanup::show(
+                    ui,
+                    &mut self.cleanup,
+                    &mut self.settings,
+                    !self.schedule.is_applying() && self.schedule.settings_verified,
+                ),
                 Page::Registry => ui::registry::show(ui, &mut self.registry),
                 Page::RegistryEditor => ui::registry_editor::show(ui, &mut self.registry_editor),
                 Page::Snapshots => ui::snapshots::show(ui, &mut self.snapshots),
@@ -409,17 +418,29 @@ impl eframe::App for ChipCleanApp {
                 Page::Help => ui::help::show(ui),
             });
 
+        let attempted_max = self.settings.max_cleanup;
         let settings_saved = if self.settings != settings_before {
-            match config::save(&self.settings) {
+            match self
+                .schedule
+                .save_ui_edit(&mut self.settings, &settings_before)
+            {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!(%err, "failed to save settings");
-                    self.toast("Не удалось сохранить настройки");
+                    // The cleanup UI also changes its local max-mode choices;
+                    // a failed preference edit must not leave that unsaved mode.
+                    if self.settings.max_cleanup != attempted_max {
+                        self.cleanup.set_max_cleanup(self.settings.max_cleanup);
+                    }
+                    self.toast(i18n::tr(
+                        "Не удалось сохранить настройки; изменение не принято",
+                        "Could not save settings; the edit was not accepted",
+                    ));
                     false
                 }
             }
         } else {
-            true
+            self.schedule.settings_verified
         };
 
         // Синхронизация языка интерфейса.
@@ -431,7 +452,11 @@ impl eframe::App for ChipCleanApp {
         // synchronously confirms durable off-intent before starting its COM
         // worker, then confirms readback before restoring run permissions.
         if schedule_apply && settings_saved {
+            let max_before = self.settings.max_cleanup;
             self.schedule.apply(&mut self.settings);
+            if self.settings.max_cleanup != max_before {
+                self.cleanup.set_max_cleanup(self.settings.max_cleanup);
+            }
         }
 
         self.draw_toast(ui.ctx());

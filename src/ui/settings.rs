@@ -35,7 +35,8 @@ pub(crate) fn show(
                         .color(TEXT_MUTED),
                 );
                 ui.add_space(6.0);
-                ui.add(
+                ui.add_enabled(
+                    !schedule.is_applying() && schedule.settings_verified,
                     egui::Slider::new(&mut settings.downloads_older_than_days, 1..=365)
                         .suffix(tr(" дн.", " d")),
                 );
@@ -63,12 +64,14 @@ pub(crate) fn show(
         );
 
         card(&mut columns[0], i18n::t("language"), |ui| {
+            ui.add_enabled_ui(!schedule.is_applying() && schedule.settings_verified, |ui| {
             egui::ComboBox::from_id_salt("lang-select")
                 .selected_text(i18n::Lang::from_code(&settings.lang).label())
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut settings.lang, "ru".to_owned(), "Русский");
                     ui.selectable_value(&mut settings.lang, "en".to_owned(), "English");
                 });
+            });
             ui.add_space(6.0);
             ui.label(
                 RichText::new(i18n::t("beta_note"))
@@ -297,7 +300,7 @@ fn schedule_panel(
                     .color(WARNING),
                 );
             }
-            ui.add_enabled_ui(!schedule.is_busy() && elevated, |ui| {
+            ui.add_enabled_ui(!schedule.is_busy() && elevated && schedule.settings_verified, |ui| {
             ui.label(tr("Черновик расписания", "Schedule draft"));
             ui.checkbox(&mut schedule.draft.daily, tr("Включить ежедневную очистку", "Enable daily cleanup"));
             ui.add_space(6.0);

@@ -78,18 +78,18 @@ struct Applied {
     failures: Vec<String>,
 }
 
-fn perform_with_off_permission(
+fn verify_off_permission(
+    expected_off: &Settings,
     read: impl FnOnce() -> Result<Settings>,
-    change: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let saved = read()?;
-    if saved.background_cleanup_enabled || saved.startup_check_enabled {
-        anyhow::bail!("Unattended cleanup permission is not confirmed off");
+    if saved != *expected_off || saved.background_cleanup_enabled || saved.startup_check_enabled {
+        anyhow::bail!("Accepted unattended-cleanup stop or settings snapshot changed");
     }
-    change()
+    Ok(())
 }
 
-fn checked_task_change(change: impl FnOnce() -> Result<()>) -> Result<()> {
+fn checked_task_guard(expected_off: &Settings) -> Result<()> {
     crate::win::unelevated::verify_current_interactive_actor()?;
     if !crate::win::elevation::is_elevated() {
         anyhow::bail!(
@@ -100,21 +100,24 @@ fn checked_task_change(change: impl FnOnce() -> Result<()>) -> Result<()> {
             )
         );
     }
-    // The UI's successful write may have become stale during the first
-    // scheduler operation. Check the real saved policy before EACH change.
-    perform_with_off_permission(config::load_checked, change)
+    // A missing file is not a real saved stop. This guard runs at the actual
+    // external mutation, including after deletion and before registering anew.
+    verify_off_permission(expected_off, config::load_existing_checked)
 }
 
-fn apply_tasks(draft: Draft) -> Applied {
+fn apply_tasks(draft: Draft, expected_off: &Settings) -> Applied {
     let mut failures = Vec::new();
+    let guard = || checked_task_guard(expected_off);
     for (name, result) in [
         (
             schedule::TASK_NAME,
-            checked_task_change(|| schedule::apply_enabled(draft.daily, draft.hour, draft.minute)),
+            guard().and_then(|_| {
+                schedule::apply_enabled(draft.daily, draft.hour, draft.minute, &guard)
+            }),
         ),
         (
             schedule::TASK_STARTUP_NAME,
-            checked_task_change(|| schedule::apply_startup_check_enabled(draft.logon)),
+            guard().and_then(|_| schedule::apply_startup_check_enabled(draft.logon, &guard)),
         ),
     ] {
         if let Err(err) = result {
@@ -130,6 +133,48 @@ fn apply_tasks(draft: Draft) -> Applied {
 fn save_verified_settings(before: &Settings, after: &Settings) -> Result<()> {
     crate::win::unelevated::verify_current_interactive_actor()?;
     config::save_if_current(before, after)
+}
+
+fn save_verified_existing_settings(before: &Settings, after: &Settings) -> Result<()> {
+    crate::win::unelevated::verify_current_interactive_actor()?;
+    config::save_existing_if_current(before, after)
+}
+
+fn read_verified_existing_settings() -> Result<Settings> {
+    crate::win::unelevated::verify_current_interactive_actor()?;
+    config::load_existing_checked()
+}
+
+// Never treat an unsaved UI edit as the next confirmed snapshot. In
+// particular, language edits must not restore stale unattended permissions.
+fn persist_ui_edit(
+    settings: &mut Settings,
+    before: &Settings,
+    applying: bool,
+    verified: &mut bool,
+    save: impl FnOnce(&Settings, &Settings) -> Result<()>,
+    read: impl FnOnce() -> Result<Settings>,
+) -> Result<()> {
+    if applying || !*verified {
+        *settings = before.clone();
+        anyhow::bail!(
+            "Settings cannot be changed while an accepted schedule is applying or the saved state is unknown"
+        );
+    }
+    if let Err(err) = save(before, settings) {
+        *settings = before.clone();
+        match read() {
+            Ok(actual) => {
+                *settings = actual;
+                *verified = true;
+            }
+            Err(_) => *verified = false,
+        }
+        // Even a successful recovery does not approve the attempted edit or
+        // a schedule Apply submitted in the same frame.
+        return Err(err);
+    }
+    Ok(())
 }
 
 // Durable off-intent is a precondition to touching the scheduler. A failure
@@ -148,6 +193,7 @@ fn disable_before_apply(
 
 fn confirm_applied(
     settings: &mut Settings,
+    expected_off: &Settings,
     desired: Draft,
     applied: &Applied,
     save: impl FnOnce(&Settings, &Settings) -> Result<()>,
@@ -156,7 +202,7 @@ fn confirm_applied(
         anyhow::bail!("Task registration was not confirmed");
     }
     let off = Draft::from_settings(settings);
-    if off.daily || off.logon {
+    if off.daily || off.logon || *settings != *expected_off {
         anyhow::bail!("Unattended cleanup settings changed during scheduling");
     }
     let mut next = settings.clone();
@@ -168,7 +214,11 @@ fn confirm_applied(
 
 enum Event {
     Read(Observation),
-    Applied { desired: Draft, result: Applied },
+    Applied {
+        desired: Draft,
+        expected_off: Settings,
+        result: Applied,
+    },
 }
 
 pub(crate) struct ScheduleState {
@@ -217,8 +267,7 @@ impl ScheduleState {
         }));
     }
     fn recover_saved_settings(&mut self, settings: &mut Settings) {
-        let actual = crate::win::unelevated::verify_current_interactive_actor()
-            .and_then(|_| config::load_checked());
+        let actual = read_verified_existing_settings();
         match actual {
             Ok(actual) => {
                 if settings.lang != actual.lang {
@@ -231,8 +280,23 @@ impl ScheduleState {
         }
     }
 
+    pub(crate) fn save_ui_edit(
+        &mut self,
+        settings: &mut Settings,
+        before: &Settings,
+    ) -> Result<()> {
+        persist_ui_edit(
+            settings,
+            before,
+            self.applying,
+            &mut self.settings_verified,
+            save_verified_settings,
+            read_verified_existing_settings,
+        )
+    }
+
     pub(crate) fn apply(&mut self, settings: &mut Settings) {
-        if self.is_busy() {
+        if self.is_busy() || !self.settings_verified {
             return;
         }
         let desired = self.draft;
@@ -270,9 +334,14 @@ impl ScheduleState {
         self.checked = true;
         self.message = None;
         self.observation = None;
+        let expected_off = settings.clone();
         self.job = Some(Job::spawn("chipclean-schedule-apply", move |_, tx| {
-            let result = apply_tasks(desired);
-            let _ = tx.send(Event::Applied { desired, result });
+            let result = apply_tasks(desired, &expected_off);
+            let _ = tx.send(Event::Applied {
+                desired,
+                expected_off,
+                result,
+            });
         }));
     }
 
@@ -285,8 +354,18 @@ impl ScheduleState {
         for event in events {
             match event {
                 Event::Read(observation) => self.observation = Some(observation),
-                Event::Applied { desired, result } => {
-                    match confirm_applied(settings, desired, &result, save_verified_settings) {
+                Event::Applied {
+                    desired,
+                    expected_off,
+                    result,
+                } => {
+                    match confirm_applied(
+                        settings,
+                        &expected_off,
+                        desired,
+                        &result,
+                        save_verified_existing_settings,
+                    ) {
                         Ok(()) => {
                             self.message = Some(
                                 tr(
@@ -375,30 +454,105 @@ mod tests {
 
     #[test]
     fn worker_refuses_task_changes_if_durable_off_permission_is_missing_or_stale() {
-        let calls = Cell::new(0);
-        let change = || {
-            calls.set(calls.get() + 1);
-            Ok(())
-        };
+        let expected = Settings::default();
         for saved in [
             Settings {
                 background_cleanup_enabled: true,
-                ..Default::default()
+                ..expected.clone()
             },
             Settings {
                 startup_check_enabled: true,
-                ..Default::default()
+                ..expected.clone()
+            },
+            Settings {
+                downloads_older_than_days: 85,
+                ..expected.clone()
             },
         ] {
-            assert!(perform_with_off_permission(|| Ok(saved), change).is_err());
+            assert!(verify_off_permission(&expected, || Ok(saved)).is_err());
         }
         assert!(
-            perform_with_off_permission(|| anyhow::bail!("fixture: unreadable settings"), change)
+            verify_off_permission(&expected, || anyhow::bail!("fixture: missing settings"))
                 .is_err()
         );
-        assert_eq!(calls.get(), 0);
-        assert!(perform_with_off_permission(|| Ok(Settings::default()), change).is_ok());
-        assert_eq!(calls.get(), 1);
+        assert!(verify_off_permission(&expected, || Ok(expected.clone())).is_ok());
+    }
+
+    #[test]
+    fn failed_ui_edit_recovers_confirmed_state_but_never_approves_same_frame_apply() {
+        let before = Settings {
+            background_cleanup_enabled: true,
+            ..Default::default()
+        };
+        let mut attempted = Settings {
+            lang: "en".into(),
+            ..before.clone()
+        };
+        let external = Settings {
+            background_cleanup_enabled: false,
+            ..before.clone()
+        };
+        let mut verified = true;
+        let result = persist_ui_edit(
+            &mut attempted,
+            &before,
+            false,
+            &mut verified,
+            |old, new| {
+                assert_eq!(old, &before);
+                assert_eq!(new.lang, "en");
+                anyhow::bail!("stale")
+            },
+            || Ok(external.clone()),
+        );
+        assert!(result.is_err() && verified);
+        assert_eq!(attempted, external);
+        let mut unconfirmed = Settings {
+            lang: "en".into(),
+            ..external.clone()
+        };
+        let result = persist_ui_edit(
+            &mut unconfirmed,
+            &external,
+            false,
+            &mut verified,
+            |_, _| anyhow::bail!("write failed"),
+            || anyhow::bail!("read failed"),
+        );
+        assert!(result.is_err() && !verified);
+        assert_eq!(unconfirmed, external);
+        let result = persist_ui_edit(
+            &mut unconfirmed,
+            &external,
+            false,
+            &mut verified,
+            |_, _| panic!("unknown state must not save"),
+            || panic!("unknown state must not reload"),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn ordinary_ui_save_cannot_modify_accepted_off_snapshot_while_worker_is_running() {
+        let before = Settings::default();
+        let mut edited = Settings {
+            lang: "en".into(),
+            ..before.clone()
+        };
+        let mut verified = true;
+        assert!(
+            persist_ui_edit(
+                &mut edited,
+                &before,
+                true,
+                &mut verified,
+                |_, _| panic!("pending schedule worker must not be overwritten"),
+                || panic!("do not change accepted snapshot during apply")
+            )
+            .is_err()
+        );
+        assert_eq!(edited, before);
+        assert!(verified);
     }
     #[test]
     fn off_intent_must_be_saved_before_worker_and_never_appears_unsaved() {
@@ -467,9 +621,13 @@ mod tests {
                 failures: vec![],
             };
             assert!(
-                confirm_applied(&mut current, desired, &result, |_, _| panic!(
-                    "must not save"
-                ))
+                confirm_applied(
+                    &mut current,
+                    &Settings::default(),
+                    desired,
+                    &result,
+                    |_, _| panic!("must not save")
+                )
                 .is_err()
             );
         }
@@ -478,14 +636,51 @@ mod tests {
             failures: vec![],
         };
         assert!(
-            confirm_applied(&mut current, desired, &good, |_, _| anyhow::bail!(
-                "write failure"
-            ))
+            confirm_applied(
+                &mut current,
+                &Settings::default(),
+                desired,
+                &good,
+                |_, _| anyhow::bail!("write failure")
+            )
             .is_err()
         );
         assert!(!current.background_cleanup_enabled);
-        assert!(confirm_applied(&mut current, desired, &good, |_, _| Ok(())).is_ok());
+        assert!(
+            confirm_applied(
+                &mut current,
+                &Settings::default(),
+                desired,
+                &good,
+                |_, _| Ok(())
+            )
+            .is_ok()
+        );
         assert_eq!(Draft::from_settings(&current), desired);
+    }
+
+    #[test]
+    fn externally_changed_confirmed_snapshot_cannot_enable_even_with_matching_tasks() {
+        let mut changed = Settings {
+            lang: "en".into(),
+            ..Default::default()
+        };
+        let expected_off = Settings::default();
+        let result = Applied {
+            observation: valid_observation(),
+            failures: vec![],
+        };
+        assert!(
+            confirm_applied(
+                &mut changed,
+                &expected_off,
+                requested(),
+                &result,
+                |_, _| panic!("stale accepted intent")
+            )
+            .is_err()
+        );
+        assert!(!changed.background_cleanup_enabled);
     }
 
     #[test]
@@ -497,6 +692,7 @@ mod tests {
         assert!(
             confirm_applied(
                 &mut Settings::default(),
+                &Settings::default(),
                 requested(),
                 &result,
                 |_, _| panic!("must not save")

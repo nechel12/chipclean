@@ -112,10 +112,11 @@ impl TaskStatus {
     }
 }
 
-fn local_hour_minute(boundary: &str) -> Option<(u32, u32)> {
+fn local_hour_minute(boundary: &str, today: chrono::NaiveDate) -> Option<(u32, u32)> {
     use chrono::Timelike;
     let parsed = chrono::NaiveDateTime::parse_from_str(boundary, "%Y-%m-%dT%H:%M:%S").ok()?;
-    if parsed.second() != 0
+    if parsed.date() > today
+        || parsed.second() != 0
         || parsed.nanosecond() != 0
         || boundary != parsed.format("%Y-%m-%dT%H:%M:%S").to_string()
     {
@@ -244,7 +245,10 @@ fn validate_task(task: &IRegisteredTask, name: &str) -> Result<TaskStatus> {
             daily.RandomDelay(&mut delay)?;
         }
         daily_interval = Some(days);
-        daily_time = Some(local_hour_minute(&start.to_string()).context("Unsupported daily time")?);
+        daily_time = Some(
+            local_hour_minute(&start.to_string(), chrono::Local::now().date_naive())
+                .context("Unsupported daily time")?,
+        );
         if !no_delay(&delay) {
             bail!("Unsupported daily delay");
         }
@@ -337,7 +341,7 @@ pub(crate) fn task_status(name: &str) -> Result<Option<TaskStatus>> {
 }
 
 /// Создаёт или обновляет ежедневную задачу очистки.
-pub fn register(hour: u32, minute: u32) -> Result<()> {
+fn register(hour: u32, minute: u32, guard: &impl Fn() -> Result<()>) -> Result<()> {
     let _com = ComGuard::new()?;
     let service = connect()?;
     let folder = root_folder(&service)?;
@@ -361,11 +365,11 @@ pub fn register(hour: u32, minute: u32) -> Result<()> {
     set_action(&definition, DAILY_ARG)?;
     set_principal(&definition)?;
 
-    register_definition(&folder, TASK_NAME, &definition, Some((hour, minute)))
+    register_definition(&folder, TASK_NAME, &definition, Some((hour, minute)), guard)
 }
 
 /// Регистрирует задачу проверки при входе в систему.
-pub fn register_startup_check() -> Result<()> {
+fn register_startup_check(guard: &impl Fn() -> Result<()>) -> Result<()> {
     let _com = ComGuard::new()?;
     let service = connect()?;
     let folder = root_folder(&service)?;
@@ -384,7 +388,7 @@ pub fn register_startup_check() -> Result<()> {
     set_action(&definition, LOGON_ARG)?;
     set_principal(&definition)?;
 
-    register_definition(&folder, TASK_STARTUP_NAME, &definition, None)
+    register_definition(&folder, TASK_STARTUP_NAME, &definition, None, guard)
 }
 
 fn new_definition(service: &ITaskService) -> Result<ITaskDefinition> {
@@ -422,28 +426,52 @@ fn set_principal(definition: &ITaskDefinition) -> Result<()> {
     Ok(())
 }
 
+fn checked_mutation<T>(
+    guard: &impl Fn() -> Result<()>,
+    mutation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    guard()?;
+    mutation()
+}
+
+fn replace_registration<T>(
+    delete: impl FnOnce() -> Result<()>,
+    guard: &impl Fn() -> Result<()>,
+    create: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    delete()?;
+    checked_mutation(guard, create)
+}
+
 fn register_definition(
     folder: &ITaskFolder,
     name: &str,
     definition: &ITaskDefinition,
     expected_time: Option<(u32, u32)>,
+    guard: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     // Creation (not upsert) prevents replacing a conflicting registration
-    // appearing after the check.
-    delete_owned_task(folder, name)?;
+    // appearing after the check. The guard is checked again after the old
+    // registration's deletion and just before the second external mutation.
     let empty = VARIANT::default();
-    let registered = unsafe {
-        folder.RegisterTaskDefinition(
-            &BSTR::from(name),
-            definition,
-            TASK_CREATE.0,
-            &empty,
-            &empty,
-            TASK_LOGON_INTERACTIVE_TOKEN,
-            &empty,
-        )
-    }
-    .with_context(|| format!("не удалось зарегистрировать задачу {name}"))?;
+    let registered = replace_registration(
+        || delete_owned_task(folder, name, guard),
+        guard,
+        || {
+            unsafe {
+                folder.RegisterTaskDefinition(
+                    &BSTR::from(name),
+                    definition,
+                    TASK_CREATE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &empty,
+                )
+            }
+            .with_context(|| format!("не удалось зарегистрировать задачу {name}"))
+        },
+    )?;
     let status = validate_task(&registered, name)?;
     let fresh = find_task(folder, name)?.context("Registered task missing on readback")?;
     if !status.expected(expected_time) || !validate_task(&fresh, name)?.expected(expected_time) {
@@ -453,32 +481,40 @@ fn register_definition(
 }
 
 /// Удаляет задачу очистки.
-pub fn unregister() -> Result<()> {
-    delete_task(TASK_NAME)
+fn unregister(guard: &impl Fn() -> Result<()>) -> Result<()> {
+    delete_task(TASK_NAME, guard)
 }
 
 /// Удаляет задачу проверки при входе.
-pub fn unregister_startup_check() -> Result<()> {
-    delete_task(TASK_STARTUP_NAME)
+fn unregister_startup_check(guard: &impl Fn() -> Result<()>) -> Result<()> {
+    delete_task(TASK_STARTUP_NAME, guard)
 }
 
-fn delete_task(name: &str) -> Result<()> {
+fn delete_task(name: &str, guard: &impl Fn() -> Result<()>) -> Result<()> {
     let _com = ComGuard::new()?;
     let service = connect()?;
     let folder = root_folder(&service)?;
-    delete_owned_task(&folder, name)
+    delete_owned_task(&folder, name, guard)
 }
 
-fn delete_owned_task(folder: &ITaskFolder, name: &str) -> Result<()> {
+fn delete_owned_task(
+    folder: &ITaskFolder,
+    name: &str,
+    guard: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let Some(task) = find_task(folder, name)? else {
         return Ok(());
     };
     validate_task(&task, name)?;
-    match unsafe { folder.DeleteTask(&BSTR::from(name), 0) } {
-        Ok(()) => {}
-        Err(err) if task_missing(err.code().0) => {}
-        Err(err) => return Err(err).with_context(|| format!("не удалось удалить задачу {name}")),
-    }
+    // A definition read or owner check may block; revalidate actual
+    // accepted policy and actor immediately before the external deletion.
+    checked_mutation(guard, || {
+        match unsafe { folder.DeleteTask(&BSTR::from(name), 0) } {
+            Ok(()) => Ok(()),
+            Err(err) if task_missing(err.code().0) => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("не удалось удалить задачу {name}")),
+        }
+    })?;
     if find_task(folder, name)?.is_some() {
         bail!("Задача {name} всё ещё зарегистрирована; отключение не подтверждено.");
     }
@@ -486,20 +522,28 @@ fn delete_owned_task(folder: &ITaskFolder, name: &str) -> Result<()> {
 }
 
 /// Синхронизирует задачу очистки с настройками.
-pub fn apply_enabled(enabled: bool, hour: u32, minute: u32) -> Result<()> {
+pub(crate) fn apply_enabled(
+    enabled: bool,
+    hour: u32,
+    minute: u32,
+    guard: &impl Fn() -> Result<()>,
+) -> Result<()> {
     if enabled {
-        register(hour, minute)
+        register(hour, minute, guard)
     } else {
-        unregister()
+        unregister(guard)
     }
 }
 
 /// Синхронизирует задачу проверки при входе с настройками.
-pub fn apply_startup_check_enabled(enabled: bool) -> Result<()> {
+pub(crate) fn apply_startup_check_enabled(
+    enabled: bool,
+    guard: &impl Fn() -> Result<()>,
+) -> Result<()> {
     if enabled {
-        register_startup_check()
+        register_startup_check(guard)
     } else {
-        unregister_startup_check()
+        unregister_startup_check(guard)
     }
 }
 
@@ -579,17 +623,26 @@ mod tests {
 
     #[test]
     fn only_a_local_exact_daily_time_is_recognized() {
-        assert_eq!(local_hour_minute("2027-01-02T03:45:00"), Some((3, 45)));
+        let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        assert_eq!(
+            local_hour_minute("2027-01-02T03:45:00", today),
+            Some((3, 45))
+        );
         for unexpected in [
             "",
+            "2027-01-03T03:45:00",
             "2027-01-02T03:45:05",
             "2027-01-02T03:45:00Z",
             "2027-01-02T03:45:00+03:00",
             "2027-01-02T24:45:00",
             "2027-02-31T03:45:00",
         ] {
-            assert!(local_hour_minute(unexpected).is_none());
+            assert!(local_hour_minute(unexpected, today).is_none());
         }
+        assert_eq!(
+            local_hour_minute("2026-12-01T03:45:00", today),
+            Some((3, 45))
+        );
         let status = TaskStatus {
             enabled: true,
             legacy: false,
@@ -611,6 +664,41 @@ mod tests {
             }
             .expected(Some((3, 45)))
         );
+    }
+    #[test]
+    fn policy_changed_after_delete_prevents_actual_replacement_creation() {
+        use std::cell::Cell;
+        let off = Cell::new(true);
+        let deletes = Cell::new(0);
+        let creates = Cell::new(0);
+        let guard = || {
+            if off.get() {
+                Ok(())
+            } else {
+                anyhow::bail!("fixture: policy changed")
+            }
+        };
+        let delete = || {
+            checked_mutation(&guard, || {
+                deletes.set(deletes.get() + 1);
+                off.set(false);
+                Ok(())
+            })
+        };
+        let create = || {
+            creates.set(creates.get() + 1);
+            Ok(())
+        };
+        assert!(replace_registration(delete, &guard, create).is_err());
+        assert_eq!((deletes.get(), creates.get()), (1, 0));
+        assert!(
+            checked_mutation(&guard, || {
+                deletes.set(2);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(deletes.get(), 1);
     }
     #[test]
     fn task_names_are_stable() {

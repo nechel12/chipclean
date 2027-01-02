@@ -316,6 +316,20 @@ fn read_settings_or_default(path: &Path) -> Result<Settings> {
     Ok(SettingsSnapshot::read(path)?.settings)
 }
 
+/// Missing first-run settings are valid at startup, but they are NOT proof
+/// that a requested permission stop was actually published and retained.
+pub(crate) fn load_existing_checked() -> Result<Settings> {
+    read_existing_settings(&settings_path())
+}
+
+fn read_existing_settings(path: &Path) -> Result<Settings> {
+    let snapshot = SettingsSnapshot::read(path)?;
+    if snapshot.stamp.is_none() {
+        bail!("Expected saved settings file is missing");
+    }
+    Ok(snapshot.settings)
+}
+
 // Keep the authorized directory alive across parse and publish. The file pin
 // excludes external writers while we decode and take the version of those bytes.
 struct SettingsSnapshot<'a> {
@@ -368,27 +382,42 @@ impl<'a> SettingsSnapshot<'a> {
     }
 }
 
-pub fn save(settings: &Settings) -> Result<()> {
-    let _guard = verified_config_dir(true)?.context("settings directory missing")?;
-    let path = settings_path();
-    save_settings_at(&path, settings)
-}
-
-// Compare the authorized settings snapshot before changing unattended
-// operation permissions. Refuse an external edit instead of overwriting it.
+// Compare the authorized settings snapshot instead of overwriting externally
+// edited preferences with a stale UI snapshot.
 pub(crate) fn save_if_current(before: &Settings, after: &Settings) -> Result<()> {
     let _guard = verified_config_dir(true)?.context("settings directory missing")?;
     save_if_current_at(&settings_path(), before, after)
 }
 
+pub(crate) fn save_existing_if_current(before: &Settings, after: &Settings) -> Result<()> {
+    let _guard = verified_config_dir(true)?.context("settings directory missing")?;
+    save_existing_if_current_at(&settings_path(), before, after)
+}
+
 fn save_if_current_at(path: &Path, before: &Settings, after: &Settings) -> Result<()> {
-    let snapshot = SettingsSnapshot::read(path)?;
+    replace_if_current(SettingsSnapshot::read(path)?, before, after, false)
+}
+
+fn save_existing_if_current_at(path: &Path, before: &Settings, after: &Settings) -> Result<()> {
+    replace_if_current(SettingsSnapshot::read(path)?, before, after, true)
+}
+
+fn replace_if_current(
+    snapshot: SettingsSnapshot<'_>,
+    before: &Settings,
+    after: &Settings,
+    existing_required: bool,
+) -> Result<()> {
+    if existing_required && snapshot.stamp.is_none() {
+        bail!("Expected saved settings file is missing");
+    }
     if snapshot.settings != *before {
         bail!("Settings changed since review; reopen ChipClean");
     }
     snapshot.replace(after)
 }
 
+#[cfg(test)]
 fn save_settings_at(path: &Path, settings: &Settings) -> Result<()> {
     SettingsSnapshot::read(path)?.replace(settings)
 }
@@ -401,6 +430,46 @@ pub fn open_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_ui_save_cannot_restore_an_externally_disabled_schedule() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("settings.json");
+        let before = Settings {
+            background_cleanup_enabled: true,
+            ..Default::default()
+        };
+        save_settings_at(&path, &before).unwrap();
+        let external = Settings {
+            background_cleanup_enabled: false,
+            ..before.clone()
+        };
+        save_settings_at(&path, &external).unwrap();
+        let language_change = Settings {
+            lang: "en".into(),
+            ..before.clone()
+        };
+        assert!(save_if_current_at(&path, &before, &language_change).is_err());
+        assert_eq!(read_existing_settings(&path).unwrap(), external);
+    }
+
+    #[test]
+    fn missing_file_is_not_proof_of_durable_off_or_authority_to_reenable() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("settings.json");
+        let off = Settings::default();
+        save_if_current_at(&path, &off, &off).unwrap();
+        assert_eq!(read_existing_settings(&path).unwrap(), off);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(read_settings_or_default(&path).unwrap(), off);
+        assert!(read_existing_settings(&path).is_err());
+        let enabled = Settings {
+            background_cleanup_enabled: true,
+            ..off.clone()
+        };
+        assert!(save_existing_if_current_at(&path, &off, &enabled).is_err());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn schedule_setting_write_requires_the_reviewed_settings_snapshot() {
