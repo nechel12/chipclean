@@ -368,6 +368,7 @@ impl eframe::App for ChipCleanApp {
             self.close.show(ui, &inventory);
             if !self.close.holding() {
                 self.registry_editor.resume_after_close();
+                ui.ctx().request_repaint();
             }
             return;
         }

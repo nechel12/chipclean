@@ -10,8 +10,8 @@ use crate::{
     core::{
         job::{self, Job},
         registry_editor::{
-            self, EditorHive, KeyStats, REG_DWORD, REG_SZ, RegValueRow, ReplaceHit, ReplaceReport,
-            SearchHit, join_path, split_parent,
+            self, EditorHive, KeyStats, REG_DWORD, REG_SZ, ReadOutcome, RegValueRow, ReplaceHit,
+            ReplaceReport, SearchHit, join_path, split_parent,
         },
         registry_import::{self, ImportPreview, ImportReport},
         registry_monitor::{MonitorEvent, RegistryMonitor},
@@ -27,12 +27,12 @@ enum SearchEvent {
     Finished {
         hive: EditorHive,
         query: String,
-        result: Result<(Vec<SearchHit>, bool), String>,
+        result: Result<ReadOutcome<SearchHit>, String>,
     },
 }
 
 enum ReplaceEvent {
-    Found(Result<(Vec<ReplaceHit>, bool), String>),
+    Found(Result<ReadOutcome<ReplaceHit>, String>),
     Replaced(Result<ReplaceReport, String>),
 }
 
@@ -351,6 +351,8 @@ impl EditorState {
         }
 
         self.abort_search();
+        self.search_hits.clear();
+        self.search_open = false;
         self.search_truncated = false;
         let hive = self.hive;
         self.message = Some(Message {
@@ -534,8 +536,17 @@ impl EditorState {
                     if hive != self.hive || query != self.search_query.trim() {
                         continue;
                     }
+                    // A close request may arrive after the worker queued a
+                    // result, but before we consume it. Discard that result too.
+                    let result = if self.search_job.as_ref().is_some_and(Job::cancel_requested)
+                        && result.is_ok()
+                    {
+                        Ok(ReadOutcome::Cancelled)
+                    } else {
+                        result
+                    };
                     match result {
-                        Ok((hits, truncated)) => {
+                        Ok(ReadOutcome::Complete { hits, truncated }) => {
                             self.search_open = true;
                             self.search_truncated = truncated;
                             self.message = Some(Message {
@@ -553,7 +564,22 @@ impl EditorState {
                             });
                             self.search_hits = hits;
                         }
+                        Ok(ReadOutcome::Cancelled) => {
+                            self.search_hits.clear();
+                            self.search_truncated = false;
+                            self.search_open = false;
+                            self.message = Some(Message {
+                                text: crate::i18n::tr(
+                                    "Поиск отменён. Неполные результаты отброшены.",
+                                    "Search cancelled. Partial results were discarded.",
+                                )
+                                .to_owned(),
+                                is_error: true,
+                            });
+                        }
                         Err(err) => {
+                            self.search_hits.clear();
+                            self.search_truncated = false;
                             self.search_open = false;
                             self.set_error(err);
                         }
@@ -569,6 +595,8 @@ impl EditorState {
             job.finish();
         }
         if !finished {
+            self.search_hits.clear();
+            self.search_truncated = false;
             self.search_open = false;
             self.set_error("Поиск прерван: поток завершился неожиданно.".to_owned());
         }
@@ -716,33 +744,53 @@ impl EditorState {
         for event in events {
             finished = true;
             match event {
-                ReplaceEvent::Found(result) => match result {
-                    Ok((hits, truncated)) => {
-                        self.replace_truncated = truncated;
-                        self.replace_message = Some(Message {
-                            text: if hits.is_empty() {
-                                "Совпадений не найдено.".to_owned()
-                            } else if truncated {
-                                format!(
-                                    "Найдено значений: {} (список неполный: достигнут лимит)",
-                                    hits.len()
+                ReplaceEvent::Found(result) => {
+                    let result = if self.replace_job.as_ref().is_some_and(Job::cancel_requested)
+                        && result.is_ok()
+                    {
+                        Ok(ReadOutcome::Cancelled)
+                    } else {
+                        result
+                    };
+                    match result {
+                        Ok(ReadOutcome::Complete { hits, truncated }) => {
+                            self.replace_ack = false;
+                            self.replace_truncated = truncated;
+                            self.replace_message = Some(Message {
+                                text: if hits.is_empty() {
+                                    "Совпадений не найдено.".to_owned()
+                                } else if truncated {
+                                    format!(
+                                        "Найдено значений: {} (список неполный: достигнут лимит)",
+                                        hits.len()
+                                    )
+                                } else {
+                                    format!("Найдено значений: {}", hits.len())
+                                },
+                                is_error: false,
+                            });
+                            self.replace_hits = Some(hits);
+                        }
+                        Ok(ReadOutcome::Cancelled) => {
+                            self.clear_replace_results();
+                            self.replace_message = Some(Message {
+                                text: crate::i18n::tr(
+                                    "Поиск для замены отменён. Неполные результаты отброшены.",
+                                    "Replacement search cancelled. Partial results were discarded.",
                                 )
-                            } else {
-                                format!("Найдено значений: {}", hits.len())
-                            },
-                            is_error: false,
-                        });
-                        self.replace_hits = Some(hits);
+                                .to_owned(),
+                                is_error: true,
+                            });
+                        }
+                        Err(err) => {
+                            self.clear_replace_results();
+                            self.replace_message = Some(Message {
+                                text: err,
+                                is_error: true,
+                            });
+                        }
                     }
-                    Err(err) => {
-                        self.replace_hits = None;
-                        self.replace_truncated = false;
-                        self.replace_message = Some(Message {
-                            text: err,
-                            is_error: true,
-                        });
-                    }
-                },
+                }
                 ReplaceEvent::Replaced(result) => {
                     self.replace_applying = false;
                     match result {
@@ -778,6 +826,7 @@ impl EditorState {
         }
         self.replace_applying = false;
         if !finished {
+            self.clear_replace_results();
             self.replace_message = Some(Message {
                 text: "Операция прервана: поток завершился неожиданно.".to_owned(),
                 is_error: true,
@@ -1505,6 +1554,87 @@ mod tests {
         state.replace_with_used = Some("b".to_owned());
         state.replace_scope_used = Some((EditorHive::Hkcu, state.selected.clone()));
         state
+    }
+
+    /// Inject worker results rather than opening a registry key. Never call the
+    /// real replacement writer; success requires no plan to have survived.
+    #[test]
+    fn close_cancellation_discards_editor_previews_even_if_results_were_queued() {
+        use std::{sync::mpsc::channel, time::Duration};
+        for (replacement, searched, request_cancel) in [
+            (ReadOutcome::Cancelled, ReadOutcome::Cancelled, false),
+            (
+                ReadOutcome::Complete {
+                    hits: vec![sample_hit()],
+                    truncated: false,
+                },
+                ReadOutcome::Complete {
+                    hits: vec![],
+                    truncated: false,
+                },
+                true,
+            ),
+        ] {
+            let mut state = armed_state();
+            state.replace_ack = true;
+            state.search_query = "query".into();
+            state.search_open = true;
+            let sample = SearchHit {
+                path: "fixture".into(),
+                value_name: None,
+                detail: "fixture".into(),
+            };
+            state.search_hits.push(sample);
+            let (done_r, ready_r) = channel();
+            state.replace_job = Some(Job::spawn("inert-replace-preview", move |_, tx| {
+                tx.send(ReplaceEvent::Found(Ok(replacement))).unwrap();
+                done_r.send(()).unwrap();
+            }));
+            let hive = state.hive;
+            let (done_s, ready_s) = channel();
+            state.search_job = Some(Job::spawn("inert-search-preview", move |_, tx| {
+                tx.send(SearchEvent::Finished {
+                    hive,
+                    query: "query".into(),
+                    result: Ok(searched),
+                })
+                .unwrap();
+                done_s.send(()).unwrap();
+            }));
+            ready_r.recv_timeout(Duration::from_secs(5)).unwrap();
+            ready_s.recv_timeout(Duration::from_secs(5)).unwrap();
+            if request_cancel {
+                state.pause_for_close();
+            }
+            state.poll_replace();
+            state.poll_search();
+            state.resume_after_close();
+            assert!(!state.is_busy() && state.replace_hits.is_none() && !state.replace_ack);
+            assert!(
+                state.replace_find_used.is_none()
+                    && state.replace_with_used.is_none()
+                    && state.replace_scope_used.is_none()
+            );
+            assert!(
+                !state.replace_truncated
+                    && !state.search_open
+                    && state.search_hits.is_empty()
+                    && !state.search_truncated
+            );
+            let replace_message = state.replace_message.as_ref().unwrap();
+            let search_message = state.message.as_ref().unwrap();
+            // No global language mutation: parallel tests may independently set it.
+            assert!(
+                replace_message.is_error
+                    && (replace_message.text.contains("отменён")
+                        || replace_message.text.contains("cancelled"))
+            );
+            assert!(
+                search_message.is_error
+                    && (search_message.text.contains("отменён")
+                        || search_message.text.contains("cancelled"))
+            );
+        }
     }
 
     #[test]
