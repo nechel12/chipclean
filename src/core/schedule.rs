@@ -8,14 +8,15 @@
 //!
 //! Задачи выполняются без повышения прав, с отдельными аргументами для каждого триггера.
 
-use std::cell::Cell;
-
 use anyhow::{Context, Result, bail};
 use windows::{
     Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, VARIANT_BOOL},
     Win32::Security::OWNER_SECURITY_INFORMATION,
     Win32::System::{
-        Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+        Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        },
         TaskScheduler::{
             IDailyTrigger, IExecAction, ILogonTrigger, IRegisteredTask, ITaskDefinition,
             ITaskFolder, ITaskService, TASK_ACTION_EXEC, TASK_ACTION_TYPE, TASK_CREATE,
@@ -31,17 +32,19 @@ use windows::{
 pub const TASK_NAME: &str = "ChipClean Background Cleanup";
 pub const TASK_STARTUP_NAME: &str = "ChipClean Startup Check";
 
-thread_local! {
-    static COM_INIT: Cell<bool> = const { Cell::new(false) };
+// A worker owns one balanced initialization; an unavailable apartment
+// never becomes a successful task status.
+struct ComGuard;
+impl ComGuard {
+    fn new() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        Ok(Self)
+    }
 }
-
-fn init_com() {
-    COM_INIT.with(|initialized| {
-        if !initialized.get() {
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            initialized.set(true);
-        }
-    });
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
 }
 
 fn connect() -> Result<ITaskService> {
@@ -97,9 +100,36 @@ fn current_executable() -> Result<String> {
         .context("недопустимый путь к ChipClean")
 }
 
-struct TaskStatus {
-    enabled: bool,
-    legacy: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TaskStatus {
+    pub(crate) enabled: bool,
+    pub(crate) legacy: bool,
+    pub(crate) daily_time: Option<(u32, u32)>,
+}
+impl TaskStatus {
+    pub(crate) fn expected(&self, daily_time: Option<(u32, u32)>) -> bool {
+        self.enabled && !self.legacy && self.daily_time == daily_time
+    }
+}
+
+fn local_hour_minute(boundary: &str, today: chrono::NaiveDate) -> Option<(u32, u32)> {
+    use chrono::Timelike;
+    let parsed = chrono::NaiveDateTime::parse_from_str(boundary, "%Y-%m-%dT%H:%M:%S").ok()?;
+    if parsed.date() > today
+        || parsed.second() != 0
+        || parsed.nanosecond() != 0
+        || boundary != parsed.format("%Y-%m-%dT%H:%M:%S").to_string()
+    {
+        return None;
+    }
+    Some((parsed.hour(), parsed.minute()))
+}
+
+fn no_delay(value: &BSTR) -> bool {
+    matches!(
+        value.to_string().as_str(),
+        "" | "PT0S" | "PT0M" | "PT0H" | "PT0H0M0S" | "P0D" | "P0DT0H0M0S"
+    )
 }
 
 // Pure definition contract; authorization of the Windows principal and owner
@@ -190,15 +220,50 @@ fn validate_task(task: &IRegisteredTask, name: &str) -> Result<TaskStatus> {
         trigger.Enabled(&mut trigger_enabled)?;
     }
     let mut daily_interval = None;
+    let mut daily_time = None;
     let mut logon_user = BSTR::new();
+    let mut end_boundary = BSTR::new();
+    let repetition = unsafe { trigger.Repetition()? };
+    let mut repeat_interval = BSTR::new();
+    let mut repeat_duration = BSTR::new();
+    unsafe {
+        trigger.EndBoundary(&mut end_boundary)?;
+        repetition.Interval(&mut repeat_interval)?;
+        repetition.Duration(&mut repeat_duration)?;
+    }
+    if !end_boundary.is_empty() || !no_delay(&repeat_interval) || !no_delay(&repeat_duration) {
+        bail!("Задача {name}: ограничение или повторение триггера не подтверждено");
+    }
     if trigger_type == TASK_TRIGGER_DAILY {
         let daily = trigger.cast::<IDailyTrigger>()?;
         let mut days = 0;
-        unsafe { daily.DaysInterval(&mut days)? };
+        let mut start = BSTR::new();
+        let mut delay = BSTR::new();
+        unsafe {
+            daily.DaysInterval(&mut days)?;
+            trigger.StartBoundary(&mut start)?;
+            daily.RandomDelay(&mut delay)?;
+        }
         daily_interval = Some(days);
+        daily_time = Some(
+            local_hour_minute(&start.to_string(), chrono::Local::now().date_naive())
+                .context("Unsupported daily time")?,
+        );
+        if !no_delay(&delay) {
+            bail!("Unsupported daily delay");
+        }
     } else if trigger_type == TASK_TRIGGER_LOGON {
         let logon = trigger.cast::<ILogonTrigger>()?;
-        unsafe { logon.UserId(&mut logon_user)? };
+        let mut start = BSTR::new();
+        let mut delay = BSTR::new();
+        unsafe {
+            logon.UserId(&mut logon_user)?;
+            logon.Delay(&mut delay)?;
+            trigger.StartBoundary(&mut start)?;
+        }
+        if !start.is_empty() || !no_delay(&delay) {
+            bail!("Unsupported logon start boundary or delay");
+        }
     }
     let (mut path, mut arguments, mut working_directory, mut source, mut author, mut user) = (
         BSTR::new(),
@@ -246,7 +311,11 @@ fn validate_task(task: &IRegisteredTask, name: &str) -> Result<TaskStatus> {
         || format!("Задача {name} не совпадает с текущей установкой ChipClean; проверьте владельца и действие в Планировщике заданий.")
     )?;
     let enabled = unsafe { task.Enabled()? }.0 != 0 && trigger_enabled.0 != 0;
-    Ok(TaskStatus { enabled, legacy })
+    Ok(TaskStatus {
+        enabled,
+        legacy,
+        daily_time,
+    })
 }
 
 fn task_missing(code: i32) -> bool {
@@ -261,77 +330,19 @@ fn find_task(folder: &ITaskFolder, name: &str) -> Result<Option<IRegisteredTask>
     }
 }
 
-/// None means explicitly not found; false means registered but disabled.
-pub fn is_registered() -> Result<Option<bool>> {
-    task_status(TASK_NAME)
-}
-
-pub fn is_startup_check_registered() -> Result<Option<bool>> {
-    task_status(TASK_STARTUP_NAME)
-}
-
-fn task_status(name: &str) -> Result<Option<bool>> {
-    init_com();
+/// None means explicitly not found; anything unknown is an error.
+pub(crate) fn task_status(name: &str) -> Result<Option<TaskStatus>> {
+    let _com = ComGuard::new()?;
     let service = connect()?;
     let folder = root_folder(&service)?;
     find_task(&folder, name)?
-        .map(|task| validate_task(&task, name).map(|status| status.enabled))
+        .map(|task| validate_task(&task, name))
         .transpose()
 }
 
-/// Migrate old high-privilege registrations without restoring a task which
-/// someone disabled outside ChipClean. Delete the old registration before
-/// creating a limited replacement, so a failed registration remains safe.
-pub fn migrate_legacy(settings: &crate::config::Settings) -> Result<()> {
-    init_com();
-    let service = connect()?;
-    let folder = root_folder(&service)?;
-    let mut failures = Vec::new();
-    for (name, requested) in [
-        (TASK_NAME, settings.background_cleanup_enabled),
-        (TASK_STARTUP_NAME, settings.startup_check_enabled),
-    ] {
-        if let Err(err) = migrate_task(&folder, name, requested, settings) {
-            failures.push(format!("{name}: {err:#}"));
-        }
-    }
-    if !failures.is_empty() {
-        anyhow::bail!("{}", failures.join("\n"));
-    }
-    Ok(())
-}
-
-fn migrate_task(
-    folder: &ITaskFolder,
-    name: &str,
-    requested: bool,
-    settings: &crate::config::Settings,
-) -> Result<()> {
-    let Some(task) = find_task(folder, name)? else {
-        return Ok(());
-    };
-    let status = validate_task(&task, name)?;
-    if !status.legacy {
-        return Ok(());
-    }
-    let was_enabled = status.enabled;
-    delete_owned_task(folder, name)?;
-    if requested && was_enabled {
-        if name == TASK_NAME {
-            register(
-                settings.background_cleanup_hour,
-                settings.background_cleanup_minute,
-            )?;
-        } else {
-            register_startup_check()?;
-        }
-    }
-    Ok(())
-}
-
 /// Создаёт или обновляет ежедневную задачу очистки.
-pub fn register(hour: u32, minute: u32) -> Result<()> {
-    init_com();
+fn register(hour: u32, minute: u32, guard: &impl Fn() -> Result<()>) -> Result<()> {
+    let _com = ComGuard::new()?;
     let service = connect()?;
     let folder = root_folder(&service)?;
     let definition = new_definition(&service)?;
@@ -342,8 +353,9 @@ pub fn register(hour: u32, minute: u32) -> Result<()> {
         .context("не удалось создать ежедневный триггер")?;
     let daily: IDailyTrigger = trigger.cast().context("неверный тип триггера")?;
 
-    let hour = hour.min(23);
-    let minute = minute.min(59);
+    if hour > 23 || minute > 59 {
+        bail!("Invalid daily time");
+    }
     let date = chrono::Local::now().format("%Y-%m-%d").to_string();
     let boundary = format!("{date}T{hour:02}:{minute:02}:00");
     unsafe { daily.SetStartBoundary(&BSTR::from(boundary)) }
@@ -353,12 +365,12 @@ pub fn register(hour: u32, minute: u32) -> Result<()> {
     set_action(&definition, DAILY_ARG)?;
     set_principal(&definition)?;
 
-    register_definition(&folder, TASK_NAME, &definition)
+    register_definition(&folder, TASK_NAME, &definition, Some((hour, minute)), guard)
 }
 
 /// Регистрирует задачу проверки при входе в систему.
-pub fn register_startup_check() -> Result<()> {
-    init_com();
+fn register_startup_check(guard: &impl Fn() -> Result<()>) -> Result<()> {
+    let _com = ComGuard::new()?;
     let service = connect()?;
     let folder = root_folder(&service)?;
     let definition = new_definition(&service)?;
@@ -376,7 +388,7 @@ pub fn register_startup_check() -> Result<()> {
     set_action(&definition, LOGON_ARG)?;
     set_principal(&definition)?;
 
-    register_definition(&folder, TASK_STARTUP_NAME, &definition)
+    register_definition(&folder, TASK_STARTUP_NAME, &definition, None, guard)
 }
 
 fn new_definition(service: &ITaskService) -> Result<ITaskDefinition> {
@@ -414,61 +426,95 @@ fn set_principal(definition: &ITaskDefinition) -> Result<()> {
     Ok(())
 }
 
+fn checked_mutation<T>(
+    guard: &impl Fn() -> Result<()>,
+    mutation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    guard()?;
+    mutation()
+}
+
+fn replace_registration<T>(
+    delete: impl FnOnce() -> Result<()>,
+    guard: &impl Fn() -> Result<()>,
+    create: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    delete()?;
+    checked_mutation(guard, create)
+}
+
 fn register_definition(
     folder: &ITaskFolder,
     name: &str,
     definition: &ITaskDefinition,
+    expected_time: Option<(u32, u32)>,
+    guard: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     // Creation (not upsert) prevents replacing a conflicting registration
-    // appearing after the check.
-    delete_owned_task(folder, name)?;
+    // appearing after the check. The guard is checked again after the old
+    // registration's deletion and just before the second external mutation.
     let empty = VARIANT::default();
-    let registered = unsafe {
-        folder.RegisterTaskDefinition(
-            &BSTR::from(name),
-            definition,
-            TASK_CREATE.0,
-            &empty,
-            &empty,
-            TASK_LOGON_INTERACTIVE_TOKEN,
-            &empty,
-        )
-    }
-    .with_context(|| format!("не удалось зарегистрировать задачу {name}"))?;
+    let registered = replace_registration(
+        || delete_owned_task(folder, name, guard),
+        guard,
+        || {
+            unsafe {
+                folder.RegisterTaskDefinition(
+                    &BSTR::from(name),
+                    definition,
+                    TASK_CREATE.0,
+                    &empty,
+                    &empty,
+                    TASK_LOGON_INTERACTIVE_TOKEN,
+                    &empty,
+                )
+            }
+            .with_context(|| format!("не удалось зарегистрировать задачу {name}"))
+        },
+    )?;
     let status = validate_task(&registered, name)?;
-    if status.legacy || !status.enabled {
-        bail!("Новая задача {name} не подтверждена как активная.");
+    let fresh = find_task(folder, name)?.context("Registered task missing on readback")?;
+    if !status.expected(expected_time) || !validate_task(&fresh, name)?.expected(expected_time) {
+        bail!("Новая задача {name} не подтверждена как активная в указанное время.");
     }
     Ok(())
 }
 
 /// Удаляет задачу очистки.
-pub fn unregister() -> Result<()> {
-    delete_task(TASK_NAME)
+fn unregister(guard: &impl Fn() -> Result<()>) -> Result<()> {
+    delete_task(TASK_NAME, guard)
 }
 
 /// Удаляет задачу проверки при входе.
-pub fn unregister_startup_check() -> Result<()> {
-    delete_task(TASK_STARTUP_NAME)
+fn unregister_startup_check(guard: &impl Fn() -> Result<()>) -> Result<()> {
+    delete_task(TASK_STARTUP_NAME, guard)
 }
 
-fn delete_task(name: &str) -> Result<()> {
-    init_com();
+fn delete_task(name: &str, guard: &impl Fn() -> Result<()>) -> Result<()> {
+    let _com = ComGuard::new()?;
     let service = connect()?;
     let folder = root_folder(&service)?;
-    delete_owned_task(&folder, name)
+    delete_owned_task(&folder, name, guard)
 }
 
-fn delete_owned_task(folder: &ITaskFolder, name: &str) -> Result<()> {
+fn delete_owned_task(
+    folder: &ITaskFolder,
+    name: &str,
+    guard: &impl Fn() -> Result<()>,
+) -> Result<()> {
     let Some(task) = find_task(folder, name)? else {
         return Ok(());
     };
     validate_task(&task, name)?;
-    match unsafe { folder.DeleteTask(&BSTR::from(name), 0) } {
-        Ok(()) => {}
-        Err(err) if task_missing(err.code().0) => {}
-        Err(err) => return Err(err).with_context(|| format!("не удалось удалить задачу {name}")),
-    }
+    // A definition read or owner check may block; revalidate actual
+    // accepted policy and actor immediately before the external deletion.
+    checked_mutation(guard, || {
+        match unsafe { folder.DeleteTask(&BSTR::from(name), 0) } {
+            Ok(()) => Ok(()),
+            Err(err) if task_missing(err.code().0) => Ok(()),
+            Err(err) => Err(err).with_context(|| format!("не удалось удалить задачу {name}")),
+        }
+    })?;
     if find_task(folder, name)?.is_some() {
         bail!("Задача {name} всё ещё зарегистрирована; отключение не подтверждено.");
     }
@@ -476,20 +522,28 @@ fn delete_owned_task(folder: &ITaskFolder, name: &str) -> Result<()> {
 }
 
 /// Синхронизирует задачу очистки с настройками.
-pub fn apply_enabled(enabled: bool, hour: u32, minute: u32) -> Result<()> {
+pub(crate) fn apply_enabled(
+    enabled: bool,
+    hour: u32,
+    minute: u32,
+    guard: &impl Fn() -> Result<()>,
+) -> Result<()> {
     if enabled {
-        register(hour, minute)
+        register(hour, minute, guard)
     } else {
-        unregister()
+        unregister(guard)
     }
 }
 
 /// Синхронизирует задачу проверки при входе с настройками.
-pub fn apply_startup_check_enabled(enabled: bool) -> Result<()> {
+pub(crate) fn apply_startup_check_enabled(
+    enabled: bool,
+    guard: &impl Fn() -> Result<()>,
+) -> Result<()> {
     if enabled {
-        register_startup_check()
+        register_startup_check(guard)
     } else {
-        unregister_startup_check()
+        unregister_startup_check(guard)
     }
 }
 
@@ -567,6 +621,85 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_a_local_exact_daily_time_is_recognized() {
+        let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
+        assert_eq!(
+            local_hour_minute("2027-01-02T03:45:00", today),
+            Some((3, 45))
+        );
+        for unexpected in [
+            "",
+            "2027-01-03T03:45:00",
+            "2027-01-02T03:45:05",
+            "2027-01-02T03:45:00Z",
+            "2027-01-02T03:45:00+03:00",
+            "2027-01-02T24:45:00",
+            "2027-02-31T03:45:00",
+        ] {
+            assert!(local_hour_minute(unexpected, today).is_none());
+        }
+        assert_eq!(
+            local_hour_minute("2026-12-01T03:45:00", today),
+            Some((3, 45))
+        );
+        let status = TaskStatus {
+            enabled: true,
+            legacy: false,
+            daily_time: Some((3, 45)),
+        };
+        assert!(status.expected(Some((3, 45))));
+        assert!(!status.expected(Some((4, 45))));
+        assert!(
+            !TaskStatus {
+                legacy: true,
+                ..status
+            }
+            .expected(Some((3, 45)))
+        );
+        assert!(
+            !TaskStatus {
+                enabled: false,
+                ..status
+            }
+            .expected(Some((3, 45)))
+        );
+    }
+    #[test]
+    fn policy_changed_after_delete_prevents_actual_replacement_creation() {
+        use std::cell::Cell;
+        let off = Cell::new(true);
+        let deletes = Cell::new(0);
+        let creates = Cell::new(0);
+        let guard = || {
+            if off.get() {
+                Ok(())
+            } else {
+                anyhow::bail!("fixture: policy changed")
+            }
+        };
+        let delete = || {
+            checked_mutation(&guard, || {
+                deletes.set(deletes.get() + 1);
+                off.set(false);
+                Ok(())
+            })
+        };
+        let create = || {
+            creates.set(creates.get() + 1);
+            Ok(())
+        };
+        assert!(replace_registration(delete, &guard, create).is_err());
+        assert_eq!((deletes.get(), creates.get()), (1, 0));
+        assert!(
+            checked_mutation(&guard, || {
+                deletes.set(2);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(deletes.get(), 1);
+    }
     #[test]
     fn task_names_are_stable() {
         assert_eq!(TASK_NAME, "ChipClean Background Cleanup");

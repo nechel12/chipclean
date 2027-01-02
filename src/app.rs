@@ -1,6 +1,6 @@
 use crate::{
     close_guard::{CloseGuard, Inventory},
-    config::{self, Settings},
+    config::Settings,
     core::community_state::CommunityState,
     core::disk_analysis_state::DiskAnalysisState,
     core::privacy_state::PrivacyState,
@@ -8,6 +8,7 @@ use crate::{
     core::registry_snapshots_state::SnapshotState,
     core::registry_state::RegistryState,
     core::rollback_state::RollbackState,
+    core::schedule_state::ScheduleState,
     core::startup_state::StartupState,
     core::state::CleanupState,
     core::traces_state::TracesState,
@@ -83,7 +84,7 @@ pub struct ChipCleanApp {
     disk_refreshed: Instant,
     pub elevated: bool,
     toast: Option<Toast>,
-    schedule_warning: Option<String>,
+    schedule: ScheduleState,
     close: CloseGuard,
 }
 
@@ -106,8 +107,9 @@ impl ChipCleanApp {
         let traces = TracesState::new();
         let tweaks = TweaksState::new();
         let programs = UninstallState::new();
+        let schedule = ScheduleState::new(&settings);
 
-        let mut app = Self {
+        Self {
             page: initial_page(),
             settings,
             cleanup,
@@ -126,18 +128,9 @@ impl ChipCleanApp {
             disk_refreshed: Instant::now(),
             elevated: win::elevation::is_elevated(),
             toast: None,
-            schedule_warning: None,
+            schedule,
             close: CloseGuard::default(),
-        };
-        if app.elevated
-            && let Err(err) = crate::core::schedule::migrate_legacy(&app.settings)
-        {
-            tracing::warn!(%err, "could not migrate scheduled tasks");
-            let warning = "Не удалось подтвердить или обновить старую задачу. Проверьте владельца, действие и статус в Планировщике заданий; фоновая очистка может оставаться включённой.";
-            app.schedule_warning = Some(warning.to_owned());
-            app.toast(warning);
         }
-        app
     }
 
     /// Queue the already parsed Explorer request. It opens a preview, not an import.
@@ -217,6 +210,13 @@ impl ChipCleanApp {
                 self.programs.is_loading(),
                 self.programs.has_close_review(),
             ),
+            (
+                Page::Settings,
+                // Both the non-cancellable COM reader and accepted apply
+                // drain. A draft by itself is only a close-review item.
+                self.schedule.is_busy(),
+                self.schedule.has_close_review(&self.settings),
+            ),
         ])
     }
 
@@ -282,6 +282,13 @@ impl eframe::App for ChipCleanApp {
             return;
         }
         let allow_followup = !self.close.holding();
+        // Drain an accepted schedule apply even while the close review is
+        // holding the window. It may still need to publish verified settings.
+        let max_before = self.settings.max_cleanup;
+        self.schedule.poll(&mut self.settings);
+        if self.settings.max_cleanup != max_before {
+            self.cleanup.set_max_cleanup(self.settings.max_cleanup);
+        }
         self.cleanup.poll();
         self.cleanup.poll_clean();
         self.registry.poll_scan();
@@ -337,6 +344,7 @@ impl eframe::App for ChipCleanApp {
             || self.programs.is_loading()
             || self.traces.is_scanning()
             || self.traces.is_mutating()
+            || self.schedule.is_busy()
         {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
@@ -356,6 +364,7 @@ impl eframe::App for ChipCleanApp {
             return;
         }
         let settings_before = self.settings.clone();
+        let mut schedule_apply = false;
 
         ui::sidebar::show(self, ui);
 
@@ -366,7 +375,12 @@ impl eframe::App for ChipCleanApp {
                     .inner_margin(egui::Margin::symmetric(26, 22)),
             )
             .show(ui, |ui| match self.page {
-                Page::Cleanup => ui::cleanup::show(ui, &mut self.cleanup, &mut self.settings),
+                Page::Cleanup => ui::cleanup::show(
+                    ui,
+                    &mut self.cleanup,
+                    &mut self.settings,
+                    !self.schedule.is_applying() && self.schedule.settings_verified,
+                ),
                 Page::Registry => ui::registry::show(ui, &mut self.registry),
                 Page::RegistryEditor => ui::registry_editor::show(ui, &mut self.registry_editor),
                 Page::Snapshots => ui::snapshots::show(ui, &mut self.snapshots),
@@ -388,26 +402,39 @@ impl eframe::App for ChipCleanApp {
                 Page::Tweaks => ui::tweaks::show(ui, &mut self.tweaks),
                 Page::Programs => ui::uninstall::show(ui, &mut self.programs),
                 Page::Settings => {
-                    if let Some(warning) = &self.schedule_warning {
-                        ui.label(egui::RichText::new(warning).color(theme::WARNING));
-                        ui.add_space(8.0);
-                    }
-                    ui::settings::show(ui, &mut self.settings);
+                    schedule_apply = ui::settings::show(
+                        ui,
+                        &mut self.settings,
+                        &mut self.schedule,
+                        self.elevated,
+                    );
                 }
                 Page::Help => ui::help::show(ui),
             });
 
+        let attempted_max = self.settings.max_cleanup;
         let settings_saved = if self.settings != settings_before {
-            match config::save(&self.settings) {
+            match self
+                .schedule
+                .save_ui_edit(&mut self.settings, &settings_before)
+            {
                 Ok(()) => true,
                 Err(err) => {
                     tracing::warn!(%err, "failed to save settings");
-                    self.toast("Не удалось сохранить настройки");
+                    // The cleanup UI also changes its local max-mode choices;
+                    // a failed preference edit must not leave that unsaved mode.
+                    if self.settings.max_cleanup != attempted_max {
+                        self.cleanup.set_max_cleanup(self.settings.max_cleanup);
+                    }
+                    self.toast(i18n::tr(
+                        "Не удалось сохранить настройки; изменение не принято",
+                        "Could not save settings; the edit was not accepted",
+                    ));
                     false
                 }
             }
         } else {
-            true
+            self.schedule.settings_verified
         };
 
         // Синхронизация языка интерфейса.
@@ -415,63 +442,14 @@ impl eframe::App for ChipCleanApp {
             i18n::set_lang_force(i18n::Lang::from_code(&self.settings.lang));
         }
 
-        // Синхронизация фоновой очистки с Планировщиком заданий.
-        let schedule_changed = self.settings.background_cleanup_enabled
-            != settings_before.background_cleanup_enabled
-            || self.settings.background_cleanup_hour != settings_before.background_cleanup_hour
-            || self.settings.background_cleanup_minute != settings_before.background_cleanup_minute;
-        let startup_check_changed =
-            self.settings.startup_check_enabled != settings_before.startup_check_enabled;
-        if schedule_changed || startup_check_changed {
-            let mut warnings = Vec::new();
-            if !settings_saved {
-                warnings.push("Настройки не сохранены. Отображается последнее известное сохранённое состояние; изменения необходимо повторить.".to_owned());
-            }
-
-            if schedule_changed
-                && (settings_saved || !self.settings.background_cleanup_enabled)
-                && let Err(err) = crate::core::schedule::apply_enabled(
-                    self.settings.background_cleanup_enabled,
-                    self.settings.background_cleanup_hour,
-                    self.settings.background_cleanup_minute,
-                )
-            {
-                tracing::warn!(%err, "failed to sync background cleanup task");
-                warnings.push(format!("Не подтверждено изменение ежедневной задачи: {err:#}. Фоновая очистка может оставаться включённой; проверьте Планировщик заданий."));
-            }
-            if startup_check_changed
-                && (settings_saved || !self.settings.startup_check_enabled)
-                && let Err(err) = crate::core::schedule::apply_startup_check_enabled(
-                    self.settings.startup_check_enabled,
-                )
-            {
-                tracing::warn!(%err, "failed to sync startup check task");
-                warnings.push(format!("Не подтверждено изменение задачи при входе: {err:#}. Фоновая очистка может оставаться включённой; проверьте Планировщик заданий."));
-            }
-
-            if !settings_saved {
-                // In particular, never show an unsaved toggle as disabled after
-                // deletion also failed. Without a trusted write or confirmed
-                // task deletion, disabling cannot be guaranteed.
-                self.settings.background_cleanup_enabled =
-                    settings_before.background_cleanup_enabled;
-                self.settings.background_cleanup_hour = settings_before.background_cleanup_hour;
-                self.settings.background_cleanup_minute = settings_before.background_cleanup_minute;
-                self.settings.startup_check_enabled = settings_before.startup_check_enabled;
-            }
-            if !warnings.is_empty() {
-                let warning = warnings.join("\n");
-                self.schedule_warning = Some(warning.clone());
-                self.toast(warning);
-            } else if let Some(warning) = &self.schedule_warning {
-                // Keep a previous warning until both task states can be read.
-                if crate::core::schedule::is_registered().is_ok()
-                    && crate::core::schedule::is_startup_check_registered().is_ok()
-                {
-                    self.schedule_warning = None;
-                } else {
-                    tracing::debug!(%warning, "scheduled task status remains unconfirmed");
-                }
+        // A schedule draft has no side effects until Apply. The state
+        // synchronously confirms durable off-intent before starting its COM
+        // worker, then confirms readback before restoring run permissions.
+        if schedule_apply && settings_saved {
+            let max_before = self.settings.max_cleanup;
+            self.schedule.apply(&mut self.settings);
+            if self.settings.max_cleanup != max_before {
+                self.cleanup.set_max_cleanup(self.settings.max_cleanup);
             }
         }
 

@@ -19,11 +19,16 @@ use crate::{
     ui::{common, format, widgets},
 };
 
-pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
+pub fn show(
+    ui: &mut Ui,
+    cleanup: &mut CleanupState,
+    settings: &mut Settings,
+    settings_editable: bool,
+) {
     let was_open = cleanup.pending_cleanup.is_some();
     common::page_header(ui, Page::Cleanup);
 
-    summary(ui, cleanup, settings);
+    summary(ui, cleanup, settings, settings_editable);
 
     if cleanup.selected_count() == 0 {
         ui.add_space(12.0);
@@ -122,7 +127,12 @@ pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
     }
 }
 
-fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
+fn summary(
+    ui: &mut Ui,
+    cleanup: &mut CleanupState,
+    settings: &mut Settings,
+    settings_editable: bool,
+) {
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
@@ -224,12 +234,12 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
 
                         ui.add_space(14.0);
                         let mut max_cleanup = settings.max_cleanup;
-                        if widgets::switch(ui, &mut max_cleanup, "Максимальная чистка")
-                            && !busy
-                        {
-                            settings.max_cleanup = max_cleanup;
-                            cleanup.set_max_cleanup(max_cleanup);
-                        }
+                        ui.add_enabled_ui(settings_editable && !busy, |ui| {
+                            if widgets::switch(ui, &mut max_cleanup, "Максимальная чистка") && settings_editable && !busy {
+                                settings.max_cleanup = max_cleanup;
+                                cleanup.set_max_cleanup(max_cleanup);
+                            }
+                        });
                     },
                 );
             });

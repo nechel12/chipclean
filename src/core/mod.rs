@@ -33,6 +33,7 @@ pub mod rollback_state;
 pub mod safety;
 pub mod scanner;
 pub mod schedule;
+pub(crate) mod schedule_state;
 pub mod services;
 pub mod shell;
 pub mod source_list;
