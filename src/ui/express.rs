@@ -11,7 +11,10 @@ use serde::Deserialize;
 use crate::{
     app::Page,
     core::{
-        privacy_state::PrivacyState, startup_state::StartupState, state::CleanupState,
+        privacy_state::PrivacyState,
+        source_list::SourceList,
+        startup_state::{StartupState, StartupTab},
+        state::CleanupState,
         tweaks_state::TweaksState,
     },
     i18n::tr,
@@ -260,7 +263,7 @@ pub fn show(
         || cleanup.is_cleaning()
         || privacy.is_scanning()
         || privacy.is_cleaning()
-        || startup.is_loading()
+        || startup.has_active_jobs()
         || startup.pending.is_some()
         || tweaks.busy;
     let pending = tweaks.pending_count() > 0 || tweaks.editing.is_some();
@@ -402,31 +405,34 @@ fn card_privacy(ui: &mut Ui, privacy: &PrivacyState) -> bool {
 }
 
 fn card_startup(ui: &mut Ui, startup: &StartupState) -> bool {
-    let run = startup.entries.len();
-    let tasks = startup.tasks.len();
-    let services = startup.services.len();
-    let total = run + tasks + services;
-    let status = if startup.is_loading() {
+    let counts = [StartupTab::Run, StartupTab::Tasks, StartupTab::Services]
+        .map(|tab| startup.total_count(tab));
+    let total: Option<usize> = counts.iter().copied().sum();
+    let status = if startup.run.failed() || startup.tasks.failed() || startup.services.failed() {
+        tr("Часть списков недоступна", "Some lists are unavailable")
+    } else if matches!(startup.run, SourceList::Loading)
+        || matches!(startup.tasks, SourceList::Loading)
+        || matches!(startup.services, SourceList::Loading)
+    {
         tr("Загрузка…", "Loading…")
-    } else if startup.message.as_ref().is_some_and(|m| m.is_error) {
-        tr("Ошибка загрузки", "Loading error")
-    } else if startup.loaded_run && startup.loaded_tasks && startup.loaded_services {
-        tr("Есть данные списков", "Lists available")
+    } else if total.is_some() {
+        tr("Списки прочитаны", "Lists read")
     } else {
         tr("Нет полных результатов", "Incomplete results")
     };
-
+    let display = |n: Option<usize>| n.map_or_else(|| "—".into(), |n| n.to_string());
+    let [run, tasks, services] = counts.map(display);
     summary_card(
         ui,
         ph::ROCKET_LAUNCH,
         tr("Автозагрузка", "Startup"),
         &crate::trf!(
-            "Записей: {} · Задач: {} · Служб: {} (всего {})",
-            "Entries: {} · Tasks: {} · Services: {} ({} total)",
+            "Записи: {} · Задачи: {} · Службы: {} · Всего: {}",
+            "Entries: {} · Tasks: {} · Services: {} · Total: {}",
             run,
             tasks,
             services,
-            total
+            display(total)
         ),
         status,
         0,
@@ -606,5 +612,45 @@ mod background_tests {
         data["ts"] = serde_json::json!("2027-01-02T00:00:00Z");
         data.as_object_mut().unwrap().remove("bytes");
         assert!(matches!(parse(&data), BackgroundRead::Invalid));
+    }
+}
+
+#[cfg(test)]
+mod source_status_tests {
+    use super::*;
+    use crate::core::startup_state::Message;
+    #[test]
+    fn startup_card_requires_three_ready_sources_and_ignores_action_reports() {
+        let mut startup = StartupState::new();
+        startup.run = SourceList::Ready(vec![]);
+        startup.tasks = SourceList::Failed("fixture".into());
+        startup.services = SourceList::Loading;
+        startup.message = Some(Message {
+            is_error: false,
+            text: "unrelated operation succeeded".into(),
+        });
+        let labels = crate::ui::painted_labels(|ui| {
+            card_startup(ui, &startup);
+        });
+        assert!(
+            labels.contains("Часть списков недоступна")
+                || labels.contains("Some lists are unavailable")
+        );
+        assert!(labels.contains("Всего: —") || labels.contains("Total: —"));
+        startup.tasks = SourceList::Ready(vec![]);
+        let labels = crate::ui::painted_labels(|ui| {
+            card_startup(ui, &startup);
+        });
+        assert!(labels.contains("Загрузка…") || labels.contains("Loading…"));
+        startup.services = SourceList::Ready(vec![]);
+        startup.message = Some(Message {
+            is_error: true,
+            text: "unrelated action failed".into(),
+        });
+        let labels = crate::ui::painted_labels(|ui| {
+            card_startup(ui, &startup);
+        });
+        assert!(labels.contains("Списки прочитаны") || labels.contains("Lists read"));
+        assert!(labels.contains("Всего: 0") || labels.contains("Total: 0"));
     }
 }

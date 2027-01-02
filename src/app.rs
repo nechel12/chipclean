@@ -257,7 +257,9 @@ impl eframe::App for ChipCleanApp {
             || self.privacy.is_cleaning()
             || self.community.is_scanning()
             || self.community.is_cleaning()
-            || self.startup.is_loading()
+            || self.startup.has_active_jobs()
+            || self.disk_analysis.is_scanning()
+            || self.community.update_busy
             || self.programs.is_loading()
             || self.traces.is_scanning()
             || self.traces.is_mutating()
