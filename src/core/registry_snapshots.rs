@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config,
     core::{
-        fs_atomic, hash, reg_file,
+        fs_atomic, hash,
+        path_guard::{FileStamp, GuardedPath},
+        reg_file,
         registry_editor::{
             self, EditorHive, RegistryView, full_path, join_path, open_key, preview_value,
         },
@@ -151,8 +153,10 @@ pub fn root_options() -> Vec<SnapshotRoot> {
 }
 
 pub fn list_snapshots() -> Result<Vec<SnapshotMeta>> {
-    let path = index_path();
-    let mut index = load_index(&path)?;
+    let Some(directory) = config::verified_app_directory(&config::snapshots_dir(), false)? else {
+        return Ok(Vec::new());
+    };
+    let mut index = load_index_at(&directory)?.index;
     index
         .entries
         .sort_by(|left, right| right.created_at.cmp(&left.created_at));
@@ -241,10 +245,16 @@ pub fn create_snapshot(
     let id = format!("snapshot-{}", crate::core::unique_stamp());
     let file = format!("{id}.json");
     let dir = config::snapshots_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
-    let path = dir.join(&file);
+    let directory =
+        config::verified_app_directory(&dir, true)?.context("snapshot directory unavailable")?;
+    let LoadedIndex {
+        mut index,
+        stamp: index_stamp,
+        pin: index_pin,
+    } = load_index_at(&directory)?;
     let view = ExportView::Native.concrete();
-    let mut created = Vec::new();
+    let mut created = 0_usize;
+    let mut pinned_files = Vec::new();
     let result = (|| -> Result<SnapshotMeta> {
         let mut data = SnapshotData::default();
         let mut backups = Vec::new();
@@ -299,9 +309,18 @@ pub fn create_snapshot(
                 bail!("Снимок превышает общий лимит резервных копий.");
             }
             let backup_name = format!("{id}-{index:02}.reg");
-            let backup_path = dir.join(&backup_name);
-            fs_atomic::write_bytes_atomic(&backup_path, &encoded)?;
-            created.push(backup_path);
+            fs_atomic::write_bytes_if_unchanged(
+                &directory,
+                std::ffi::OsStr::new(&backup_name),
+                None,
+                &encoded,
+            )?;
+            pinned_files.push(fs_atomic::pin_written_bytes(
+                &directory,
+                std::ffi::OsStr::new(&backup_name),
+                &encoded,
+            )?);
+            created += 1;
             backups.push(backup_name);
             backup_hashes.push(hash::sha256_bytes(&encoded));
         }
@@ -320,8 +339,13 @@ pub fn create_snapshot(
             .dedup_by(|left, right| left.path.eq_ignore_ascii_case(&right.path));
         let raw = serde_json::to_vec(&data)?;
         let data_hash = hash::sha256_bytes(&raw);
-        fs_atomic::write_bytes_atomic(&path, &raw)?;
-        created.push(path.clone());
+        fs_atomic::write_bytes_if_unchanged(&directory, std::ffi::OsStr::new(&file), None, &raw)?;
+        pinned_files.push(fs_atomic::pin_written_bytes(
+            &directory,
+            std::ffi::OsStr::new(&file),
+            &raw,
+        )?);
+        created += 1;
 
         let meta = SnapshotMeta {
             id,
@@ -340,17 +364,20 @@ pub fn create_snapshot(
             view: Some(view.provenance().to_owned()),
             backup_error: None,
         };
-        let mut index = load_index(&index_path())?;
         index.entries.push(meta.clone());
-        save_index(&index)?;
+        drop(index_pin);
+        save_index_at(&directory, index_stamp, &index)?;
         Ok(meta)
     })();
-    if result.is_err() {
-        for path in created {
-            let _ = fs::remove_file(path);
-        }
-    }
-    result
+    // Do not unlink a path after an uncertain publish/index failure. Even
+    // incomplete copies may contain the only recorded state; leave them for
+    // inspection rather than removing whatever now occupies their names.
+    result.with_context(|| {
+        format!(
+            "Не удалось создать или зарегистрировать снимок. Подтверждённые файлы ({created}) и возможные временные копии сохранены в {}.",
+            dir.display()
+        )
+    })
 }
 
 fn same_snapshot_values(left: &SnapshotKey, right: &SnapshotKey) -> bool {
@@ -372,30 +399,37 @@ fn snapshot_view(meta: &SnapshotMeta) -> Option<RegistryView> {
 
 /// Validate and pin every file before deleting the first one. A stale
 /// index entry must never authorize removal of another snapshot or a link.
+#[cfg(test)]
 fn delete_snapshot_files_at(meta: &SnapshotMeta, dir: &Path) -> Result<usize> {
-    use crate::core::path_guard::GuardedPath;
+    let root = GuardedPath::pin(dir)?;
+    delete_snapshot_files_in(meta, dir, &root)
+}
 
+fn delete_snapshot_files_in(meta: &SnapshotMeta, dir: &Path, root: &GuardedPath) -> Result<usize> {
     let name = snapshot_file_name(meta)?;
-    if !meta.backup_hashes.is_empty() && meta.backup_hashes.len() != meta.backups.len() {
+    if meta.backup_hashes.len() != meta.backups.len() {
         bail!("Неполный список контрольных сумм снимка.");
     }
-    let mut files = vec![(name, meta.data_hash)];
+    let data_hash = meta.data_hash.context(crate::i18n::tr(
+        "У снимка нет проверяемой контрольной суммы. Файлы сохранены.",
+        "Snapshot integrity is not recorded. Files have been preserved.",
+    ))?;
+    let mut files = vec![(name, data_hash)];
     for (index, name) in meta.backups.iter().enumerate() {
         if *name != format!("{}-{index:02}.reg", meta.id) {
             bail!("копия не относится к выбранному снимку");
         }
-        files.push((name.clone(), meta.backup_hashes.get(index).copied()));
+        files.push((name.clone(), meta.backup_hashes[index]));
     }
 
-    let root = GuardedPath::pin(dir)?;
     if !root.metadata()?.is_dir() {
         bail!("Каталог снимков недоступен.");
     }
     let root_id = root.identity()?;
     let mut pending = Vec::new();
     for (name, digest) in files {
-        let path = dir.join(name);
-        let guard = match GuardedPath::mutate(&path) {
+        let path = dir.join(&name);
+        let guard = match root.mutate_child(std::ffi::OsStr::new(&name)) {
             Ok(guard) => guard,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
             Err(err) => {
@@ -407,25 +441,45 @@ fn delete_snapshot_files_at(meta: &SnapshotMeta, dir: &Path) -> Result<usize> {
         if !metadata.is_file() || !guard.parent_in_scope(root_id, true)? {
             bail!("Файл не относится к каталогу снимков.");
         }
-        if let Some(expected) = digest
-            && (metadata.len() > 256 * 1024 * 1024 || hash::sha256_file(&path)? != expected)
+        crate::core::path_guard::require_single_link_file(guard.file())
+            .context("Snapshot leaf must be an ordinary single-link file")?;
+        if metadata.len() > 256 * 1024 * 1024
+            || hash_snapshot_leaf(&guard, metadata.len())? != digest
         {
             bail!("Файл снимка изменился; удаление отменено.");
         }
         let identity = guard.identity()?;
-        pending.push((path, guard, identity));
+        pending.push((path, name, guard, identity));
     }
     let mut removed = 0;
-    for (path, guard, identity) in pending {
-        guard.remove(false, identity).with_context(|| {
-            format!(
-                "Удаление снимка остановлено после {removed} файлов; не удалось удалить {}",
-                path.display()
-            )
-        })?;
-        removed += 1;
+    for (path, name, guard, identity) in pending {
+        match guard
+            .remove_and_confirm_absence(false, identity, std::ffi::OsStr::new(&name))
+            .with_context(|| {
+                format!(
+                    "Удаление снимка остановлено после {removed} файлов; не удалось удалить {}",
+                    path.display()
+                )
+            })? {
+            crate::core::path_guard::RemovalOutcome::Confirmed => removed += 1,
+            crate::core::path_guard::RemovalOutcome::Unconfirmed(err) => {
+                return Err(err).with_context(|| format!(
+                    "Удалено подтверждённо {removed} файлов; результат для {} неизвестен, индекс сохранён.",
+                    path.display()
+                ));
+            }
+        }
     }
     Ok(removed)
+}
+
+fn hash_snapshot_leaf(guard: &GuardedPath, size: u64) -> Result<hash::Sha256Digest> {
+    let stamp = guard.stamp()?;
+    let (digest, total) = hash::sha256_reader(guard.file().take(size + 1))?;
+    if total != size || guard.stamp()? != stamp {
+        bail!("Файл снимка изменился при проверке.");
+    }
+    Ok(digest)
 }
 
 /// Windows filenames are normally case-insensitive. Validate the entire
@@ -466,11 +520,22 @@ fn validate_snapshot_delete_index(index: &SnapshotIndex, meta: &SnapshotMeta) ->
 
 pub fn delete_snapshot(meta: &SnapshotMeta) -> Result<()> {
     // Refuse stale or ambiguous metadata. Validate before any file is removed.
-    let mut index = load_index(&index_path())?;
+    let dir = config::snapshots_dir();
+    let directory =
+        config::verified_app_directory(&dir, false)?.context("snapshot directory unavailable")?;
+    let LoadedIndex {
+        mut index,
+        stamp: index_stamp,
+        pin: index_pin,
+    } = load_index_at(&directory)?;
     validate_snapshot_delete_index(&index, meta)?;
-    let removed = delete_snapshot_files_at(meta, &config::snapshots_dir())?;
+    let index_pin = index_pin.context("snapshot index unavailable")?;
+    let removed = delete_snapshot_files_in(meta, &dir, &directory)?;
+    // The pinned index excludes writes during deletion; close it only for
+    // the checked publication. The underlying rename is not an OS-level CAS.
+    drop(index_pin);
     index.entries.retain(|entry| entry.id != meta.id);
-    save_index(&index)
+    save_index_at(&directory, index_stamp, &index)
         .with_context(|| format!("Удалено файлов снимка: {removed}; не удалось обновить индекс."))
 }
 
@@ -813,26 +878,64 @@ fn hash_bytes(ty: u32, bytes: &[u8]) -> u64 {
     hash
 }
 
-fn index_path() -> PathBuf {
-    config::snapshots_dir().join("index.json")
+const INDEX_NAME: &str = "index.json";
+const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
+
+struct LoadedIndex {
+    index: SnapshotIndex,
+    stamp: Option<FileStamp>,
+    pin: Option<GuardedPath>,
 }
 
-fn load_index(path: &Path) -> Result<SnapshotIndex> {
-    let raw = match fs::read_to_string(path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(SnapshotIndex::default()),
-        Err(err) => {
-            return Err(err).with_context(|| format!("не удалось прочитать {}", path.display()));
+fn load_index_at(directory: &GuardedPath) -> Result<LoadedIndex> {
+    let guard = match directory.pin_child(std::ffi::OsStr::new(INDEX_NAME)) {
+        Ok(guard) => guard,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(LoadedIndex {
+                index: SnapshotIndex::default(),
+                stamp: None,
+                pin: None,
+            });
         }
+        Err(err) => return Err(err.into()),
     };
-    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-        .with_context(|| format!("не удалось разобрать {}", path.display()))
+    crate::core::path_guard::require_single_link_file(guard.file())
+        .context("Snapshot index must be an ordinary single-link file")?;
+    let metadata = guard.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_INDEX_BYTES {
+        bail!("Индекс снимков недоступен или превышает лимит.");
+    }
+    let stamp = guard.stamp()?;
+    let mut raw = String::new();
+    guard
+        .file()
+        .take(MAX_INDEX_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    if raw.len() as u64 != metadata.len() || guard.stamp()? != stamp {
+        bail!("Индекс снимков изменился во время чтения.");
+    }
+    let index = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+        .context("не удалось разобрать индекс снимков")?;
+    Ok(LoadedIndex {
+        index,
+        stamp: Some(stamp),
+        pin: Some(guard),
+    })
 }
 
-fn save_index(index: &SnapshotIndex) -> Result<()> {
-    let dir = config::snapshots_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
-    fs_atomic::write_json_atomic(&index_path(), index)
+fn save_index_at(
+    directory: &GuardedPath,
+    stamp: Option<FileStamp>,
+    index: &SnapshotIndex,
+) -> Result<()> {
+    let raw = serde_json::to_vec_pretty(index)?;
+    if raw.len() as u64 > MAX_INDEX_BYTES {
+        bail!("Индекс снимков превышает лимит.");
+    }
+    let name = std::ffi::OsStr::new(INDEX_NAME);
+    fs_atomic::write_bytes_if_unchanged(directory, name, stamp, &raw)?;
+    let _verified = fs_atomic::pin_written_bytes(directory, name, &raw)?;
+    Ok(())
 }
 
 pub fn snapshot_size(meta: &SnapshotMeta) -> Result<u64> {
@@ -943,6 +1046,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_index_rejects_stale_or_invalid_versions_without_overwriting() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = GuardedPath::pin(temp.path()).unwrap();
+        let path = temp.path().join(INDEX_NAME);
+        let LoadedIndex {
+            index: empty,
+            stamp: missing,
+            pin: absent_pin,
+        } = load_index_at(&directory).unwrap();
+        assert!(absent_pin.is_none());
+        assert!(empty.entries.is_empty() && missing.is_none());
+        let index = SnapshotIndex {
+            entries: vec![meta_with("snapshot-test", "snapshot-test.json")],
+        };
+        save_index_at(&directory, missing, &index).unwrap();
+        let LoadedIndex {
+            index: read,
+            stamp,
+            pin,
+        } = load_index_at(&directory).unwrap();
+        assert_eq!(read.entries, index.entries);
+        assert!(fs::write(&path, b"blocked").is_err());
+        assert!(save_index_at(&directory, None, &empty).is_err());
+        drop(pin);
+        let foreign = b"{ malformed index }";
+        fs::write(&path, foreign).unwrap();
+        assert!(load_index_at(&directory).is_err());
+        assert!(save_index_at(&directory, stamp, &empty).is_err());
+        assert_eq!(fs::read(&path).unwrap(), foreign);
+        fs::remove_file(&path).unwrap();
+        save_index_at(&directory, None, &index).unwrap();
+        let alias = temp.path().join("alias.json");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(load_index_at(&directory).is_err());
+        assert_eq!(fs::read(&path).unwrap(), fs::read(alias).unwrap());
+    }
+
+    #[test]
     fn validates_snapshot_file_names() {
         let valid = meta_with("snapshot-ok", "snapshot-ok.json");
         assert_eq!(snapshot_file_name(&valid).unwrap(), "snapshot-ok.json");
@@ -991,6 +1132,27 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_delete_preserves_legacy_and_hardlinked_leaves() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("snapshot-test.json");
+        let backup = temp.path().join("snapshot-test-00.reg");
+        let alias = temp.path().join("alias.reg");
+        fs::write(&data, b"data").unwrap();
+        fs::write(&backup, b"backup").unwrap();
+        let mut meta = meta_with("snapshot-test", "snapshot-test.json");
+        meta.backups = vec!["snapshot-test-00.reg".to_owned()];
+        assert!(delete_snapshot_files_at(&meta, temp.path()).is_err());
+        assert!(data.exists() && backup.exists());
+        meta.backup_hashes = vec![hash::sha256_bytes(b"backup")];
+        meta.data_hash = Some(hash::sha256_bytes(b"data"));
+        fs::hard_link(&backup, &alias).unwrap();
+        assert!(delete_snapshot_files_at(&meta, temp.path()).is_err());
+        assert_eq!(fs::read(data).unwrap(), b"data");
+        assert_eq!(fs::read(backup).unwrap(), b"backup");
+        assert_eq!(fs::read(alias).unwrap(), b"backup");
+    }
+
+    #[test]
     fn snapshot_delete_validates_every_file_before_removing_any() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("snapshot-test.json");
@@ -1004,6 +1166,11 @@ mod tests {
             "snapshot-test-00.reg".to_owned(),
             "snapshot-other-01.reg".to_owned(),
         ];
+        meta.data_hash = Some(hash::sha256_bytes(b"data"));
+        meta.backup_hashes = vec![
+            hash::sha256_bytes(b"backup"),
+            hash::sha256_bytes(b"foreign"),
+        ];
         assert!(delete_snapshot_files_at(&meta, dir.path()).is_err());
         assert!(data.is_file() && backup.is_file() && foreign.is_file());
         meta.backups.pop();
@@ -1011,7 +1178,6 @@ mod tests {
         assert!(delete_snapshot_files_at(&meta, dir.path()).is_err());
         assert!(data.is_file() && backup.is_file());
         meta.backup_hashes = vec![hash::sha256_bytes(b"backup")];
-        meta.data_hash = Some(hash::sha256_bytes(b"data"));
         assert_eq!(delete_snapshot_files_at(&meta, dir.path()).unwrap(), 2);
         assert!(!data.exists() && !backup.exists() && foreign.is_file());
     }

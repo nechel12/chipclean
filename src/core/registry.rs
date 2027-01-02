@@ -1608,11 +1608,14 @@ impl CleanupUndoManifest {
 }
 
 const UNDO_MANIFEST: &str = "cleanup-undo.json";
+const MAX_UNDO_MANIFEST_BYTES: u64 = 32 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
 pub struct RegistryBackup {
     pub dir: PathBuf,
     pub files: Vec<PathBuf>,
+    directory: crate::core::path_guard::GuardedPath,
+    _pinned_files: Vec<crate::core::path_guard::GuardedPath>,
+    manifest_stamp: crate::core::path_guard::FileStamp,
     guards: std::collections::BTreeMap<String, RegistryPrecondition>,
     undo: CleanupUndoManifest,
 }
@@ -1624,6 +1627,19 @@ impl RegistryBackup {
         )?))
     }
 
+    fn pin_manifest(&self) -> Result<crate::core::path_guard::GuardedPath> {
+        let bytes = serde_json::to_vec(&self.undo)?;
+        let manifest = crate::core::fs_atomic::pin_written_bytes(
+            &self.directory,
+            std::ffi::OsStr::new(UNDO_MANIFEST),
+            &bytes,
+        )?;
+        if manifest.stamp()? != self.manifest_stamp {
+            bail!("Журнал отката изменился; дальнейшая очистка отменена.");
+        }
+        Ok(manifest)
+    }
+
     fn mark_deleted(&mut self, finding: &RegistryFinding) -> Result<()> {
         let identity = finding.identity();
         let entry = self
@@ -1633,7 +1649,17 @@ impl RegistryBackup {
             .find(|entry| entry.id == identity)
             .context("нет записи отката для удалённого значения")?;
         entry.deleted = true;
-        crate::core::fs_atomic::write_json_atomic_compact(&self.dir.join(UNDO_MANIFEST), &self.undo)
+        let name = std::ffi::OsStr::new(UNDO_MANIFEST);
+        let bytes = serde_json::to_vec(&self.undo)?;
+        crate::core::fs_atomic::write_bytes_if_unchanged(
+            &self.directory,
+            name,
+            Some(self.manifest_stamp),
+            &bytes,
+        )?;
+        self.manifest_stamp =
+            crate::core::fs_atomic::pin_written_bytes(&self.directory, name, &bytes)?.stamp()?;
+        Ok(())
     }
 }
 
@@ -1736,7 +1762,7 @@ pub(crate) fn spawn_clean(
                 "event": "registry_backup",
                 "dir": backup.dir.to_string_lossy(),
                 "files": backup.files.len(),
-            })) {
+            })).and_then(|_| journal.flush()) {
                 let _ = tx.send(RegistryCleanEvent::Failed(format!(
                     "Не удалось записать журнал бэкапа: {err}"
                 )));
@@ -1757,11 +1783,24 @@ pub(crate) fn spawn_clean(
                     break;
                 }
 
+                let manifest_pin = match backup.pin_manifest() {
+                    Ok(pin) => pin,
+                    Err(err) => {
+                        let _ = tx.send(RegistryCleanEvent::Failed(format!(
+                            "Очистка остановлена: {err}. Резервные копии сохранены в {}.",
+                            backup.dir.display()
+                        )));
+                        return;
+                    }
+                };
                 let result = backup
                     .guards
                     .get(&finding.identity())
                     .ok_or_else(|| anyhow!("нет проверенной копии {}", finding.key_display))
                     .and_then(|guard| delete_finding_with(finding, guard, &recheck));
+                // No external write/rename to the confirmed manifest while
+                // the registry value is deleted. Close before replacing it.
+                drop(manifest_pin);
                 match &result {
                     Ok(()) => {
                         deleted += 1;
@@ -1857,7 +1896,9 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
     }
     let directory = format!("registry-cleanup-{}", crate::core::unique_stamp());
     let dir = base.join(&directory);
-    fs::create_dir_all(&dir).with_context(|| format!("не удалось создать {}", dir.display()))?;
+    let base_guard = crate::core::fs_atomic::pin_directory(base, true)?
+        .context("backup directory unavailable")?;
+    let directory_guard = base_guard.create_directory_child(std::ffi::OsStr::new(&directory))?;
 
     let guards: std::collections::BTreeMap<_, _> = findings
         .iter()
@@ -1870,6 +1911,7 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
         entries: Vec::new(),
     };
     let mut files = Vec::new();
+    let mut pinned_files = Vec::new();
     for finding in findings {
         let identity = finding.identity();
         let Some(RegistryPrecondition::Value(value)) = guards.get(&identity) else {
@@ -1902,7 +1944,13 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
         );
         let encoded = registry_export::encode_reg_file(&text);
         let path = dir.join(&file);
-        crate::core::fs_atomic::write_bytes_atomic(&path, &encoded)?;
+        let name = std::ffi::OsStr::new(&file);
+        crate::core::fs_atomic::write_bytes_if_unchanged(&directory_guard, name, None, &encoded)?;
+        pinned_files.push(crate::core::fs_atomic::pin_written_bytes(
+            &directory_guard,
+            name,
+            &encoded,
+        )?);
         undo.entries.push(UndoEntry {
             id: identity,
             hive: finding.hive.reg_name().to_owned(),
@@ -1923,10 +1971,20 @@ fn create_backup(findings: &[RegistryFinding], base: &Path) -> Result<RegistryBa
             );
         }
     }
-    crate::core::fs_atomic::write_json_atomic_compact(&dir.join(UNDO_MANIFEST), &undo)?;
+    let undo_name = std::ffi::OsStr::new(UNDO_MANIFEST);
+    let bytes = serde_json::to_vec(&undo)?;
+    if bytes.len() as u64 > MAX_UNDO_MANIFEST_BYTES {
+        bail!("Журнал отката слишком большой; очистка отменена.");
+    }
+    crate::core::fs_atomic::write_bytes_if_unchanged(&directory_guard, undo_name, None, &bytes)?;
+    let manifest_stamp =
+        crate::core::fs_atomic::pin_written_bytes(&directory_guard, undo_name, &bytes)?.stamp()?;
     Ok(RegistryBackup {
         dir,
         files,
+        directory: directory_guard,
+        _pinned_files: pinned_files,
+        manifest_stamp,
         guards,
         undo,
     })
@@ -1963,15 +2021,17 @@ fn undo_cleanup_with(
         "Нет точного журнала удаления. Для старого бэкапа используйте явный импорт нужного .reg.",
     )?;
     let metadata = pinned.metadata()?;
-    if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
+    if !metadata.is_file() || metadata.len() > MAX_UNDO_MANIFEST_BYTES {
         bail!("журнал отката слишком большой");
     }
     let mut raw = Vec::new();
     std::io::Read::read_to_end(
-        &mut std::io::Read::take(pinned.file(), 32 * 1024 * 1024 + 1),
+        &mut std::io::Read::take(pinned.file(), MAX_UNDO_MANIFEST_BYTES + 1),
         &mut raw,
     )?;
-    if raw.len() > 32 * 1024 * 1024 || crate::core::hash::sha256_bytes(&raw) != receipt.digest {
+    if raw.len() as u64 > MAX_UNDO_MANIFEST_BYTES
+        || crate::core::hash::sha256_bytes(&raw) != receipt.digest
+    {
         bail!("Журнал отката изменился после завершения очистки; автоматический откат отменён.");
     }
     let manifest: CleanupUndoManifest = serde_json::from_slice(&raw)?;
@@ -2378,6 +2438,47 @@ mod tests {
             "example".into(),
             String::new(),
         )
+    }
+
+    #[test]
+    fn cleanup_manifest_pin_blocks_edits_and_rejects_an_identical_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = crate::core::path_guard::GuardedPath::pin(temp.path()).unwrap();
+        let undo = CleanupUndoManifest {
+            schema: 1,
+            directory: "fixture".into(),
+            view: "wow64".into(),
+            entries: Vec::new(),
+        };
+        let name = std::ffi::OsStr::new(UNDO_MANIFEST);
+        let bytes = serde_json::to_vec(&undo).unwrap();
+        crate::core::fs_atomic::write_bytes_if_unchanged(&directory, name, None, &bytes).unwrap();
+        let stamp = crate::core::fs_atomic::pin_written_bytes(&directory, name, &bytes)
+            .unwrap()
+            .stamp()
+            .unwrap();
+        let backup = RegistryBackup {
+            dir: temp.path().to_path_buf(),
+            files: Vec::new(),
+            directory,
+            _pinned_files: Vec::new(),
+            manifest_stamp: stamp,
+            guards: Default::default(),
+            undo,
+        };
+        let pin = backup.pin_manifest().unwrap();
+        assert!(fs::write(temp.path().join(name), b"foreign").is_err());
+        drop(pin);
+        // Even byte-identical content is not the previously verified file.
+        crate::core::fs_atomic::write_bytes_if_unchanged(
+            &backup.directory,
+            name,
+            Some(stamp),
+            &bytes,
+        )
+        .unwrap();
+        assert!(backup.pin_manifest().is_err());
+        assert_eq!(fs::read(temp.path().join(name)).unwrap(), bytes);
     }
 
     #[test]
