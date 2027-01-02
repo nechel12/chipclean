@@ -755,6 +755,43 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn lexical_prefixes_require_a_local_root_and_unambiguous_names() {
+        let prefixes = checked_prefixes(Path::new(r"C:\Etudes\Данные\result.tmp")).unwrap();
+        assert_eq!(
+            prefixes,
+            [
+                r"C:\",
+                r"C:\Etudes",
+                r"C:\Etudes\Данные",
+                r"C:\Etudes\Данные\result.tmp"
+            ]
+            .map(PathBuf::from)
+        );
+        // Pure path decomposition: no drive, network endpoint, or file is opened.
+        for value in [
+            r"relative\file",
+            r"C:relative",
+            r"\rooted",
+            r"\\server\share\file",
+            r"\\?\UNC\server\share\file",
+            r"\\.\pipe\fixture",
+            r"C:\Etudes\..\other",
+            r"C:\Etudes\name:stream",
+            r"C:\Etudes\one?.tmp",
+            r"C:\Etudes\*.tmp",
+            r"C:\trailing.\child",
+            r"C:\trailing \child",
+            "C:\\nul\0unit",
+        ] {
+            assert_eq!(
+                checked_prefixes(Path::new(value)).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
     fn containment_is_case_insensitive() {
         assert!(is_within(
             Path::new(r"C:\Users\Test\AppData\Local\Temp\file"),

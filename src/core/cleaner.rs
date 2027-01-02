@@ -464,6 +464,21 @@ mod tests {
     use super::*;
     use crate::core::model::{Group, PathSource, Risk, ScanTarget};
     #[test]
+    fn recycle_consent_does_not_cover_a_byte_change_with_the_same_item_count() {
+        use crate::win::recycle_bin::RecycleBinInfo;
+
+        let approved = RecycleBinInfo {
+            items: 2,
+            bytes: 42,
+        };
+        for bytes in [0, 41, 43] {
+            let actual = RecycleBinInfo { bytes, ..approved };
+            assert!(validate_recycle_bin(approved, actual, true).is_err());
+        }
+        assert!(validate_recycle_bin(approved, approved, true).is_ok());
+    }
+
+    #[test]
     fn deletes_regular_files_and_refuses_directories() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("cache.tmp");

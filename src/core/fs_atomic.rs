@@ -44,6 +44,9 @@ fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 /// parent alive when creating each child. Never create through a junction or
 /// a relative path. A missing directory with create=false is not an error.
 pub(crate) fn pin_directory(path: &Path, create: bool) -> Result<Option<GuardedPath>> {
+    if crate::config::app_directory_is_known(path) {
+        return crate::config::verified_app_directory(path, create);
+    }
     let prefixes = path_guard::checked_prefixes(path)?;
     let root = prefixes.first().context("missing volume root")?;
     let parent = GuardedPath::pin(root)?;
@@ -112,13 +115,42 @@ fn write_atomic_with(
         .ok_or_else(|| anyhow!("некорректный путь: {}", path.display()))?;
 
     path_guard::validate_child_name(name)?;
-    let parent_guard = pin_directory(parent, true)?.context("destination parent unavailable")?;
+    let parent_guard = match crate::config::pinned_app_parent(parent)? {
+        Some(guard) => guard,
+        None => pin_directory(parent, true)?.context("destination parent unavailable")?,
+    };
     // Capture the exact ordinary destination if one exists. Replacing an
     // existing name is authorized only if that object has not demonstrably
     // changed; a previously absent destination must never be replaced.
     let expected = destination_stamp(&parent_guard, name)?;
+    write_checked_child(&parent_guard, path, expected, counter, write)
+}
 
-    let (temp, mut file) = reserve_temp(&parent_guard, name, counter)
+/// A caller that has already parsed a file must supply that exact version.
+/// None means the leaf was absent in this same held parent, not "overwrite".
+pub(crate) fn write_json_if_unchanged<T: Serialize>(
+    parent: &GuardedPath,
+    name: &OsStr,
+    expected: Option<FileStamp>,
+    value: &T,
+) -> Result<()> {
+    path_guard::validate_child_name(name)?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    write_checked_child(parent, Path::new(name), expected, &TEMP_COUNTER, |f| {
+        f.write_all(&bytes)
+    })
+}
+
+fn write_checked_child(
+    parent_guard: &GuardedPath,
+    path: &Path,
+    expected: Option<FileStamp>,
+    counter: &AtomicU64,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<()> {
+    let name = path.file_name().context("missing destination name")?;
+    let parent = path.parent().context("invalid destination parent")?;
+    let (temp, mut file) = reserve_temp(parent_guard, name, counter)
         .with_context(|| format!("не удалось создать временный файл для {}", path.display()))?;
 
     let written = write(&mut file).and_then(|_| file.sync_all());
@@ -126,7 +158,7 @@ fn write_atomic_with(
         discard_reserved(&file, &parent.join(&temp));
         return Err(err).with_context(|| format!("не удалось записать {}", path.display()));
     }
-    let unchanged = destination_stamp(&parent_guard, name).and_then(|current| {
+    let unchanged = destination_stamp(parent_guard, name).and_then(|current| {
         if current == expected {
             Ok(())
         } else {
@@ -138,12 +170,15 @@ fn write_atomic_with(
         discard_reserved(&file, &parent.join(&temp));
         return Err(err).with_context(|| format!("нельзя заменить {}", path.display()));
     }
+    // With an existing target Win32 checks and renames separately; this is
+    // not an atomic compare-and-swap against an independent concurrent writer.
+    // For an absent target the native rename also forbids replacement.
     // A native rename might report an indeterminate failure after submitting
     // the operation. Never dispose the source handle after any such failure:
     // it might already be the published destination. Keep the reservation (or
     // completed destination) intact and surface the error instead.
     if let Err(err) =
-        super::fs_move::rename_handle_in_directory(&file, &parent_guard, name, expected.is_some())
+        super::fs_move::rename_handle_in_directory(&file, parent_guard, name, expected.is_some())
     {
         return Err(err).with_context(|| {
             format!(
