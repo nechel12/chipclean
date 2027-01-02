@@ -126,13 +126,23 @@ impl RollbackState {
     }
 
     pub fn start_scan(&mut self) {
+        self.start_scan_with(|| {
+            Job::spawn("chipclean-rollback-scan", |_cancel, tx| {
+                let _ = tx.send(Event::Scanned(Ok(rollback::scan_inventory())));
+            })
+        });
+    }
+
+    fn start_scan_with(&mut self, spawn: impl FnOnce() -> Job<Event>) {
         if self.is_busy() {
             return;
         }
+        // Do not display or offer actions on old observations while a new
+        // inventory is being loaded. Keep the separate operation report.
+        self.cancel_restore();
+        self.inventory = Inventory::default();
         self.busy = Some(Busy::Scan);
-        self.job = Some(Job::spawn("chipclean-rollback-scan", |_cancel, tx| {
-            let _ = tx.send(Event::Scanned(Ok(rollback::scan_inventory())));
-        }));
+        self.job = Some(spawn());
     }
 
     pub fn is_busy(&self) -> bool {
@@ -141,9 +151,12 @@ impl RollbackState {
 
     pub fn busy_label(&self) -> Option<&'static str> {
         self.busy.map(|busy| match busy {
-            Busy::Scan => "Сбор данных для отката…",
-            Busy::Preview => "Проверка выбранного .reg-бэкапа…",
-            Busy::Restore => "Восстановление…",
+            Busy::Scan => crate::i18n::tr("Сбор данных для отката…", "Loading recovery inventory…"),
+            Busy::Preview => crate::i18n::tr(
+                "Проверка выбранного .reg-бэкапа…",
+                "Checking the selected .reg backup…",
+            ),
+            Busy::Restore => crate::i18n::tr("Восстановление…", "Restoring…"),
         })
     }
 
@@ -160,7 +173,9 @@ impl RollbackState {
                         self.inventory = inventory;
                         self.loaded = true;
                     }
-                    Err(err) => self.set_error(err),
+                    Err(err) => {
+                        self.inventory = Inventory::unavailable(err);
+                    }
                 },
                 Event::Previewed(result) => match result {
                     Ok(backup) => {
@@ -185,9 +200,20 @@ impl RollbackState {
         if let Some(mut job) = self.job.take() {
             job.finish();
         }
+        let was_scanning = self.busy == Some(Busy::Scan);
         self.busy = None;
         if !finished {
-            self.set_error("Операция прервана: поток завершился неожиданно.".to_owned());
+            if was_scanning {
+                self.inventory = Inventory::unavailable(
+                    crate::i18n::tr(
+                        "Не удалось получить данные для отката: поток завершился без результата.",
+                        "Could not load recovery inventory: the worker ended without a result.",
+                    )
+                    .to_owned(),
+                );
+            } else {
+                self.set_error("Операция прервана: поток завершился неожиданно.".to_owned());
+            }
         }
         if rescan {
             self.start_scan();
@@ -310,5 +336,113 @@ impl RollbackState {
             text,
             is_error: true,
         });
+    }
+}
+
+#[cfg(test)]
+mod inventory_outcome_tests {
+    use super::*;
+    use crate::core::rollback::{InventoryRead, JournalEvent};
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn refresh_revokes_old_records_and_failed_worker_is_not_empty_success() {
+        let mut state = RollbackState::new();
+        state.confirm_ack = true;
+        state.inventory.traces_read = InventoryRead::Available;
+        state.inventory.journal_read = InventoryRead::Available;
+        state.inventory.journal.push(JournalEvent {
+            timestamp: None,
+            summary: "old fixture".into(),
+            detail: None,
+            backup: None,
+        });
+        let (release, wait) = mpsc::channel();
+        let (done, ready) = mpsc::channel();
+        state.start_scan_with(|| {
+            Job::spawn("inert-rollback-inventory", move |_, tx| {
+                wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                tx.send(Event::Scanned(Err("fixture read error".into())))
+                    .unwrap();
+                done.send(()).unwrap();
+            })
+        });
+        assert!(state.inventory.journal.is_empty());
+        assert!(!state.confirm_ack && state.pending.is_none());
+        assert_eq!(state.inventory.traces_read, InventoryRead::NotRead);
+        assert!(state.is_busy());
+        release.send(()).unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.poll();
+        assert!(!state.is_busy());
+        assert_eq!(state.inventory.traces_read, InventoryRead::Unavailable);
+        assert_eq!(state.inventory.traces_read.count(0), None);
+        assert_eq!(state.inventory.journal_read, InventoryRead::Unavailable);
+        assert_eq!(state.inventory.errors, ["fixture read error"]);
+        assert!(state.message.is_none());
+    }
+
+    #[test]
+    fn failed_inventory_retry_clears_only_scan_error_and_keeps_restore_report() {
+        let mut state = RollbackState::new();
+        state.set_ok("previous restore report".into());
+        let (done, ready) = mpsc::channel();
+        state.start_scan_with(|| {
+            Job::spawn("inert-rollback-failed-refresh", move |_, tx| {
+                tx.send(Event::Scanned(Err("refresh failed".into())))
+                    .unwrap();
+                done.send(()).unwrap();
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.poll();
+        assert_eq!(state.inventory.errors, ["refresh failed"]);
+        assert_eq!(state.inventory.registry_read.count(0), None);
+        let report = state.message.as_ref().unwrap();
+        assert_eq!(report.text, "previous restore report");
+        assert!(!report.is_error);
+
+        let (done, ready) = mpsc::channel();
+        state.start_scan_with(|| {
+            Job::spawn("inert-rollback-successful-refresh", move |_, tx| {
+                let inventory = Inventory {
+                    registry_read: InventoryRead::Available,
+                    ..Inventory::default()
+                };
+                tx.send(Event::Scanned(Ok(inventory))).unwrap();
+                done.send(()).unwrap();
+            })
+        });
+        assert!(state.inventory.errors.is_empty());
+        assert_eq!(state.inventory.registry_read, InventoryRead::NotRead);
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.poll();
+        assert_eq!(state.inventory.registry_read.count(0), Some(0));
+        assert!(state.inventory.errors.is_empty());
+        let report = state.message.as_ref().unwrap();
+        assert_eq!(report.text, "previous restore report");
+        assert!(!report.is_error);
+    }
+
+    #[test]
+    fn disconnected_inventory_worker_is_unavailable_not_empty() {
+        let mut state = RollbackState::new();
+        state.set_error("previous restore failure".into());
+        let (done, ready) = mpsc::channel();
+        state.start_scan_with(|| {
+            Job::spawn("inert-rollback-disconnect", move |_, tx| {
+                drop(tx);
+                done.send(()).unwrap();
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.poll();
+        assert!(!state.is_busy());
+        assert_eq!(state.inventory.traces_read, InventoryRead::Unavailable);
+        assert_eq!(state.inventory.traces_read.count(0), None);
+        assert_eq!(state.inventory.errors.len(), 1);
+        let report = state.message.as_ref().unwrap();
+        assert_eq!(report.text, "previous restore failure");
+        assert!(report.is_error);
     }
 }

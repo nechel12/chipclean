@@ -9,11 +9,12 @@ use crate::{
     app::Page,
     config,
     core::{
-        rollback::{JournalEvent, RegistryBackup},
+        rollback::{InventoryRead, JournalEvent, RegistryBackup},
         rollback_state::{RestoreRequest, RollbackState},
         startup::StartupEntry,
         traces::QuarantinedTrace,
     },
+    i18n::{self, Lang, tr},
     theme::*,
     ui::{common, format, widgets},
 };
@@ -114,33 +115,35 @@ fn summary(ui: &mut Ui, state: &mut RollbackState) {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(crate::trf!(
                             "{} .reg-бэкапов · {} в карантине · {} отключено",
-                            state.inventory.registry.len(),
-                            state.inventory.traces.len(),
-                            state.inventory.startup.len()
+                            ".reg backups: {} · quarantined: {} · disabled startup: {}",
+                            count_text(state.inventory.registry_read.count(state.inventory.registry.len())),
+                            count_text(state.inventory.traces_read.count(state.inventory.traces.len())),
+                            count_text(state.inventory.startup_read.count(state.inventory.startup.len()))
                         ))
                         .font(font_semibold(15.0))
                         .color(TEXT),
                     );
                     ui.add_space(2.0);
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(crate::trf!(
                             "Записей журнала: {}",
-                            state.inventory.journal.len()
+                            "Journal records: {}",
+                            count_text(state.inventory.journal_read.count(state.inventory.journal.len()))
                         ))
                         .font(font(10.5))
                         .color(TEXT_MUTED),
                     );
 
-                    if let Some(message) = &state.message {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&message.text)
-                                .font(font(9.5))
-                                .color(if message.is_error { ACCENT } else { SUCCESS }),
-                        );
-                    }
+                    ui.label(
+                        RichText::new(tr(
+                            "— означает, что источник ещё не прочитан или недоступен. Числа отражают полученные записи.",
+                            "— means the source has not been read or is unavailable. Counts refer to returned records.",
+                        ))
+                        .font(font(9.0))
+                        .color(TEXT_DIM),
+                    );
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -150,7 +153,7 @@ fn summary(ui: &mut Ui, state: &mut RollbackState) {
                         if let Some(label) = state.busy_label() {
                             ui.label(RichText::new(label).font(font(10.0)).color(TEXT_MUTED));
                         }
-                    } else if widgets::secondary_button_icon(ui, "Обновить", ph::ARROW_CLOCKWISE)
+                    } else if widgets::secondary_button_icon(ui, tr("Обновить", "Refresh"), ph::ARROW_CLOCKWISE)
                         .clicked()
                     {
                         state.start_scan();
@@ -163,13 +166,13 @@ fn summary(ui: &mut Ui, state: &mut RollbackState) {
                 ui.add_sized(
                     [360.0, 32.0],
                     egui::TextEdit::singleline(&mut state.query)
-                        .hint_text("Поиск по бэкапам, карантину, автозагрузке и журналу"),
+                        .hint_text(tr("Поиск по бэкапам, карантину, автозагрузке и журналу", "Search backups, quarantine, startup and journal")),
                 );
                 ui.add_space(8.0);
                 widgets::inline_hint(
                     ui,
                     ph::SHIELD_CHECK,
-                    "Восстановление всегда начинается с подтверждения.",
+                    tr("Восстановление всегда начинается с подтверждения.", "Restoration requires confirmation."),
                     TEXT_DIM,
                 );
             });
@@ -179,7 +182,7 @@ fn summary(ui: &mut Ui, state: &mut RollbackState) {
                 widgets::inline_hint(
                     ui,
                     ph::WARNING,
-                    "Показаны не все .reg-бэкапы: сработал лимит списка.",
+                    tr("Показаны не все .reg-бэкапы: сработал лимит списка.", "The .reg backup list reached its limit."),
                     WARNING,
                 );
             }
@@ -208,9 +211,15 @@ fn registry_section(ui: &mut Ui, state: &mut RollbackState) {
     section_title(
         ui,
         ph::FLOPPY_DISK,
-        "Реестр · .reg-бэкапы",
-        state.inventory.registry.len(),
+        tr("Реестр · .reg-бэкапы", "Registry · .reg backups"),
+        state
+            .inventory
+            .registry_read
+            .count(state.inventory.registry.len()),
     );
+    if source_status_hint(ui, state.inventory.registry_read) {
+        return;
+    }
 
     let query = state.query.trim().to_lowercase();
     let mut restore = None;
@@ -231,7 +240,10 @@ fn registry_section(ui: &mut Ui, state: &mut RollbackState) {
     if state.inventory.registry.is_empty() {
         empty_hint(
             ui,
-            "Пока нет .reg-бэкапов. Они появятся после чисток и правок реестра.",
+            tr(
+                "Среди полученных данных резервных копий не найдено. Недоступные записи могли быть пропущены.",
+                "No backups were reported among the readable data. Inaccessible entries may have been skipped.",
+            ),
         );
     } else if restore.is_none()
         && !state
@@ -240,7 +252,13 @@ fn registry_section(ui: &mut Ui, state: &mut RollbackState) {
             .iter()
             .any(|backup| matches_registry(backup, &query))
     {
-        empty_hint(ui, "По запросу бэкапы не найдены.");
+        empty_hint(
+            ui,
+            tr(
+                "В полученных записях совпадений нет.",
+                "No matches among the returned records.",
+            ),
+        );
     }
 
     if let Some(index) = restore
@@ -259,11 +277,17 @@ fn traces_section(ui: &mut Ui, state: &mut RollbackState) {
     section_title(
         ui,
         ph::FOOTPRINTS,
-        "Карантин следов",
-        state.inventory.traces.len(),
+        tr("Карантин следов", "Trace quarantine"),
+        state
+            .inventory
+            .traces_read
+            .count(state.inventory.traces.len()),
     );
+    if source_status_hint(ui, state.inventory.traces_read) {
+        return;
+    }
 
-    ui.label(RichText::new(crate::i18n::tr("В этом окне записи доступны только для просмотра. Данные восстановления сохранены; проверьте их перед ручным восстановлением.", "These records are read-only in this window. Recovery data is preserved; review it before manual restoration.")).font(font(9.5)).color(WARNING));
+    ui.label(RichText::new(crate::i18n::tr("В этом окне записи доступны только для просмотра. ChipClean не изменяет данные восстановления здесь.", "These records are read-only in this window. ChipClean does not modify recovery data here.")).font(font(9.5)).color(WARNING));
     let query = state.query.trim().to_lowercase();
     let mut restore = None;
     let mut shown = false;
@@ -280,9 +304,21 @@ fn traces_section(ui: &mut Ui, state: &mut RollbackState) {
     }
 
     if state.inventory.traces.is_empty() {
-        empty_hint(ui, "Карантин следов пуст.");
+        empty_hint(
+            ui,
+            tr(
+                "Хранилище не вернуло записей карантина.",
+                "The quarantine store returned no records.",
+            ),
+        );
     } else if !shown {
-        empty_hint(ui, "По запросу объекты карантина не найдены.");
+        empty_hint(
+            ui,
+            tr(
+                "В полученных записях совпадений нет.",
+                "No matches among the returned records.",
+            ),
+        );
     }
 
     if let Some(index) = restore
@@ -296,11 +332,17 @@ fn startup_section(ui: &mut Ui, state: &mut RollbackState) {
     section_title(
         ui,
         ph::ROCKET_LAUNCH,
-        "Отключённая автозагрузка",
-        state.inventory.startup.len(),
+        tr("Отключённая автозагрузка", "Disabled startup"),
+        state
+            .inventory
+            .startup_read
+            .count(state.inventory.startup.len()),
     );
+    if source_status_hint(ui, state.inventory.startup_read) {
+        return;
+    }
 
-    ui.label(RichText::new(crate::i18n::tr("В этом окне записи доступны только для просмотра. Данные восстановления сохранены; проверьте их перед ручным восстановлением.", "These records are read-only in this window. Recovery data is preserved; review it before manual restoration.")).font(font(9.5)).color(WARNING));
+    ui.label(RichText::new(crate::i18n::tr("В этом окне записи доступны только для просмотра. ChipClean не изменяет данные восстановления здесь.", "These records are read-only in this window. ChipClean does not modify recovery data here.")).font(font(9.5)).color(WARNING));
     let query = state.query.trim().to_lowercase();
     let mut restore = None;
     let mut shown = false;
@@ -317,9 +359,21 @@ fn startup_section(ui: &mut Ui, state: &mut RollbackState) {
     }
 
     if state.inventory.startup.is_empty() {
-        empty_hint(ui, "Отключённых записей автозагрузки нет.");
+        empty_hint(
+            ui,
+            tr(
+                "Не получено отключённых записей автозагрузки.",
+                "No disabled startup entries were returned.",
+            ),
+        );
     } else if !shown {
-        empty_hint(ui, "По запросу записи не найдены.");
+        empty_hint(
+            ui,
+            tr(
+                "В полученных записях совпадений нет.",
+                "No matches among the returned records.",
+            ),
+        );
     }
 
     if let Some(index) = restore
@@ -333,9 +387,15 @@ fn journal_section(ui: &mut Ui, state: &RollbackState) {
     section_title(
         ui,
         ph::NOTEBOOK,
-        "Последние операции · журнал",
-        state.inventory.journal.len(),
+        tr("Последние операции · журнал", "Recent operations · journal"),
+        state
+            .inventory
+            .journal_read
+            .count(state.inventory.journal.len()),
     );
+    if source_status_hint(ui, state.inventory.journal_read) {
+        return;
+    }
 
     let query = state.query.trim().to_lowercase();
     let mut shown = false;
@@ -350,13 +410,58 @@ fn journal_section(ui: &mut Ui, state: &RollbackState) {
     }
 
     if state.inventory.journal.is_empty() {
-        empty_hint(ui, "Журнал пока пуст.");
+        empty_hint(
+            ui,
+            tr(
+                "Не получено читаемых записей журнала.",
+                "No readable journal entries were returned.",
+            ),
+        );
     } else if !shown {
-        empty_hint(ui, "По запросу записи журнала не найдены.");
+        empty_hint(
+            ui,
+            tr(
+                "В полученных записях совпадений нет.",
+                "No matches among the returned records.",
+            ),
+        );
     }
 }
 
-fn section_title(ui: &mut Ui, icon: &str, title: &str, count: usize) {
+fn count_text(count: Option<usize>) -> String {
+    count.map_or_else(|| "—".to_owned(), |value| value.to_string())
+}
+
+fn read_status_copy(lang: Lang, read: InventoryRead) -> Option<(&'static str, bool)> {
+    match read {
+        InventoryRead::Available => None,
+        InventoryRead::NotRead => Some((
+            lang.pick("Нет текущих данных источника.", "No current source data."),
+            false,
+        )),
+        InventoryRead::Unavailable => Some((
+            lang.pick(
+                "Источник не удалось прочитать. Количество неизвестно; проверьте ошибки.",
+                "The source could not be read. The count is unknown; review the errors.",
+            ),
+            true,
+        )),
+    }
+}
+
+fn source_status_hint(ui: &mut Ui, read: InventoryRead) -> bool {
+    let Some((text, warning)) = read_status_copy(i18n::current(), read) else {
+        return false;
+    };
+    if warning {
+        widgets::inline_hint(ui, ph::WARNING, text, WARNING);
+    } else {
+        empty_hint(ui, text);
+    }
+    true
+}
+
+fn section_title(ui: &mut Ui, icon: &str, title: &str, count: Option<usize>) {
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(icon)
@@ -365,7 +470,7 @@ fn section_title(ui: &mut Ui, icon: &str, title: &str, count: usize) {
         );
         ui.label(RichText::new(title).font(font_semibold(12.0)).color(TEXT));
         ui.label(
-            RichText::new(count.to_string())
+            RichText::new(count_text(count))
                 .font(font(10.0))
                 .color(TEXT_DIM),
         );
@@ -889,4 +994,26 @@ fn shorten(text: &str, max_chars: usize) -> String {
     let mut shortened: String = text.chars().take(max_chars).collect();
     shortened.push('…');
     shortened
+}
+
+#[cfg(test)]
+mod inventory_status_copy_tests {
+    use super::*;
+    #[test]
+    fn unavailable_and_pending_counts_are_unknown_not_empty() {
+        assert_eq!(count_text(InventoryRead::NotRead.count(0)), "—");
+        assert_eq!(count_text(InventoryRead::Unavailable.count(0)), "—");
+        assert_eq!(count_text(InventoryRead::Available.count(0)), "0");
+        for lang in [Lang::Ru, Lang::En] {
+            let (pending, pending_warning) =
+                read_status_copy(lang, InventoryRead::NotRead).unwrap();
+            let (failed, failed_warning) =
+                read_status_copy(lang, InventoryRead::Unavailable).unwrap();
+            assert_ne!(pending, failed);
+            assert!(!pending_warning);
+            assert!(failed_warning);
+            assert!(failed.contains(lang.pick("неизвестно", "unknown")));
+            assert!(read_status_copy(lang, InventoryRead::Available).is_none());
+        }
+    }
 }

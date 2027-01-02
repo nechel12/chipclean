@@ -77,14 +77,47 @@ pub struct JournalEvent {
     pub backup: Option<PathBuf>,
 }
 
+/// Per-source read outcome. Available means this loader returned records;
+/// it is not proof that every physical file or registry entry was readable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum InventoryRead {
+    #[default]
+    NotRead,
+    Available,
+    Unavailable,
+}
+
+impl InventoryRead {
+    pub(crate) fn count(self, returned: usize) -> Option<usize> {
+        (self == Self::Available).then_some(returned)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Inventory {
     pub registry: Vec<RegistryBackup>,
     pub traces: Vec<QuarantinedTrace>,
     pub startup: Vec<StartupEntry>,
     pub journal: Vec<JournalEvent>,
+    pub(crate) registry_read: InventoryRead,
+    pub(crate) traces_read: InventoryRead,
+    pub(crate) startup_read: InventoryRead,
+    pub(crate) journal_read: InventoryRead,
     pub errors: Vec<String>,
     pub truncated: bool,
+}
+
+impl Inventory {
+    pub(crate) fn unavailable(error: String) -> Self {
+        Self {
+            registry_read: InventoryRead::Unavailable,
+            traces_read: InventoryRead::Unavailable,
+            startup_read: InventoryRead::Unavailable,
+            journal_read: InventoryRead::Unavailable,
+            errors: vec![error],
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -100,48 +133,76 @@ pub fn target_display(target: &BackupTarget) -> String {
     }
 }
 
+fn read_inventory_source<T>(
+    result: Result<T>,
+    status: &mut InventoryRead,
+    errors: &mut Vec<String>,
+    label: &str,
+) -> Option<T> {
+    match result {
+        Ok(records) => {
+            *status = InventoryRead::Available;
+            Some(records)
+        }
+        Err(err) => {
+            *status = InventoryRead::Unavailable;
+            errors.push(format!("{label}: {err:#}"));
+            None
+        }
+    }
+}
+
 pub fn scan_inventory() -> Inventory {
     let mut inventory = Inventory::default();
 
-    match scan_registry_backups() {
-        Ok((backups, truncated)) => {
-            inventory.registry = backups;
-            inventory.truncated = truncated;
-        }
-        Err(err) => inventory
-            .errors
-            .push(format!("Не удалось прочитать .reg-бэкапы: {err}")),
+    if let Some((backups, truncated)) = read_inventory_source(
+        scan_registry_backups(),
+        &mut inventory.registry_read,
+        &mut inventory.errors,
+        "Не удалось прочитать .reg-бэкапы",
+    ) {
+        inventory.registry = backups;
+        inventory.truncated = truncated;
     }
-
-    match traces::load_quarantine() {
-        Ok(store) => inventory.traces = store.entries,
-        Err(err) => inventory
-            .errors
-            .push(format!("Не удалось прочитать карантин следов: {err}")),
+    if let Some(store) = read_inventory_source(
+        traces::load_quarantine(),
+        &mut inventory.traces_read,
+        &mut inventory.errors,
+        "Не удалось прочитать карантин следов",
+    ) {
+        inventory.traces = store.entries;
     }
-
-    match startup::scan_entries() {
-        Ok(entries) => {
-            inventory.startup = entries.into_iter().filter(|entry| !entry.enabled).collect()
-        }
-        Err(err) => inventory.errors.push(format!(
-            "Не удалось прочитать отключённую автозагрузку: {err}"
-        )),
+    if let Some(entries) = read_inventory_source(
+        startup::scan_entries(),
+        &mut inventory.startup_read,
+        &mut inventory.errors,
+        "Не удалось прочитать отключённую автозагрузку",
+    ) {
+        inventory.startup = entries.into_iter().filter(|entry| !entry.enabled).collect();
     }
-
-    match recent_journal(JOURNAL_LIMIT) {
-        Ok(events) => inventory.journal = events,
-        Err(err) => inventory
-            .errors
-            .push(format!("Не удалось прочитать журнал операций: {err}")),
+    if let Some(events) = read_inventory_source(
+        recent_journal(JOURNAL_LIMIT),
+        &mut inventory.journal_read,
+        &mut inventory.errors,
+        "Не удалось прочитать журнал операций",
+    ) {
+        inventory.journal = events;
     }
-
     inventory
+}
+
+fn backup_root_present(metadata: std::io::Result<fs::Metadata>) -> Result<bool> {
+    match metadata {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => bail!("backup inventory root is not a directory"),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).context("could not read backup inventory root metadata"),
+    }
 }
 
 fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
     let root = config::backups_dir();
-    if !root.is_dir() {
+    if !backup_root_present(fs::symlink_metadata(&root))? {
         return Ok((Vec::new(), false));
     }
 
@@ -149,9 +210,8 @@ fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
     for entry in WalkDir::new(&root)
         .max_depth(WALK_DEPTH)
         .follow_links(false)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
     {
+        let entry = entry.context("could not enumerate registry backup inventory")?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -164,8 +224,9 @@ fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
         }
         let modified = entry
             .metadata()
+            .context("could not read registry backup file metadata")?
+            .modified()
             .ok()
-            .and_then(|metadata| metadata.modified().ok())
             .map(DateTime::<Utc>::from);
         candidates.push((entry.path().to_path_buf(), modified));
     }
@@ -176,12 +237,12 @@ fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
 
     let mut backups = Vec::new();
     for (path, _) in candidates {
-        match read_backup(&root, &path) {
-            Ok(backup) => backups.push(backup),
-            Err(err) => {
-                tracing::warn!(%err, path = %path.display(), "failed to read registry backup");
-            }
-        }
+        // A missing/unreadable record is not an empty, successfully read source.
+        // Leave the files untouched; the user can refresh after the error clears.
+        backups.push(
+            read_backup(&root, &path)
+                .with_context(|| format!("could not read registry backup {}", path.display()))?,
+        );
     }
     Ok((backups, truncated))
 }
@@ -910,5 +971,54 @@ mod tests {
             value_deletes: 0,
         };
         assert!(restore_registry_at(&backup, dir.path()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod inventory_read_tests {
+    use super::*;
+
+    #[test]
+    fn backup_root_absence_and_failed_metadata_are_distinct() {
+        let missing = std::io::Error::from(ErrorKind::NotFound);
+        assert!(!backup_root_present(Err(missing)).unwrap());
+
+        let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        assert!(backup_root_present(Err(denied)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(backup_root_present(fs::symlink_metadata(dir.path())).unwrap());
+        let ordinary_file = dir.path().join("not-a-directory");
+        fs::write(&ordinary_file, b"fixture").unwrap();
+        assert!(backup_root_present(fs::symlink_metadata(ordinary_file)).is_err());
+    }
+
+    #[test]
+    fn unavailable_source_is_not_the_same_as_a_read_empty_source() {
+        let mut inventory = Inventory::default();
+        assert_eq!(inventory.traces_read.count(0), None);
+        let failed = read_inventory_source::<Vec<u8>>(
+            Err(anyhow::anyhow!("inert denied fixture")),
+            &mut inventory.traces_read,
+            &mut inventory.errors,
+            "fixture",
+        );
+        assert!(failed.is_none());
+        assert_eq!(inventory.traces_read, InventoryRead::Unavailable);
+        assert_eq!(inventory.traces_read.count(0), None);
+        assert_eq!(inventory.errors.len(), 1);
+        assert_eq!(inventory.errors[0], "fixture: inert denied fixture");
+        assert_eq!(inventory.registry_read, InventoryRead::NotRead);
+
+        let empty = read_inventory_source(
+            Ok(Vec::<u8>::new()),
+            &mut inventory.registry_read,
+            &mut inventory.errors,
+            "empty fixture",
+        );
+        assert_eq!(empty, Some(Vec::new()));
+        assert_eq!(inventory.registry_read, InventoryRead::Available);
+        assert_eq!(inventory.registry_read.count(0), Some(0));
+        assert_eq!(inventory.traces_read.count(0), None);
     }
 }
