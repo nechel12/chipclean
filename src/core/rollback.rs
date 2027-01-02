@@ -108,12 +108,13 @@ pub struct Inventory {
 }
 
 impl Inventory {
-    pub(crate) fn unavailable() -> Self {
+    pub(crate) fn unavailable(error: String) -> Self {
         Self {
             registry_read: InventoryRead::Unavailable,
             traces_read: InventoryRead::Unavailable,
             startup_read: InventoryRead::Unavailable,
             journal_read: InventoryRead::Unavailable,
+            errors: vec![error],
             ..Self::default()
         }
     }
@@ -145,7 +146,7 @@ fn read_inventory_source<T>(
         }
         Err(err) => {
             *status = InventoryRead::Unavailable;
-            errors.push(format!("{label}: {err}"));
+            errors.push(format!("{label}: {err:#}"));
             None
         }
     }
@@ -190,9 +191,18 @@ pub fn scan_inventory() -> Inventory {
     inventory
 }
 
+fn backup_root_present(metadata: std::io::Result<fs::Metadata>) -> Result<bool> {
+    match metadata {
+        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(_) => bail!("backup inventory root is not a directory"),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).context("could not read backup inventory root metadata"),
+    }
+}
+
 fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
     let root = config::backups_dir();
-    if !root.is_dir() {
+    if !backup_root_present(fs::symlink_metadata(&root))? {
         return Ok((Vec::new(), false));
     }
 
@@ -200,9 +210,8 @@ fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
     for entry in WalkDir::new(&root)
         .max_depth(WALK_DEPTH)
         .follow_links(false)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
     {
+        let entry = entry.context("could not enumerate registry backup inventory")?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -215,8 +224,9 @@ fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
         }
         let modified = entry
             .metadata()
+            .context("could not read registry backup file metadata")?
+            .modified()
             .ok()
-            .and_then(|metadata| metadata.modified().ok())
             .map(DateTime::<Utc>::from);
         candidates.push((entry.path().to_path_buf(), modified));
     }
@@ -227,12 +237,12 @@ fn scan_registry_backups() -> Result<(Vec<RegistryBackup>, bool)> {
 
     let mut backups = Vec::new();
     for (path, _) in candidates {
-        match read_backup(&root, &path) {
-            Ok(backup) => backups.push(backup),
-            Err(err) => {
-                tracing::warn!(%err, path = %path.display(), "failed to read registry backup");
-            }
-        }
+        // A missing/unreadable record is not an empty, successfully read source.
+        // Leave the files untouched; the user can refresh after the error clears.
+        backups.push(
+            read_backup(&root, &path)
+                .with_context(|| format!("could not read registry backup {}", path.display()))?,
+        );
     }
     Ok((backups, truncated))
 }
@@ -967,6 +977,21 @@ mod tests {
 #[cfg(test)]
 mod inventory_read_tests {
     use super::*;
+
+    #[test]
+    fn backup_root_absence_and_failed_metadata_are_distinct() {
+        let missing = std::io::Error::from(ErrorKind::NotFound);
+        assert!(!backup_root_present(Err(missing)).unwrap());
+
+        let denied = std::io::Error::from(ErrorKind::PermissionDenied);
+        assert!(backup_root_present(Err(denied)).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        assert!(backup_root_present(fs::symlink_metadata(dir.path())).unwrap());
+        let ordinary_file = dir.path().join("not-a-directory");
+        fs::write(&ordinary_file, b"fixture").unwrap();
+        assert!(backup_root_present(fs::symlink_metadata(ordinary_file)).is_err());
+    }
 
     #[test]
     fn unavailable_source_is_not_the_same_as_a_read_empty_source() {

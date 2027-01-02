@@ -144,15 +144,6 @@ fn summary(ui: &mut Ui, state: &mut RollbackState) {
                         .font(font(9.0))
                         .color(TEXT_DIM),
                     );
-
-                    if let Some(message) = &state.message {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&message.text)
-                                .font(font(9.5))
-                                .color(if message.is_error { ACCENT } else { SUCCESS }),
-                        );
-                    }
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
