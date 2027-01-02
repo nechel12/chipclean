@@ -17,7 +17,7 @@ pub const ACCENT_DARK: Color32 = Color32::from_rgb(184, 52, 57);
 pub const ACCENT_SOFT: Color32 = Color32::from_rgb(52, 22, 26);
 pub const TEXT: Color32 = Color32::from_rgb(236, 236, 240);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 148, 160);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(104, 104, 116);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(132, 132, 145);
 pub const SUCCESS: Color32 = Color32::from_rgb(70, 196, 138);
 pub const WARNING: Color32 = Color32::from_rgb(232, 163, 61);
 pub const ERROR: Color32 = Color32::from_rgb(229, 72, 77);
@@ -91,12 +91,12 @@ fn visuals() -> Visuals {
 
     visuals.widgets.hovered.bg_fill = SURFACE_3;
     visuals.widgets.hovered.weak_bg_fill = SURFACE_3;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_HOVER);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
 
-    visuals.widgets.active.bg_fill = ACCENT;
-    visuals.widgets.active.weak_bg_fill = ACCENT;
+    visuals.widgets.active.bg_fill = ACCENT_DARK;
+    visuals.widgets.active.weak_bg_fill = ACCENT_DARK;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.active.corner_radius = CornerRadius::same(9);

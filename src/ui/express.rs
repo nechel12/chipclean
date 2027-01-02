@@ -8,7 +8,7 @@ use crate::{
         privacy_state::PrivacyState, startup_state::StartupState, state::CleanupState,
         tweaks_state::TweaksState,
     },
-    i18n::{t, tr},
+    i18n::tr,
     theme::*,
     ui::{common, format, widgets},
 };
@@ -125,11 +125,6 @@ pub fn show(
         }
         ui.vertical(|ui| {
             ui.label(
-                RichText::new(t("express_check"))
-                    .font(font_semibold(14.0))
-                    .color(TEXT),
-            );
-            ui.label(
                 RichText::new(tr(
                     "Одной кнопкой: скан системы, личные данные и автозагрузка.",
                     "Scan system files, privacy data and startup together.",
@@ -216,8 +211,8 @@ fn card_cleanup(ui: &mut Ui, cleanup: &CleanupState) -> bool {
         ph::BROOM,
         tr("Очистка системы", "System cleanup"),
         &crate::trf!(
-            "Найдено категорий: {}",
-            "Categories found: {}",
+            "Просканировано категорий: {}",
+            "Categories scanned: {}",
             cleanup.results.len()
         ),
         status,

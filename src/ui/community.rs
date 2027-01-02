@@ -1,9 +1,6 @@
 use std::process::Command;
 
-use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Margin, Rect, RichText,
-    Sense, Stroke, Ui, Vec2,
-};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Stroke, Ui};
 use egui_phosphor::regular as ph;
 
 use crate::{
@@ -18,6 +15,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut CommunityState) {
+    let was_open = CAN_APPLY_RULES && state.pending_clean;
     state.ensure_loaded();
     common::page_header(ui, Page::Community);
 
@@ -36,7 +34,12 @@ pub fn show(ui: &mut Ui, state: &mut CommunityState) {
             }
         });
 
-    if CAN_APPLY_RULES && state.pending_clean {
+    if widgets::modal_ready(
+        ui.ctx(),
+        "community",
+        was_open,
+        CAN_APPLY_RULES && state.pending_clean,
+    ) {
         confirmation_modal(ui.ctx(), state);
     }
 }
@@ -168,7 +171,7 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
         .corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -189,9 +192,11 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
                         .color(TEXT_MUTED),
                     );
                 });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
                     if state.is_scanning() || state.is_cleaning() {
-                        if widgets::secondary_button(ui, "Отмена").clicked() {
+                        if widgets::secondary_button(ui, crate::i18n::tr("Отмена", "Cancel"))
+                            .clicked()
+                        {
                             if state.is_scanning() {
                                 state.cancel_scan();
                             } else {
@@ -202,19 +207,23 @@ fn summary(ui: &mut Ui, state: &mut CommunityState) {
                         if widgets::danger_button(
                             ui,
                             if CAN_APPLY_RULES {
-                                "Очистить выбранное"
+                                crate::i18n::tr("Очистить выбранное", "Clean selected")
                             } else {
-                                "Только проверка"
+                                crate::i18n::tr("Только проверка", "Scan only")
                             },
                             CAN_APPLY_RULES && (files > 0 || registry > 0),
                         )
                         .clicked()
+                            && CAN_APPLY_RULES
                         {
                             state.request_clean();
                         }
-                        ui.add_space(8.0);
-                        if widgets::secondary_button_icon(ui, "Проверить", ph::MAGNIFYING_GLASS)
-                            .clicked()
+                        if widgets::secondary_button_icon(
+                            ui,
+                            crate::i18n::tr("Проверить", "Scan"),
+                            ph::MAGNIFYING_GLASS,
+                        )
+                        .clicked()
                         {
                             state.scan();
                         }
@@ -353,108 +362,32 @@ fn sections(ui: &mut Ui, state: &mut CommunityState) {
 }
 
 fn target_row(ui: &mut Ui, target: &DataTarget, scan: Option<&TargetScan>, selected: bool) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::click());
-    if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(7), SURFACE_2);
+    let scan_risk = scan.is_some_and(|s| s.risky_count > 0 || s.blocked_count > 0);
+    let warning = target.warning.is_some() || scan_risk || scan.is_some_and(|s| s.errors > 0);
+    let size = format::target_scan_summary(scan);
+    let mut summary = target.summary.clone();
+    if let Some(message) = &target.warning {
+        summary.push('\n');
+        summary.push_str(message);
     }
-
-    let checkbox =
-        Rect::from_center_size(rect.left_center() + Vec2::new(16.0, 0.0), Vec2::splat(17.0));
-    if selected {
-        ui.painter()
-            .rect_filled(checkbox, CornerRadius::same(5), ACCENT);
-        ui.painter().text(
-            checkbox.center(),
-            Align2::CENTER_CENTER,
-            ph::CHECK,
-            FontId::new(10.0, FontFamily::Proportional),
-            Color32::WHITE,
-        );
-    } else {
-        ui.painter()
-            .rect_filled(checkbox, CornerRadius::same(5), BORDER);
-        ui.painter()
-            .rect_filled(checkbox.shrink(1.0), CornerRadius::same(4), BG);
+    if scan_risk {
+        summary.push('\n');
+        summary.push_str(crate::i18n::tr(
+            "Есть пути вне безопасных каталогов или защищённые пути.",
+            "Contains paths outside safe locations or protected paths.",
+        ));
     }
-
-    let scan_risk = scan.is_some_and(|scan| scan.risky_count > 0 || scan.blocked_count > 0);
-    let warning = target.warning.is_some() || scan_risk;
-    ui.painter().text(
-        rect.left_center() + Vec2::new(42.0, 0.0),
-        Align2::LEFT_CENTER,
+    widgets::selectable_row(
+        ui,
         if warning { ph::WARNING } else { ph::BROOM },
-        FontId::new(14.0, FontFamily::Proportional),
+        &target.title,
+        &summary,
+        selected,
+        true,
         if warning { WARNING } else { TEXT_DIM },
-    );
-    ui.painter().text(
-        egui::pos2(rect.left() + 62.0, rect.center().y - 7.0),
-        Align2::LEFT_CENTER,
-        shorten(&target.title, 86),
-        font(10.0),
-        TEXT,
-    );
-    ui.painter().text(
-        egui::pos2(rect.left() + 62.0, rect.center().y + 7.0),
-        Align2::LEFT_CENTER,
-        &target.summary,
-        font(8.0),
-        TEXT_DIM,
-    );
-
-    let size = scan
-        .map(|scan| {
-            if scan.bytes > 0 || scan.registry > 0 {
-                format!(
-                    "{}{}",
-                    format::bytes(scan.bytes),
-                    if scan.registry > 0 {
-                        format!(" · {}", scan.registry)
-                    } else {
-                        String::new()
-                    }
-                )
-            } else {
-                "—".to_owned()
-            }
-        })
-        .unwrap_or_else(|| "не проверено".to_owned());
-    ui.painter().text(
-        egui::pos2(rect.right() - 12.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        size,
-        font(9.0),
-        TEXT_DIM,
-    );
-
-    let response = response
-        .on_hover_text(format!(
-            "{}\n{}{}{}",
-            target.title,
-            target.summary,
-            target
-                .warning
-                .as_ref()
-                .map(|warning| format!("\nВнимание: {warning}"))
-                .unwrap_or_default(),
-            if scan_risk {
-                "\nЕсть пути вне безопасных каталогов или защищённые пути."
-            } else {
-                ""
-            }
-        ))
-        .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::Checkbox,
-            true,
-            selected,
-            format!("{} — {}", target.title, target.summary),
-        )
-    });
-    widgets::focus_ring(ui, &response, rect, 7);
-    response.clicked()
+        Some(&size),
+    )
+    .clicked()
 }
 
 fn confirmation_modal(ctx: &egui::Context, state: &mut CommunityState) {
@@ -592,15 +525,14 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut CommunityState) {
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if widgets::secondary_button(ui, "Отмена").clicked() {
+                        action = ModalAction::Cancel;
+                    }
                     let can_clean = state.confirm_ack && (risky == 0 || state.risk_ack);
                     if widgets::danger_button(ui, "Очистить по базе", can_clean).clicked()
                     {
                         action = ModalAction::Confirm;
-                    }
-                    ui.add_space(8.0);
-                    if widgets::secondary_button(ui, "Отмена").clicked() {
-                        action = ModalAction::Cancel;
                     }
                 });
             });
@@ -620,15 +552,6 @@ fn open_database_page() {
     let _ = Command::new("cmd")
         .args(["/C", "start", "", "https://github.com/MoscaDotTo/Winapp2"])
         .spawn();
-}
-
-fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_owned();
-    }
-    let mut shortened: String = text.chars().take(max).collect();
-    shortened.push('…');
-    shortened
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

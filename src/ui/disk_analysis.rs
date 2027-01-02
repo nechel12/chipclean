@@ -39,10 +39,17 @@ pub fn show(ui: &mut Ui, state: &mut DiskAnalysisState) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if state.top_files.is_empty() {
-                ui.label(tr(
-                    "Доступные для чтения файлы не найдены.",
-                    "No readable files found.",
-                ));
+                ui.label(if state.cancelled {
+                    tr(
+                        "До отмены файлы не прочитаны.",
+                        "No files were read before cancellation.",
+                    )
+                } else {
+                    tr(
+                        "Доступные для чтения файлы не найдены.",
+                        "No readable files found.",
+                    )
+                });
             } else {
                 for entry in state.top_files.iter().take(150) {
                     file_row(ui, entry);
@@ -199,14 +206,36 @@ fn summary(ui: &mut Ui, state: &DiskAnalysisState) {
 }
 
 fn file_row(ui: &mut Ui, entry: &crate::core::disk_analysis::DiskFileEntry) {
-    // Native labels supply accessible names and let long file paths wrap;
-    // fixed painter offsets previously overlapped file name, path and size.
     let path = entry.path.display().to_string();
-    ui.label(RichText::new(&path).font(font(10.5)).color(TEXT))
-        .on_hover_text(&path);
-    ui.label(
-        RichText::new(format::bytes(entry.size))
-            .font(font_semibold(10.5))
-            .color(TEXT_MUTED),
-    );
+    let name = entry
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    let parent = entry
+        .path
+        .parent()
+        .map(|parent| parent.display().to_string())
+        .unwrap_or_default();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+        ui.label(
+            RichText::new(format::bytes(entry.size))
+                .font(font_semibold(12.0))
+                .color(TEXT),
+        );
+        ui.vertical(|ui| {
+            ui.add(
+                egui::Label::new(RichText::new(&name).font(font_semibold(12.0)).color(TEXT))
+                    .wrap()
+                    .selectable(true),
+            )
+            .on_hover_text(&path);
+            ui.add(
+                egui::Label::new(RichText::new(&parent).font(font(11.0)).color(TEXT_MUTED))
+                    .wrap()
+                    .selectable(true),
+            )
+            .on_hover_text(&path);
+        });
+    });
 }

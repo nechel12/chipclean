@@ -20,6 +20,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
+    let was_open = cleanup.pending_cleanup.is_some();
     common::page_header(ui, Page::Cleanup);
 
     summary(ui, cleanup, settings);
@@ -79,19 +80,26 @@ pub fn show(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
             });
     }
 
-    if cleanup.pending_cleanup.is_some() {
-        if cleanup.confirmation_matches(settings.downloads_older_than_days) {
-            confirmation_modal(ui.ctx(), cleanup, settings.downloads_older_than_days);
-        } else {
-            cleanup.cancel_cleanup_confirmation();
-            cleanup.clean = CleanState::Failed(
-                tr(
-                    "Выбор или настройки изменились. Подтвердите новый план после сканирования.",
-                    "The selection or settings changed. Scan and confirm a new plan.",
-                )
-                .to_owned(),
-            );
-        }
+    if cleanup.pending_cleanup.is_some()
+        && !cleanup.confirmation_matches(settings.downloads_older_than_days)
+    {
+        cleanup.cancel_cleanup_confirmation();
+        cleanup.clean = CleanState::Failed(
+            tr(
+                "Выбор или настройки изменились. Подтвердите новый план после сканирования.",
+                "The selection or settings changed. Scan and confirm a new plan.",
+            )
+            .to_owned(),
+        );
+    }
+
+    if widgets::modal_ready(
+        ui.ctx(),
+        "cleanup",
+        was_open,
+        cleanup.pending_cleanup.is_some(),
+    ) {
+        confirmation_modal(ui.ctx(), cleanup, settings.downloads_older_than_days);
     }
 }
 
@@ -102,7 +110,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     let heading = if cleanup.results.is_empty() {
                         format!(
@@ -127,8 +135,7 @@ fn summary(ui: &mut Ui, cleanup: &mut CleanupState, settings: &mut Settings) {
                     status_line(ui, cleanup);
                 });
 
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
+                ui.horizontal_wrapped(
                     |ui| {
                         let scanning = cleanup.is_scanning();
                         let cleaning = cleanup.is_cleaning();
@@ -646,10 +653,11 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let needs_ack = has_sensitive || has_advanced || has_bulk;
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::secondary_button(ui, "Отмена").clicked() {
+                            action = Action::Cancel;
+                        }
+                        let needs_ack = has_sensitive || has_advanced || has_bulk;
                             let label = if needs_ack { "Продолжить" } else { "Очистить" };
                             if widgets::primary_button(ui, label, ph::TRASH, true).clicked() {
                                 action = if needs_ack {
@@ -658,12 +666,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                                     Action::Start
                                 };
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Отмена").clicked() {
-                                action = Action::Cancel;
-                            }
-                        },
-                    );
+});
                 });
             }
             ConfirmStage::Sensitive => {
@@ -739,10 +742,11 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let label = if has_advanced || has_bulk {
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::secondary_button(ui, "Назад").clicked() {
+                            action = Action::Back;
+                        }
+                        let label = if has_advanced || has_bulk {
                                 "Продолжить"
                             } else {
                                 "Удалить"
@@ -762,12 +766,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                                     Action::Start
                                 };
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Назад").clicked() {
-                                action = Action::Back;
-                            }
-                        },
-                    );
+});
                 });
             }
             ConfirmStage::Advanced => {
@@ -838,10 +837,11 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if widgets::primary_button(
+                    ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Назад").clicked() {
+                                action = Action::Back;
+                            }
+if widgets::primary_button(
                                 ui,
                                 if has_bulk { "Продолжить" } else { "Удалить" },
                                 ph::TRASH,
@@ -852,12 +852,7 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                             {
                                 action = if has_bulk { Action::Next } else { Action::Start };
                             }
-                            ui.add_space(8.0);
-                            if widgets::secondary_button(ui, "Назад").clicked() {
-                                action = Action::Back;
-                            }
-                        },
-                    );
+});
                 });
             }
             ConfirmStage::Bulk => {
@@ -871,10 +866,15 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 widgets::confirmation_checkbox(ui, &mut cleanup.bulk_ack, tr("Я отдельно подтверждаю полное удаление текущего содержимого корзины", "I separately confirm deleting all current Recycle Bin contents."));
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if widgets::primary_button(ui, "Очистить", ph::TRASH, cleanup.bulk_ack).clicked() && cleanup.bulk_ack { action = Action::Start; }
-                        ui.add_space(8.0);
-                        if widgets::secondary_button(ui, "Назад").clicked() { action = Action::Back; }
+                    ui.horizontal_wrapped(|ui| {
+                        if widgets::secondary_button(ui, tr("Назад", "Back")).clicked() {
+                            action = Action::Back;
+                        }
+                        if widgets::primary_button(
+                            ui, tr("Очистить", "Empty"), ph::TRASH, cleanup.bulk_ack,
+                        ).clicked() && cleanup.bulk_ack {
+                            action = Action::Start;
+                        }
                     });
                 });
             }
@@ -962,6 +962,9 @@ fn confirmation_modal(ctx: &egui::Context, cleanup: &mut CleanupState, downloads
                 cleanup.clean = CleanState::Failed(err);
             }
         }
+    }
+    if cleanup.pending_cleanup.is_some_and(|next| next != stage) {
+        widgets::modal_ready(ctx, "cleanup", false, true);
     }
 }
 
@@ -1074,13 +1077,13 @@ fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(ph::WARNING)
                         .font(FontId::new(13.0, FontFamily::Proportional))
                         .color(color),
                 );
-                ui.label(RichText::new(text).font(font(9.5)).color(color));
+                ui.add(egui::Label::new(RichText::new(text).font(font(11.0)).color(color)).wrap());
             });
         });
 }

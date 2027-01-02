@@ -48,10 +48,6 @@ fn records_in(lang: Lang, count: u64) -> String {
     }
 }
 
-pub fn visits(count: u64) -> String {
-    visits_in(i18n::current(), count)
-}
-
 fn visits_in(lang: Lang, count: u64) -> String {
     match lang {
         Lang::Ru => plural(count, "посещение", "посещения", "посещений"),
@@ -87,6 +83,109 @@ fn elapsed_in(lang: Lang, duration: Duration) -> String {
         format!("{} {}", duration.as_millis(), lang.pick("мс", "ms"))
     } else {
         format!("{:.1} {}", duration.as_secs_f64(), lang.pick("с", "s"))
+    }
+}
+
+/// Distinguish an unavailable or incomplete target from a complete empty scan.
+/// Zero-length files still count as files; blocked paths and failed reads must
+/// not be represented by the same dash as an empty result.
+pub fn target_scan_summary(scan: Option<&crate::core::privacy::TargetScan>) -> String {
+    target_scan_summary_in(i18n::current(), scan)
+}
+
+fn target_scan_summary_in(lang: Lang, scan: Option<&crate::core::privacy::TargetScan>) -> String {
+    let Some(scan) = scan else {
+        return lang.pick("Не проверено", "Not scanned").to_owned();
+    };
+    let mut parts = Vec::new();
+    if scan.files > 0 {
+        parts.push(files_in(lang, scan.files));
+        parts.push(bytes_in(lang, scan.bytes));
+    } else if scan.bytes > 0 {
+        parts.push(bytes_in(lang, scan.bytes));
+    }
+    if scan.history > 0 {
+        parts.push(visits_in(lang, scan.history));
+    }
+    if scan.registry > 0 {
+        parts.push(records_in(lang, scan.registry));
+    }
+    if scan.errors > 0 || scan.blocked_count > 0 {
+        parts.push(
+            lang.pick("Не полностью проверено", "Incomplete scan")
+                .to_owned(),
+        );
+        if scan.errors > 0 {
+            parts.push(format!(
+                "{}: {}",
+                lang.pick("Ошибок", "Errors"),
+                scan.errors
+            ));
+        }
+        if scan.blocked_count > 0 {
+            parts.push(format!(
+                "{}: {}",
+                lang.pick("Заблокированных путей", "Blocked paths"),
+                scan.blocked_count
+            ));
+        }
+    }
+    if scan.risky_count > 0 {
+        parts.push(format!(
+            "{}: {}",
+            lang.pick("Путей для проверки", "Paths needing review"),
+            scan.risky_count
+        ));
+    }
+    if parts.is_empty() {
+        lang.pick("Пусто", "Empty").to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+#[cfg(test)]
+mod target_scan_tests {
+    use super::*;
+    use crate::core::privacy::TargetScan;
+    #[test]
+    fn complete_empty_zero_length_incomplete_and_unscanned_are_distinct() {
+        for lang in [Lang::Ru, Lang::En] {
+            let missing = target_scan_summary_in(lang, None);
+            let empty = target_scan_summary_in(lang, Some(&TargetScan::default()));
+            let zero = target_scan_summary_in(
+                lang,
+                Some(&TargetScan {
+                    files: 3,
+                    ..Default::default()
+                }),
+            );
+            let partial = target_scan_summary_in(
+                lang,
+                Some(&TargetScan {
+                    files: 3,
+                    errors: 2,
+                    blocked_count: 1,
+                    ..Default::default()
+                }),
+            );
+            let failed = target_scan_summary_in(
+                lang,
+                Some(&TargetScan {
+                    errors: 1,
+                    ..Default::default()
+                }),
+            );
+            assert_ne!(missing, empty);
+            assert_ne!(zero, empty);
+            assert_ne!(partial, zero);
+            assert_ne!(failed, empty);
+            assert!(partial.contains(&files_in(lang, 3)));
+            assert!(partial.contains(lang.pick("Ошибок: 2", "Errors: 2")));
+            assert!(partial.contains(lang.pick("Заблокированных путей: 1", "Blocked paths: 1")));
+            assert!(zero.contains(&bytes_in(lang, 0)));
+            assert!(failed.contains(lang.pick("Не полностью проверено", "Incomplete scan")));
+        }
     }
 }
 
