@@ -390,10 +390,6 @@ impl GuardedPath {
         Ok(confirm_old_name_absence(&parent, leaf_name, expected))
     }
 
-    pub(crate) fn remove(&self, directory: bool, expected: FileIdentity) -> io::Result<()> {
-        self.remove_checked(directory, expected, |_| Ok(()))
-    }
-
     fn remove_checked(
         &self,
         directory: bool,
@@ -837,6 +833,7 @@ pub(crate) fn delete_regular_file(path: &Path, expected: FileStamp) -> io::Resul
     delete_file_scoped(path, expected, None)
 }
 
+#[cfg(test)]
 pub(crate) fn delete_file_scoped(
     path: &Path,
     expected: FileStamp,

@@ -1,10 +1,10 @@
-use std::{
-    fs::File,
-    io::{BufReader, Read},
-    path::Path,
-};
+use std::io::Read;
+#[cfg(test)]
+use std::{fs::File, path::Path};
 
-use anyhow::{Context, Result};
+#[cfg(test)]
+use anyhow::Context;
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 
 pub type Sha256Digest = [u8; 32];
@@ -13,26 +13,27 @@ pub fn sha256_bytes(bytes: &[u8]) -> Sha256Digest {
     Sha256::digest(bytes).into()
 }
 
-/// Streams the file through SHA-256 so large `.reg` backups do not have to be
-/// held in memory just to verify that they did not change after preview.
-pub fn sha256_file(path: &Path) -> Result<Sha256Digest> {
-    let file =
-        File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
-    let mut reader = BufReader::new(file);
+/// Hash an existing held reader, including the exact number of bytes read.
+pub(crate) fn sha256_reader(mut reader: impl Read) -> Result<(Sha256Digest, u64)> {
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
-
+    let mut total = 0_u64;
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .with_context(|| format!("не удалось прочитать {}", path.display()))?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
+        total += read as u64;
         hasher.update(&buffer[..read]);
     }
+    Ok((hasher.finalize().into(), total))
+}
 
-    Ok(hasher.finalize().into())
+#[cfg(test)]
+pub fn sha256_file(path: &Path) -> Result<Sha256Digest> {
+    let file =
+        File::open(path).with_context(|| format!("не удалось открыть {}", path.display()))?;
+    Ok(sha256_reader(file)?.0)
 }
 
 pub fn hex(digest: &Sha256Digest) -> String {
@@ -46,6 +47,14 @@ pub fn hex(digest: &Sha256Digest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_reader_digest_reports_the_actual_bytes_consumed() {
+        let input = vec![17_u8; 100_000];
+        let (digest, bytes) = sha256_reader(std::io::Cursor::new(&input).take(65_537)).unwrap();
+        assert_eq!(bytes, 65_537);
+        assert_eq!(digest, sha256_bytes(&input[..65_537]));
+    }
 
     #[test]
     fn streaming_sha256_matches_independent_vectors_across_buffer_boundaries() {

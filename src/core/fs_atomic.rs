@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fs::File,
-    io::{self, Write},
+    io::{self, Read, Write},
     mem::size_of,
     os::windows::io::AsRawHandle,
     path::{Component, Path, PathBuf},
@@ -22,10 +22,6 @@ const MAX_TEMP_ATTEMPTS: usize = 64;
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(value)?)
-}
-
-pub fn write_json_atomic_compact<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    write_atomic(path, &serde_json::to_vec(value)?)
 }
 
 /// Атомарно заменяет файл произвольными байтами (например, скачанной базой).
@@ -134,11 +130,55 @@ pub(crate) fn write_json_if_unchanged<T: Serialize>(
     expected: Option<FileStamp>,
     value: &T,
 ) -> Result<()> {
+    write_bytes_if_unchanged(parent, name, expected, &serde_json::to_vec_pretty(value)?)
+}
+
+/// Write to an already held directory. A newly generated backup must pass
+/// None to refuse replacing any pre-existing name. Existing metadata may
+/// pass the stamp captured with its exact original contents. As for the
+/// ordinary atomic writer, this check is not an OS-level atomic CAS.
+pub(crate) fn write_bytes_if_unchanged(
+    parent: &GuardedPath,
+    name: &OsStr,
+    expected: Option<FileStamp>,
+    bytes: &[u8],
+) -> Result<()> {
     path_guard::validate_child_name(name)?;
-    let bytes = serde_json::to_vec_pretty(value)?;
     write_checked_child(parent, Path::new(name), expected, &TEMP_COUNTER, |f| {
-        f.write_all(&bytes)
+        f.write_all(bytes)
     })
+}
+
+/// Confirm the published bytes and pin that exact ordinary file. Callers
+/// may hold this guard until the corresponding registry mutation ends.
+pub(crate) fn pin_written_bytes(
+    parent: &GuardedPath,
+    name: &OsStr,
+    expected: &[u8],
+) -> Result<GuardedPath> {
+    path_guard::validate_child_name(name)?;
+    let guard = parent.pin_child(name)?;
+    path_guard::require_single_link_file(guard.file())
+        .context("Published backup must be an ordinary single-link file")?;
+    let stamp = guard.stamp()?;
+    let metadata = guard.metadata()?;
+    if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+        anyhow::bail!("Published file size changed");
+    }
+    let mut file = guard.file();
+    let mut buffer = [0_u8; 8192];
+    for chunk in expected.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()])?;
+        if &buffer[..chunk.len()] != chunk {
+            anyhow::bail!("Published file contents changed");
+        }
+    }
+    if file.read(&mut buffer[..1])? != 0 || guard.stamp()? != stamp {
+        anyhow::bail!("Published file contents changed");
+    }
+    path_guard::require_single_link_file(guard.file())
+        .context("Published backup acquired an additional link")?;
+    Ok(guard)
 }
 
 fn write_checked_child(
@@ -247,6 +287,27 @@ fn discard_reserved(file: &File, path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn held_backup_write_refuses_collision_and_verifies_exact_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = GuardedPath::pin(temp.path()).unwrap();
+        let name = OsStr::new("backup.reg");
+        let path = temp.path().join(name);
+        write_bytes_if_unchanged(&directory, name, None, b"original").unwrap();
+        assert!(write_bytes_if_unchanged(&directory, name, None, b"replacement").is_err());
+        assert!(pin_written_bytes(&directory, name, b"different").is_err());
+        assert!(pin_written_bytes(&directory, name, b"Original").is_err());
+        let alias = temp.path().join("alias.reg");
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(pin_written_bytes(&directory, name, b"original").is_err());
+        std::fs::remove_file(alias).unwrap();
+        let pinned = pin_written_bytes(&directory, name, b"original").unwrap();
+        // Another process must not truncate an inverse before its edit ends.
+        assert!(std::fs::write(&path, b"external").is_err());
+        drop(pinned);
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+
     use super::*;
     use serde_json::{Value, json};
     use std::{

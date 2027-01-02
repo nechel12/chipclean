@@ -879,9 +879,9 @@ fn import_at_view(
         );
     }
 
-    let stamp = crate::core::unique_stamp();
-    let safety_dir = backups_root.join(format!("import-{stamp}"));
+    let (safety_dir, safety_guard) = registry_editor::create_backup_batch(backups_root, "import")?;
     let mut report = ImportReport::default();
+    let mut backup_copies = Vec::new();
 
     // Record the exact prior value (or absence) of each planned operation.
     // Backups never include unrelated sibling settings.
@@ -912,9 +912,15 @@ fn import_at_view(
             originals.push((value.name.clone(), before));
         }
         if !originals.is_empty() {
-            let path =
-                registry_editor::backup_values_to(key.hive, &key.path, &safety_dir, &originals)?;
-            report.backup_paths.push(path);
+            let copy = registry_editor::backup_values_in(
+                key.hive,
+                &key.path,
+                &safety_dir,
+                &safety_guard,
+                &originals,
+            )?;
+            report.backup_paths.push(copy.path.clone());
+            backup_copies.push(copy);
             report.backups += 1;
         }
     }

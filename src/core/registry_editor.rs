@@ -1,6 +1,8 @@
+#[cfg(test)]
+use std::fs;
+
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -287,15 +289,51 @@ pub(crate) fn checked_value(key: &Key, name: &str) -> Result<Option<windows_regi
     }
 }
 
+pub(crate) struct ValueBackupCopy {
+    pub(crate) path: PathBuf,
+    _pinned: crate::core::path_guard::GuardedPath,
+}
+
+impl ValueBackupCopy {
+    pub(crate) fn display(&self) -> std::path::Display<'_> {
+        self.path.display()
+    }
+}
+
+/// A batch always receives a fresh direct child under the held backup root.
+/// Do not open a same-named existing directory after a nonce collision.
+pub(crate) fn create_backup_batch(
+    base: &Path,
+    prefix: &str,
+) -> Result<(PathBuf, crate::core::path_guard::GuardedPath)> {
+    let root = crate::core::fs_atomic::pin_directory(base, true)?
+        .context("backup directory unavailable")?;
+    let name = format!("{prefix}-{}", crate::core::unique_stamp());
+    let directory = root.create_directory_child(std::ffi::OsStr::new(&name))?;
+    Ok((base.join(name), directory))
+}
+
 pub(crate) fn backup_values_to(
     hive: EditorHive,
     path: &str,
     base_dir: &Path,
     values: &[(String, Option<windows_registry::Value>)],
-) -> Result<PathBuf> {
+) -> Result<ValueBackupCopy> {
+    let directory = crate::core::fs_atomic::pin_directory(base_dir, true)?
+        .context("backup directory unavailable")?;
+    backup_values_in(hive, path, base_dir, &directory, values)
+}
+
+pub(crate) fn backup_values_in(
+    hive: EditorHive,
+    path: &str,
+    base_dir: &Path,
+    directory: &crate::core::path_guard::GuardedPath,
+    values: &[(String, Option<windows_registry::Value>)],
+) -> Result<ValueBackupCopy> {
     let stamp = crate::core::unique_stamp();
-    fs::create_dir_all(base_dir)?;
-    let path_file = base_dir.join(format!("values-{stamp}-{}.reg", sanitize(path)));
+    let name = format!("values-{stamp}-{}.reg", sanitize(path));
+    let path_file = base_dir.join(&name);
     let text = crate::core::registry_export::render_value_inverse(
         hive.reg_name(),
         path,
@@ -303,8 +341,13 @@ pub(crate) fn backup_values_to(
         export_view(),
     )?;
     let encoded = crate::core::registry_export::encode_reg_file(&text);
-    crate::core::fs_atomic::write_bytes_atomic(&path_file, &encoded)?;
-    Ok(path_file)
+    let name = std::ffi::OsStr::new(&name);
+    crate::core::fs_atomic::write_bytes_if_unchanged(directory, name, None, &encoded)?;
+    let pinned = crate::core::fs_atomic::pin_written_bytes(directory, name, &encoded)?;
+    Ok(ValueBackupCopy {
+        path: path_file,
+        _pinned: pinned,
+    })
 }
 
 pub fn write_value(
@@ -335,7 +378,7 @@ pub fn write_value(
         "type": ty,
         "backup": backup.display().to_string(),
     }));
-    Ok(backup)
+    Ok(backup.path)
 }
 
 pub fn delete_value(
@@ -372,7 +415,7 @@ pub fn delete_value(
         "value": name,
         "backup": backup.display().to_string(),
     }));
-    Ok(backup)
+    Ok(backup.path)
 }
 
 pub fn create_key(
@@ -685,11 +728,17 @@ pub fn replace_values(hits: &[ReplaceHit], backup_dir: &Path) -> Result<ReplaceR
         guards.push(raw);
     }
 
-    let stamp = crate::core::unique_stamp();
-    let safety_dir = backup_dir.join(format!("replace-{stamp}"));
+    let (safety_dir, safety_guard) = create_backup_batch(backup_dir, "replace")?;
     let mut report = ReplaceReport::default();
+    let mut backup_copies = Vec::new();
     for (hive, path, values) in groups.into_values() {
-        backup_values_to(hive, &path, &safety_dir, &values)?;
+        backup_copies.push(backup_values_in(
+            hive,
+            &path,
+            &safety_dir,
+            &safety_guard,
+            &values,
+        )?);
         report.backups += 1;
     }
 
@@ -949,8 +998,8 @@ pub fn backup_key_to_view(
     recurse: bool,
     view: RegistryView,
 ) -> Result<PathBuf> {
-    fs::create_dir_all(base_dir)
-        .with_context(|| format!("не удалось создать {}", base_dir.display()))?;
+    let directory = crate::core::fs_atomic::pin_directory(base_dir, true)?
+        .context("backup directory unavailable")?;
     let stamp = crate::core::unique_stamp();
     let label = if path.trim().is_empty() {
         "root".to_owned()
@@ -972,8 +1021,18 @@ pub fn backup_key_to_view(
     )
     .with_context(|| "не удалось сформировать экспорт".to_owned())?;
     let encoded = crate::core::registry_export::encode_reg_file(&text);
-    crate::core::fs_atomic::write_bytes_atomic(&path_file, &encoded)
-        .with_context(|| format!("не удалось записать экспорт в {}", path_file.display()))?;
+    crate::core::fs_atomic::write_bytes_if_unchanged(
+        &directory,
+        path_file.file_name().context("missing backup filename")?,
+        None,
+        &encoded,
+    )
+    .with_context(|| format!("не удалось записать экспорт в {}", path_file.display()))?;
+    let _verified = crate::core::fs_atomic::pin_written_bytes(
+        &directory,
+        path_file.file_name().context("missing backup filename")?,
+        &encoded,
+    )?;
     Ok(path_file)
 }
 
@@ -1091,6 +1150,34 @@ fn journal(event: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_backup_batch_keeps_exact_inverse_files_pinned() {
+        let temp = tempfile::tempdir().unwrap();
+        let (first_path, first) = create_backup_batch(temp.path(), "import").unwrap();
+        let (other_path, other) = create_backup_batch(temp.path(), "import").unwrap();
+        assert_ne!(first_path, other_path);
+        assert_ne!(first.identity().unwrap(), other.identity().unwrap());
+        // Rendering an absent prior value uses no live registry reads/writes.
+        let copy = backup_values_in(
+            EditorHive::Hkcu,
+            r"Software\Example",
+            &first_path,
+            &first,
+            &[("OnlyValue".to_owned(), None)],
+        )
+        .unwrap();
+        assert_eq!(copy.path.parent(), Some(first_path.as_path()));
+        assert!(
+            copy._pinned
+                .parent_in_scope(first.identity().unwrap(), true)
+                .unwrap()
+        );
+        let bytes = fs::read(&copy.path).unwrap();
+        assert!(fs::write(&copy.path, b"tamper").is_err());
+        assert_eq!(fs::read(&copy.path).unwrap(), bytes);
+    }
+
     use windows_registry::CURRENT_USER;
 
     #[test]
