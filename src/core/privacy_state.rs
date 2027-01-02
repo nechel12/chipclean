@@ -1,11 +1,8 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::atomic::Ordering,
-};
+use std::{collections::HashMap, sync::atomic::Ordering};
 
 use crate::core::{
     job::{self, Job},
-    privacy::{self, CleanReport, DataTarget, TargetScan},
+    privacy::{self, DataTarget, TargetScan},
 };
 
 pub struct Message {
@@ -18,7 +15,6 @@ pub struct Progress {
     pub total: usize,
     pub done: usize,
     pub current: Option<String>,
-    pub rescan: bool,
 }
 
 enum ScanEvent {
@@ -28,87 +24,47 @@ enum ScanEvent {
     Finished { cancelled: bool },
 }
 
-enum CleanEvent {
-    TargetStarted {
-        id: String,
-    },
-    RescanStarted {
-        total: usize,
-    },
-    RescanTargetStarted {
-        id: String,
-    },
-    Scanned {
-        id: String,
-        scan: TargetScan,
-    },
-    Finished {
-        report: CleanReport,
-        cancelled: bool,
-    },
-}
-
 pub struct PrivacyState {
     pub targets: Vec<DataTarget>,
-    pub selected: HashSet<String>,
     pub scans: HashMap<String, TargetScan>,
-    pub pending_clean: bool,
-    pub confirm_ack: bool,
-    pub last_report: Option<CleanReport>,
     pub message: Option<Message>,
-    loaded: bool,
     scan_job: Option<Job<ScanEvent>>,
     scan_progress: Option<Progress>,
-    clean_job: Option<Job<CleanEvent>>,
-    clean_progress: Option<Progress>,
 }
-
 impl PrivacyState {
     pub fn new() -> Self {
-        let targets = privacy::personal_targets();
-        let selected = targets
-            .iter()
-            .filter(|target| target.default_enabled && target.supports_cleanup())
-            .map(|target| target.id.clone())
-            .collect();
         Self {
-            targets,
-            selected,
+            targets: privacy::personal_targets(),
             scans: HashMap::new(),
-            pending_clean: false,
-            confirm_ack: false,
-            last_report: None,
             message: None,
-            loaded: false,
             scan_job: None,
             scan_progress: None,
-            clean_job: None,
-            clean_progress: None,
         }
     }
-
-    pub fn ensure_loaded(&mut self) {
-        if self.loaded {
+    pub fn scan(&mut self) {
+        if self.is_scanning() {
             return;
         }
-        self.loaded = true;
-        self.scan();
-    }
-
-    pub fn scan(&mut self) {
-        if self.is_scanning() || self.is_cleaning() {
+        if crate::win::unelevated::verify_current_interactive_actor().is_err() {
+            self.scans.clear();
+            self.message = Some(Message {
+                text: crate::i18n::tr(
+                    "Не удалось подтвердить пользователя Windows. Проверка не началась.",
+                    "The Windows user could not be verified. No scan started.",
+                )
+                .into(),
+                is_error: true,
+            });
             return;
         }
         let targets = self.targets.clone();
         let total = targets.len();
         self.scans.clear();
-        self.last_report = None;
         self.message = None;
         self.scan_progress = Some(Progress {
             total,
             done: 0,
             current: None,
-            rescan: false,
         });
         self.scan_job = Some(Job::spawn("chipclean-privacy-scan", move |cancel, tx| {
             let _ = tx.send(ScanEvent::Started { total });
@@ -119,6 +75,9 @@ impl PrivacyState {
                 let _ = tx.send(ScanEvent::TargetStarted {
                     id: target.id.clone(),
                 });
+                if crate::win::unelevated::verify_current_interactive_actor().is_err() {
+                    return;
+                }
                 let scan = privacy::scan_target(target);
                 if tx
                     .send(ScanEvent::Scanned {
@@ -202,262 +161,14 @@ impl PrivacyState {
         self.scan_job.is_some()
     }
 
-    pub fn is_cleaning(&self) -> bool {
-        self.clean_job.is_some()
-    }
-
     pub fn scan_progress(&self) -> Option<Progress> {
         self.scan_progress.clone()
-    }
-
-    pub fn clean_progress(&self) -> Option<Progress> {
-        self.clean_progress.clone()
     }
 
     pub fn cancel_scan(&mut self) {
         if let Some(job) = &self.scan_job {
             job.cancel();
         }
-    }
-
-    pub fn cancel_cleaning(&mut self) {
-        if let Some(job) = &self.clean_job {
-            job.cancel();
-        }
-    }
-
-    pub fn toggle(&mut self, id: &str) {
-        if self.is_scanning() || self.is_cleaning() {
-            return;
-        }
-        if let Some(reason) = self
-            .targets
-            .iter()
-            .find(|t| t.id == id)
-            .and_then(DataTarget::read_only_reason)
-        {
-            self.message = Some(Message {
-                text: reason.into(),
-                is_error: false,
-            });
-            return;
-        }
-        if !self.selected.remove(id) {
-            self.selected.insert(id.to_owned());
-        }
-    }
-
-    pub fn is_selected(&self, target: &DataTarget) -> bool {
-        self.selected.contains(&target.id)
-    }
-
-    pub fn selected_targets(&self) -> Vec<DataTarget> {
-        self.targets
-            .iter()
-            .filter(|target| self.selected.contains(&target.id) && target.supports_cleanup())
-            .cloned()
-            .collect()
-    }
-
-    pub fn selected_stats(&self) -> (u64, u64, u64, u64) {
-        let mut files = 0;
-        let mut bytes = 0;
-        let mut history = 0;
-        let mut registry = 0;
-        for target in self
-            .targets
-            .iter()
-            .filter(|target| self.selected.contains(&target.id) && target.supports_cleanup())
-        {
-            if let Some(scan) = self.scans.get(&target.id) {
-                files += scan.files;
-                bytes += scan.bytes;
-                history += scan.history;
-                registry += scan.registry;
-            }
-        }
-        (files, bytes, history, registry)
-    }
-
-    pub fn request_clean(&mut self) {
-        if self.is_scanning() || self.is_cleaning() {
-            return;
-        }
-        let unscanned = self
-            .selected_targets()
-            .iter()
-            .filter(|target| !self.scans.contains_key(&target.id))
-            .count();
-        if unscanned > 0 {
-            self.message = Some(Message {
-                text: format!("Сначала проверьте выбранные разделы: без проверки {unscanned}."),
-                is_error: true,
-            });
-            return;
-        }
-        let (files, bytes, history, registry) = self.selected_stats();
-        if files == 0 && bytes == 0 && history == 0 && registry == 0 {
-            self.message = Some(Message {
-                text: "Выбранные разделы пусты.".to_owned(),
-                is_error: false,
-            });
-            return;
-        }
-        self.pending_clean = true;
-        self.confirm_ack = false;
-    }
-
-    pub fn cancel_clean(&mut self) {
-        self.pending_clean = false;
-        self.confirm_ack = false;
-    }
-
-    pub fn confirm_clean(&mut self) {
-        if self.is_scanning() || self.is_cleaning() {
-            return;
-        }
-        if !self.confirm_ack {
-            self.message = Some(Message {
-                text: "Подтвердите, что понимаете необратимость удаления.".to_owned(),
-                is_error: true,
-            });
-            return;
-        }
-        self.pending_clean = false;
-        self.confirm_ack = false;
-
-        let targets = self.selected_targets();
-        let total = targets.len();
-        self.clean_progress = Some(Progress {
-            total,
-            done: 0,
-            current: None,
-            rescan: false,
-        });
-        self.clean_job = Some(Job::spawn("chipclean-privacy-clean", move |cancel, tx| {
-            let mut report = CleanReport::default();
-            let mut cleaned = Vec::new();
-            for target in &targets {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let _ = tx.send(CleanEvent::TargetStarted {
-                    id: target.id.clone(),
-                });
-                report.merge(privacy::clean_target(target));
-                cleaned.push(target.clone());
-            }
-            if !cleaned.is_empty() {
-                let _ = tx.send(CleanEvent::RescanStarted {
-                    total: cleaned.len(),
-                });
-                for target in &cleaned {
-                    let _ = tx.send(CleanEvent::RescanTargetStarted {
-                        id: target.id.clone(),
-                    });
-                    let scan = privacy::scan_target(target);
-                    if tx
-                        .send(CleanEvent::Scanned {
-                            id: target.id.clone(),
-                            scan,
-                        })
-                        .is_err()
-                    {
-                        return;
-                    }
-                }
-            }
-            let _ = tx.send(CleanEvent::Finished {
-                report,
-                cancelled: cancel.load(Ordering::Relaxed),
-            });
-        }));
-    }
-
-    pub fn poll_clean(&mut self) {
-        let (events, disconnected) = job::drain(&self.clean_job);
-        let mut finished = false;
-        for event in events {
-            match event {
-                CleanEvent::TargetStarted { id } => {
-                    if let Some(progress) = &mut self.clean_progress {
-                        progress.current = Some(id);
-                    }
-                }
-                CleanEvent::RescanStarted { total } => {
-                    if let Some(progress) = &mut self.clean_progress {
-                        progress.rescan = true;
-                        progress.total = total;
-                        progress.done = 0;
-                        progress.current = None;
-                    }
-                }
-                CleanEvent::RescanTargetStarted { id } => {
-                    if let Some(progress) = &mut self.clean_progress {
-                        progress.current = Some(id);
-                    }
-                }
-                CleanEvent::Scanned { id, scan } => {
-                    self.scans.insert(id, scan);
-                    if let Some(progress) = &mut self.clean_progress {
-                        progress.done += 1;
-                    }
-                }
-                CleanEvent::Finished { report, cancelled } => {
-                    self.last_report = Some(report);
-                    self.clean_finished(cancelled);
-                    finished = true;
-                }
-            }
-        }
-
-        if !finished && !disconnected {
-            return;
-        }
-        if let Some(mut job) = self.clean_job.take() {
-            job.finish();
-        }
-        self.clean_progress = None;
-        if !finished {
-            self.message = Some(Message {
-                text: "Очистка прервана: поток завершился неожиданно.".to_owned(),
-                is_error: true,
-            });
-        }
-    }
-
-    fn clean_finished(&mut self, cancelled: bool) {
-        if let Some(progress) = &mut self.clean_progress {
-            progress.done = progress.total;
-        }
-        let report = match &self.last_report {
-            Some(report) => report,
-            None => return,
-        };
-        let text = if report.errors.is_empty() {
-            format!(
-                "{}Удалено файлов: {} · записей реестра: {} · посещений: {}",
-                if cancelled {
-                    "Очистка отменена. "
-                } else {
-                    ""
-                },
-                report.files,
-                report.registry,
-                report.history
-            )
-        } else {
-            format!(
-                "Удалено файлов: {} · посещений: {}; ошибок: {}",
-                report.files,
-                report.history,
-                report.errors.len()
-            )
-        };
-        self.message = Some(Message {
-            text,
-            is_error: !report.errors.is_empty(),
-        });
     }
 }
 
@@ -510,67 +221,35 @@ mod tests {
         // Construct the state directly: no scan_target, no real paths, no registry.
         PrivacyState {
             targets: vec![files, history, registry],
-            selected: HashSet::new(),
             scans: HashMap::new(),
-            pending_clean: false,
-            confirm_ack: false,
-            last_report: None,
             message: None,
-            loaded: true,
             scan_job: None,
             scan_progress: None,
-            clean_job: None,
-            clean_progress: None,
         }
     }
 
     #[test]
-    fn read_only_results_cannot_enter_action_totals_even_if_selected() {
+    fn read_only_results_cannot_authorize_even_file_only_catalogue_entry() {
         let mut state = fixture_state();
-        state.scans.insert(
-            "files".into(),
-            TargetScan {
-                files: 1,
-                bytes: 42,
-                ..Default::default()
-            },
-        );
-        state.scans.insert(
-            "history".into(),
-            TargetScan {
-                history: 9,
-                bytes: 500,
-                ..Default::default()
-            },
-        );
-        state.scans.insert(
-            "registry".into(),
-            TargetScan {
-                registry: 12,
-                ..Default::default()
-            },
-        );
-
-        // A click on a read-only row may explain the policy but never select it.
-        for id in ["history", "registry"] {
-            state.toggle(id);
-            assert!(!state.selected.contains(id));
-            assert!(
-                state
-                    .message
-                    .as_ref()
-                    .is_some_and(|message| !message.text.is_empty())
+        for (index, target) in state.targets.iter().enumerate() {
+            state.scans.insert(
+                target.id.clone(),
+                TargetScan {
+                    files: 1,
+                    bytes: 42,
+                    history: index as u64,
+                    ..Default::default()
+                },
             );
+            assert!(target.read_only_reason().is_some());
+            // No selection or confirmation exists in the state. Even a direct call with
+            // a real catalogue entry refuses; successful scan data is never authority.
+            let report = privacy::clean_target(target);
+            assert_eq!(report.files, 0);
+            assert_eq!(report.bytes, 0);
+            assert!(!report.errors.is_empty());
         }
-        state.toggle("files");
-        // Even a manually injected selection cannot enter the action summary.
-        state.selected.extend(["history".into(), "registry".into()]);
-        let selected = state.selected_targets();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id, "files");
-        assert_eq!(state.selected_stats(), (1, 42, 0, 0));
-        assert_eq!(state.scans["history"].history, 9);
-        assert_eq!(state.scans["registry"].registry, 12);
+        assert_eq!(state.scans.len(), 3);
     }
 
     #[test]
@@ -580,7 +259,6 @@ mod tests {
             total: 0,
             done: 0,
             current: None,
-            rescan: false,
         });
         let (ready, wait_ready) = mpsc::channel();
         let (release, wait_release) = mpsc::channel();
@@ -620,12 +298,15 @@ mod tests {
             .expect("scan must remain active before the terminal event");
         assert_eq!((progress.done, progress.total), (1, 3));
         assert_eq!(progress.current.as_deref(), Some("history"));
-        assert!(!progress.rescan);
         assert!(state.is_scanning());
         assert_eq!(state.scans["history"].history, 9);
-        // Selection changes are blocked while a scan owns the plan.
-        state.toggle("files");
-        assert!(state.selected.is_empty());
+        // The entire administrative model is read-only throughout the worker.
+        assert!(
+            state
+                .targets
+                .iter()
+                .all(|target| target.read_only_reason().is_some())
+        );
 
         state.cancel_scan();
         release.send(()).unwrap();
@@ -648,7 +329,6 @@ mod tests {
             total: 3,
             done: 0,
             current: None,
-            rescan: false,
         });
         let (done, wait_done) = mpsc::channel();
         state.scan_job = Some(Job::spawn(
@@ -692,7 +372,6 @@ mod tests {
                 total: 1,
                 done: 0,
                 current: None,
-                rescan: false,
             });
             let (done, wait_done) = mpsc::channel();
             state.scan_job = Some(Job::spawn("fixture-privacy-result", move |_cancel, tx| {
