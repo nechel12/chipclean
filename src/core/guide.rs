@@ -9,25 +9,44 @@ use crate::config;
 use crate::i18n::{Lang, current};
 
 /// Generate the guide. Never invoke an elevated shell or file association.
-pub fn generate_guide() -> Result<std::path::PathBuf> {
+pub fn generate_guide() -> Result<GeneratedGuide> {
     let lang = current();
     let html = guide_html(lang);
 
     let dir = config::log_dir().join("guide");
-    let _guard =
+    let directory =
         config::verified_app_directory(&dir, true)?.context("guide directory unavailable")?;
-    let path = dir.join(format!("chipclean-guide-{}.html", lang.code()));
+    let name = format!("chipclean-guide-{}.html", lang.code());
+    let path = dir.join(&name);
     crate::core::fs_atomic::write_bytes_atomic(&path, html.as_bytes())
         .with_context(|| format!("не удалось записать {}", path.display()))?;
 
-    Ok(path)
+    Ok(GeneratedGuide {
+        directory,
+        label: dir,
+        name,
+    })
+}
+
+/// Keep the very same directory pinned until the caller hands it to Explorer.
+pub struct GeneratedGuide {
+    directory: crate::core::path_guard::GuardedPath,
+    label: std::path::PathBuf,
+    name: String,
+}
+
+impl GeneratedGuide {
+    pub fn open_folder(self) -> Result<std::path::PathBuf> {
+        let actual = super::uninstall::open_pinned_directory(&self.label, &self.directory)?;
+        Ok(actual.join(self.name))
+    }
 }
 
 fn guide_html(lang: Lang) -> String {
     let (title, intro, sections, safety, license) = match lang {
         Lang::Ru => (
             "ChipClean — Руководство",
-            "ChipClean — сканер и безопасная очистка Windows, вдохновлённая Reg Organizer. Всё работает локально.",
+            "ChipClean — сканер и безопасная очистка Windows, вдохновлённая Reg Organizer. Обновление правил требует подключения к интернету.",
             vec![
                 (
                     "Очистка системы",
@@ -65,13 +84,13 @@ fn guide_html(lang: Lang) -> String {
             ],
             vec![
                 "ChipClean — свободная программа (Apache-2.0).",
-                "Твики и совместимые правила перенесены из открытого конфигурационного файла Reg Organizer (ChemTable Software).",
+                "Происхождение и условия использования сторонних правил требуют отдельной проверки.",
                 "Используйте на свой риск; проверяйте выбранные секции очистки.",
             ],
         ),
         Lang::En => (
             "ChipClean — User Guide",
-            "ChipClean — a scanner and safe Windows cleaner inspired by Reg Organizer. Everything runs locally.",
+            "ChipClean — a scanner and safe Windows cleaner inspired by Reg Organizer. Rule updates download the database over the internet.",
             vec![
                 (
                     "System Cleanup",
@@ -112,7 +131,7 @@ fn guide_html(lang: Lang) -> String {
             ],
             vec![
                 "ChipClean is free software (Apache-2.0).",
-                "Tweaks and compatible rules were ported from the open configuration file of Reg Organizer (ChemTable Software).",
+                "The provenance and usage terms of third-party rules require separate review.",
                 "Use at your own risk; review selected cleanup sections.",
             ],
         ),

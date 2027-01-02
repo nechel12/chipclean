@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub fn show(ui: &mut Ui, state: &mut RegistryState) {
+    let was_open = state.pending_confirmation;
     common::page_header(ui, Page::Registry);
 
     egui::ScrollArea::vertical()
@@ -34,55 +35,29 @@ pub fn show(ui: &mut Ui, state: &mut RegistryState) {
             findings(ui, state);
         });
 
-    if state.pending_confirmation {
+    if widgets::modal_ready(ui.ctx(), "registry", was_open, state.pending_confirmation) {
         confirmation_modal(ui.ctx(), state);
     }
 }
 
 fn info_card(ui: &mut Ui, category_count: usize) {
-    Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(Margin::same(18))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(11), ACCENT_SOFT);
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    ph::SHIELD_CHECK,
-                    FontId::new(22.0, FontFamily::Proportional),
-                    ACCENT,
-                );
-
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Безопасное подмножество реестра")
-                            .font(font_semibold(15.0))
-                            .color(TEXT),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(
-                            "Проверяются безопасные категории реестра: деинсталляция, автозагрузка, App Paths, COM/ActiveX, SharedDLLs, ассоциации, Installer, шрифты, справка и звуки. Перед удалением создаётся .reg-бэкап.",
-                        )
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
-                    );
-                });
-
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        widgets::badge(ui, &format!("{category_count} проверок"), SUCCESS);
-                    },
-                );
-            });
-        });
+    widgets::info_panel(
+        ui,
+        ph::SHIELD_CHECK,
+        crate::i18n::tr("Проверка реестра", "Registry check"),
+        crate::i18n::tr(
+            "Проверка записей удаления, автозагрузки, App Paths, COM/ActiveX, SharedDLLs и других разделов. Перед изменениями проверьте найденную запись и возможность восстановления.",
+            "Checks uninstall entries, startup, App Paths, COM/ActiveX, SharedDLLs and other sections. Review the entry and recovery options before making changes.",
+        ),
+        ACCENT,
+        |ui| {
+            widgets::badge(
+                ui,
+                &crate::trf!("{} проверок", "{} checks", category_count),
+                TEXT_MUTED,
+            );
+        },
+    );
 }
 
 fn summary(ui: &mut Ui, state: &mut RegistryState) {
@@ -101,7 +76,7 @@ fn summary(ui: &mut Ui, state: &mut RegistryState) {
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(18))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.vertical(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(format!(
@@ -116,8 +91,7 @@ fn summary(ui: &mut Ui, state: &mut RegistryState) {
                     status_line(ui, state);
                 });
 
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
+                ui.horizontal_wrapped(
                     |ui| {
                         let scanning = state.is_scanning();
                         let cleaning = state.is_cleaning();
@@ -541,9 +515,9 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!finding.ignored && finding.actionable(), |ui| {
-                    if ui.checkbox(selected, "").changed() {
-                        // The caller commits the change after the immutable loop.
-                    }
+                    let checkbox=ui.checkbox(selected, "");
+                    checkbox.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::Checkbox,!finding.ignored && finding.actionable(),*selected,&finding.key_display));
+                    // The caller commits the changed selection after the immutable loop.
                 });
                 ui.label(
                     RichText::new(category_icon(finding.category))
@@ -567,13 +541,13 @@ fn finding_row(ui: &mut Ui, finding: &RegistryFinding, selected: &mut bool) -> b
                             widgets::badge(ui, "игнорируется", TEXT_DIM);
                         }
                         if !finding.actionable() {
-                            widgets::badge(ui, "только проверка", WARNING);
+                            widgets::badge(ui, crate::i18n::tr("только проверка", "Scan only"), WARNING);
                         }
                     });
                     if !finding.actionable() {
                         ui.label(
                             RichText::new(
-                                "Удаление раздела отключено: .reg не сохраняет все права и данные.",
+                                crate::i18n::tr("Удаление раздела отключено: .reg не сохраняет все права и данные.", "Whole-key deletion is disabled: .reg cannot preserve all permissions and data."),
                             )
                             .font(font(9.5))
                             .color(WARNING),
@@ -703,10 +677,11 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                ui.with_layout(
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        if widgets::primary_button(
+                ui.horizontal_wrapped(|ui| {
+if widgets::secondary_button(ui, "Отмена").clicked() {
+                            action = Action::Cancel;
+                        }
+if widgets::primary_button(
                             ui,
                             "Удалить записи",
                             ph::TRASH,
@@ -717,12 +692,7 @@ fn confirmation_modal(ctx: &egui::Context, state: &mut RegistryState) {
                         {
                             action = Action::Start;
                         }
-                        ui.add_space(8.0);
-                        if widgets::secondary_button(ui, "Отмена").clicked() {
-                            action = Action::Cancel;
-                        }
-                    },
-                );
+});
             });
         },
     );
@@ -784,30 +754,29 @@ fn modal_stat(ui: &mut Ui, label: &str, value: &str, color: Color32) {
 }
 
 fn modal_finding_row(ui: &mut Ui, finding: &RegistryFinding) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-
-    ui.painter().text(
-        egui::pos2(rect.left() + 8.0, rect.center().y - 6.0),
-        Align2::LEFT_CENTER,
-        &finding.title,
-        font_semibold(10.0),
-        TEXT,
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(&finding.title)
+                .font(font_semibold(12.0))
+                .color(TEXT),
+        );
+        widgets::badge(
+            ui,
+            category_label(finding.category),
+            widgets::risk_color(category_risk(finding.category)),
+        );
+        widgets::badge(ui, finding.hive.short(), TEXT_MUTED);
+    });
+    ui.add(
+        egui::Label::new(
+            RichText::new(&finding.key_display)
+                .font(FontId::new(11.0, FontFamily::Monospace))
+                .color(TEXT_MUTED),
+        )
+        .wrap()
+        .selectable(true),
     );
-    ui.painter().text(
-        egui::pos2(rect.left() + 8.0, rect.center().y + 7.0),
-        Align2::LEFT_CENTER,
-        shorten(&finding.key_display, 78),
-        FontId::new(8.0, FontFamily::Monospace),
-        TEXT_DIM,
-    );
-    ui.painter().text(
-        egui::pos2(rect.right() - 8.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        category_label(finding.category),
-        font(8.0),
-        widgets::risk_color(category_risk(finding.category)),
-    );
-    ui.add_space(3.0);
+    ui.separator();
 }
 
 fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
@@ -822,13 +791,13 @@ fn warning_box(ui: &mut Ui, color: Color32, text: &str) {
         .corner_radius(CornerRadius::same(9))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(ph::WARNING)
                         .font(FontId::new(13.0, FontFamily::Proportional))
                         .color(color),
                 );
-                ui.label(RichText::new(text).font(font(9.5)).color(color));
+                ui.add(egui::Label::new(RichText::new(text).font(font(11.0)).color(color)).wrap());
             });
         });
 }

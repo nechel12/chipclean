@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::{
     fs_atomic,
-    path_guard::{self, GuardedPath},
+    path_guard::{self, FileStamp, GuardedPath},
 };
 use crate::i18n::tr;
 
@@ -313,44 +313,59 @@ pub(crate) fn load_checked() -> Result<Settings> {
 }
 
 fn read_settings_or_default(path: &Path) -> Result<Settings> {
-    match read_settings(path) {
-        Ok(settings) => Ok(settings),
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
-        {
-            Ok(Settings::default())
-        }
-        Err(err) => Err(err),
-    }
+    Ok(SettingsSnapshot::read(path)?.settings)
 }
 
-fn read_settings(path: &Path) -> Result<Settings> {
-    const MAX_SETTINGS_BYTES: u64 = 128 * 1024;
-    let guard = if APP_PATHS
-        .get()
-        .is_some_and(|paths| root_for(paths, path).is_some())
-    {
-        let parent = path.parent().context("settings parent missing")?;
-        let root = verified_app_directory(parent, false)?.context("settings parent unavailable")?;
-        root.pin_child(path.file_name().context("settings filename missing")?)?
-    } else {
-        GuardedPath::pin(path)?
-    };
-    if !guard.metadata()?.is_file() || guard.metadata()?.len() > MAX_SETTINGS_BYTES {
-        bail!("invalid settings file");
+// Keep the authorized directory alive across parse and publish. The file pin
+// excludes external writers while we decode and take the version of those bytes.
+struct SettingsSnapshot<'a> {
+    parent: GuardedPath,
+    name: &'a std::ffi::OsStr,
+    stamp: Option<FileStamp>,
+    settings: Settings,
+}
+
+impl<'a> SettingsSnapshot<'a> {
+    fn read(path: &'a Path) -> Result<Self> {
+        const MAX_SETTINGS_BYTES: u64 = 128 * 1024;
+        let name = path.file_name().context("settings filename missing")?;
+        path_guard::validate_child_name(name)?;
+        let parent =
+            fs_atomic::pin_directory(path.parent().context("settings parent missing")?, false)?
+                .context("settings parent unavailable")?;
+        let (settings, stamp) = match parent.pin_child(name) {
+            Ok(guard) => {
+                let stamp = guard.stamp()?;
+                if !guard.metadata()?.is_file() || stamp.size > MAX_SETTINGS_BYTES {
+                    bail!("invalid settings file");
+                }
+                let mut raw = String::new();
+                guard
+                    .file()
+                    .try_clone()?
+                    .take(MAX_SETTINGS_BYTES + 1)
+                    .read_to_string(&mut raw)?;
+                if raw.len() as u64 > MAX_SETTINGS_BYTES {
+                    bail!("settings file is too large");
+                }
+                let settings =
+                    serde_json::from_str::<Settings>(raw.trim_start_matches('\u{feff}'))?;
+                (settings.normalized(), Some(stamp))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (Settings::default(), None),
+            Err(err) => return Err(err.into()),
+        };
+        Ok(Self {
+            parent,
+            name,
+            stamp,
+            settings,
+        })
     }
-    let mut raw = String::new();
-    guard
-        .file()
-        .try_clone()?
-        .take(MAX_SETTINGS_BYTES + 1)
-        .read_to_string(&mut raw)?;
-    if raw.len() as u64 > MAX_SETTINGS_BYTES {
-        bail!("settings file is too large");
+
+    fn replace(self, settings: &Settings) -> Result<()> {
+        fs_atomic::write_json_if_unchanged(&self.parent, self.name, self.stamp, settings)
     }
-    Ok(serde_json::from_str::<Settings>(raw.trim_start_matches('\u{feff}'))?.normalized())
 }
 
 pub fn save(settings: &Settings) -> Result<()> {
@@ -360,15 +375,12 @@ pub fn save(settings: &Settings) -> Result<()> {
 }
 
 fn save_settings_at(path: &Path, settings: &Settings) -> Result<()> {
-    // Preserve malformed or inaccessible existing data for manual recovery.
-    // The writer also rechecks the ordinary destination stamp before publish.
-    read_settings_or_default(path)?;
-    fs_atomic::write_json_atomic(path, settings)
+    SettingsSnapshot::read(path)?.replace(settings)
 }
 
 pub fn open_dir(path: &Path) -> Result<()> {
-    let _guard = verified_app_directory(path, true)?.context("application directory missing")?;
-    crate::core::uninstall::open_install_directory(path)
+    let guard = verified_app_directory(path, true)?.context("application directory missing")?;
+    crate::core::uninstall::open_pinned_directory(path, &guard).map(|_| ())
 }
 
 #[cfg(test)]
@@ -549,6 +561,33 @@ mod tests {
     }
 
     #[test]
+    fn settings_replacement_between_parse_and_writer_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"lang":"en"}"#).unwrap();
+        let checked = SettingsSnapshot::read(&path).unwrap();
+        assert_eq!(checked.settings.lang, "en");
+        fs::rename(&path, dir.path().join("previous.json")).unwrap();
+        let replacement = b"invalid replacement; keep these bytes";
+        fs::write(&path, replacement).unwrap();
+        assert!(checked.replace(&Settings::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), replacement);
+    }
+
+    #[test]
+    fn settings_created_after_first_run_observation_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let checked = SettingsSnapshot::read(&path).unwrap();
+        assert_eq!(checked.stamp, None);
+        let created = br#"{"downloads_older_than_days":37}"#;
+        fs::write(&path, created).unwrap();
+        assert!(checked.replace(&Settings::default()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), created);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn settings_sharing_denial_is_not_first_run_and_cannot_overwrite() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -571,14 +610,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("oversized.json");
         fs::write(&path, vec![b' '; 128 * 1024 + 1]).unwrap();
-        assert!(read_settings(&path).is_err());
+        assert!(read_settings_or_default(&path).is_err());
         fs::write(&path, br#"{ "downloads_older_than_days": 600 }"#).unwrap();
-        assert_eq!(read_settings(&path).unwrap().downloads_older_than_days, 365);
+        assert_eq!(
+            read_settings_or_default(&path)
+                .unwrap()
+                .downloads_older_than_days,
+            365
+        );
         let link = dir.path().join("redirect");
         let target = tempfile::tempdir().unwrap();
         fs::write(target.path().join("settings.json"), br#"{}"#).unwrap();
         crate::core::path_guard::tests::create_test_junction(&link, target.path());
-        assert!(read_settings(&link.join("settings.json")).is_err());
+        assert!(read_settings_or_default(&link.join("settings.json")).is_err());
         assert!(save_settings_at(&link.join("settings.json"), &Settings::default()).is_err());
         assert_eq!(
             fs::read(target.path().join("settings.json")).unwrap(),

@@ -20,58 +20,71 @@ pub fn show(app: &mut ChipCleanApp, root: &mut Ui) {
         .frame(egui::Frame::new().fill(SIDEBAR).inner_margin(Margin {
             left: 16,
             right: 16,
-            top: 20,
-            bottom: 16,
+            top: 12,
+            bottom: 10,
         }))
         .show(root, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.spacing_mut().interact_size.y = 26.0;
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
             logo(ui);
-            ui.add_space(26.0);
+            ui.add_space(7.0);
             ui.label(
                 RichText::new(tr("ИНСТРУМЕНТЫ", "TOOLS"))
-                    .font(font(9.0))
+                    .font(font(10.5))
                     .color(TEXT_DIM),
             );
-            ui.add_space(8.0);
+            ui.add_space(4.0);
 
-            let nav_height = (ui.available_height() - 190.0).max(220.0);
+            let nav_height = (ui.available_height() - 106.0).max(0.0);
+            let page_id = ui.make_persistent_id("sidebar-previous-page");
+            let reveal = ui.data_mut(|data| {
+                let changed = data.get_temp::<Page>(page_id) != Some(app.page);
+                data.insert_temp(page_id, app.page);
+                changed
+            });
             egui::ScrollArea::vertical()
                 .id_salt("sidebar-nav")
                 .max_height(nav_height)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let page = &mut app.page;
-                    nav(ui, page, Page::Cleanup, ph::BROOM);
-                    nav(ui, page, Page::Registry, ph::DATABASE);
-                    nav(ui, page, Page::RegistryEditor, ph::TREE_STRUCTURE);
-                    nav(ui, page, Page::Snapshots, ph::CAMERA);
-                    nav(ui, page, Page::Rollback, ph::CLOCK_COUNTER_CLOCKWISE);
-                    nav(ui, page, Page::Privacy, ph::FINGERPRINT);
-                    nav(ui, page, Page::Community, ph::USERS_THREE);
-                    nav(ui, page, Page::Express, ph::LIGHTNING);
-                    nav(ui, page, Page::DiskAnalysis, ph::HARD_DRIVES);
-                    nav(ui, page, Page::Startup, ph::ROCKET_LAUNCH);
-                    nav(ui, page, Page::Traces, ph::FOOTPRINTS);
-                    nav(ui, page, Page::Tweaks, ph::SLIDERS_HORIZONTAL);
-                    nav(ui, page, Page::Programs, ph::PACKAGE);
-                    nav(ui, page, Page::Settings, ph::GEAR_SIX);
-                    nav(ui, page, Page::Help, ph::QUESTION);
+                    nav(ui, page, Page::Cleanup, ph::BROOM, reveal);
+                    nav(ui, page, Page::Registry, ph::DATABASE, reveal);
+                    nav(ui, page, Page::RegistryEditor, ph::TREE_STRUCTURE, reveal);
+                    nav(ui, page, Page::Snapshots, ph::CAMERA, reveal);
+                    nav(
+                        ui,
+                        page,
+                        Page::Rollback,
+                        ph::CLOCK_COUNTER_CLOCKWISE,
+                        reveal,
+                    );
+                    nav(ui, page, Page::Privacy, ph::FINGERPRINT, reveal);
+                    nav(ui, page, Page::Community, ph::USERS_THREE, reveal);
+                    nav(ui, page, Page::Express, ph::LIGHTNING, reveal);
+                    nav(ui, page, Page::DiskAnalysis, ph::HARD_DRIVES, reveal);
+                    nav(ui, page, Page::Startup, ph::ROCKET_LAUNCH, reveal);
+                    nav(ui, page, Page::Traces, ph::FOOTPRINTS, reveal);
+                    nav(ui, page, Page::Tweaks, ph::SLIDERS_HORIZONTAL, reveal);
+                    nav(ui, page, Page::Programs, ph::PACKAGE, reveal);
+                    nav(ui, page, Page::Settings, ph::GEAR_SIX, reveal);
+                    nav(ui, page, Page::Help, ph::QUESTION, reveal);
                 });
 
-            ui.add_space(8.0);
-            admin_card(ui, elevated);
-            ui.add_space(10.0);
-            disk_card(ui, disk);
-            ui.add_space(12.0);
-            ui.label(
-                RichText::new(format!("v{} · Rust", env!("CARGO_PKG_VERSION")))
-                    .font(font(9.5))
-                    .color(TEXT_DIM),
-            );
+            ui.add_space(4.0);
+            status_card(ui, elevated, disk);
         });
 }
 
-fn nav(ui: &mut Ui, page: &mut Page, target: Page, icon: &str) {
-    if widgets::nav_item(ui, icon, target.label(), *page == target).clicked() {
+fn nav(ui: &mut Ui, page: &mut Page, target: Page, icon: &str, reveal: bool) {
+    let selected = *page == target;
+    let response = widgets::nav_item(ui, icon, target.label(), selected);
+    if selected && reveal {
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
+    if response.clicked() {
         *page = target;
     }
 }
@@ -106,84 +119,60 @@ fn logo(ui: &mut Ui) {
     });
 }
 
-fn admin_card(ui: &mut Ui, elevated: bool) {
+fn status_card(ui: &mut Ui, elevated: bool, disk: Option<crate::win::disk::DiskSpace>) {
     Frame::new()
         .fill(SURFACE)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(10))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(
-                    rect.center(),
-                    4.0,
-                    if elevated { SUCCESS } else { WARNING },
-                );
-                ui.label(
-                    RichText::new(if elevated {
-                        tr("Администратор", "Administrator")
-                    } else {
-                        tr("Ограниченный режим", "Limited mode")
-                    })
-                    .font(font(10.0))
-                    .color(if elevated { TEXT_MUTED } else { WARNING }),
-                );
-            });
-            ui.add_space(4.0);
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 15.0;
             ui.label(
-                RichText::new(crate::win::profile::current().user)
-                    .font(font(9.0))
-                    .color(TEXT_DIM),
+                RichText::new(if elevated {
+                    tr("Администратор", "Administrator")
+                } else {
+                    tr("Ограниченный режим", "Limited mode")
+                })
+                .font(font_semibold(11.0))
+                .color(if elevated { SUCCESS } else { WARNING }),
             );
-        });
-}
-
-fn disk_card(ui: &mut Ui, disk: Option<crate::win::disk::DiskSpace>) {
-    Frame::new()
-        .fill(SURFACE)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(11))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(tr("СИСТЕМНЫЙ ДИСК", "SYSTEM DRIVE"))
-                    .font(font(8.5))
-                    .color(TEXT_DIM),
-            );
-            ui.add_space(2.0);
-
+            let user = crate::win::profile::current().user;
+            ui.add(
+                egui::Label::new(RichText::new(&user).font(font(10.5)).color(TEXT_DIM)).truncate(),
+            )
+            .on_hover_text(user);
             if let Some(disk) = disk {
                 ui.label(
                     RichText::new(crate::trf!(
-                        "{} свободно",
-                        "{} free",
-                        format::bytes(disk.free)
+                        "{} из {} свободно",
+                        "{} of {} free",
+                        format::bytes(disk.free),
+                        format::bytes(disk.total)
                     ))
-                    .font(font_semibold(12.0))
-                    .color(TEXT),
+                    .font(font(10.5))
+                    .color(TEXT_MUTED),
                 );
-                ui.add_space(7.0);
                 widgets::progress(
                     ui,
                     disk.used_fraction(),
-                    4.0,
+                    3.0,
                     if disk.used_fraction() > 0.9 {
                         ACCENT
                     } else {
-                        Color32::from_rgb(120, 92, 96)
+                        TEXT_DIM
                     },
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(crate::trf!("из {}", "of {}", format::bytes(disk.total)))
-                        .font(font(9.0))
-                        .color(TEXT_DIM),
                 );
             } else {
                 ui.label(
-                    RichText::new(tr("нет данных", "No data"))
-                        .font(font(10.0))
+                    RichText::new(tr("Нет данных о диске", "No drive information"))
+                        .font(font(10.5))
                         .color(TEXT_DIM),
                 );
             }
+            ui.label(
+                RichText::new(format!("v{} · Rust", env!("CARGO_PKG_VERSION")))
+                    .font(font(10.0))
+                    .color(TEXT_DIM),
+            );
         });
 }

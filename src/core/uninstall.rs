@@ -413,7 +413,86 @@ fn verify_local_executable(path: &Path) -> Result<crate::core::path_guard::Guard
 pub fn open_install_directory(path: &Path) -> Result<()> {
     // No directory is created. Keep the existing directory/ancestor handles
     // pinned through process launch, and the Explorer token unelevated.
-    let _location = verify_install_directory(path)?;
+    let location = verify_install_directory(path)?;
+    open_pinned_directory(path, &location).map(|_| ())
+}
+
+/// Explorer needs a pathname, not a handle. Never pass an old application
+/// label to the broker; verify it and independently reopen the local DOS path
+/// returned for the held object before handing off that actual path.
+pub(crate) fn open_pinned_directory(
+    label: &Path,
+    location: &crate::core::path_guard::GuardedPath,
+) -> Result<PathBuf> {
+    handoff_directory(label, location, launch_explorer)
+}
+
+fn handoff_directory(
+    label: &Path,
+    location: &crate::core::path_guard::GuardedPath,
+    broker: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let identity = location.identity()?;
+    let label_guard = verify_install_directory(label)?;
+    if !location.metadata()?.is_dir() || label_guard.identity()? != identity {
+        bail!(crate::i18n::tr(
+            "Путь больше не указывает на проверенную папку",
+            "The path no longer identifies the verified folder"
+        ));
+    }
+    let actual = directory_dos_path(location)?;
+    let actual_guard = verify_install_directory(&actual)?;
+    if actual_guard.identity()? != identity {
+        bail!(crate::i18n::tr(
+            "Не удалось подтвердить путь к папке",
+            "Could not verify the folder path"
+        ));
+    }
+    // Both names and the original directory are pinned through process launch.
+    // Explorer's eventual lookup is external; this is not a handle transfer.
+    broker(&actual)?;
+    Ok(actual)
+}
+
+fn directory_dos_path(location: &crate::core::path_guard::GuardedPath) -> Result<PathBuf> {
+    use std::{
+        ffi::OsString,
+        io,
+        os::windows::{ffi::OsStringExt, io::AsRawHandle},
+    };
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS},
+    };
+
+    let mut buffer = vec![0_u16; 32_768];
+    // SAFETY: the file outlives this call, and the supplied UTF-16 buffer is
+    // writable for its entire length. NAME_NORMALIZED is the zero default.
+    let length = unsafe {
+        GetFinalPathNameByHandleW(
+            HANDLE(location.file().as_raw_handle()),
+            &mut buffer,
+            VOLUME_NAME_DOS,
+        )
+    } as usize;
+    if length == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if length >= buffer.len() {
+        bail!("verified directory path is too long");
+    }
+    // The DOS result normally starts with the Win32 verbatim prefix. Refuse
+    // UNC, device and unsupported paths rather than substituting a cached name.
+    let prefix = [b'\\', b'\\', b'?', b'\\'].map(u16::from);
+    let actual = buffer[..length]
+        .strip_prefix(&prefix[..])
+        .context("no verified local DOS path")?;
+    let path = PathBuf::from(OsString::from_wide(actual));
+    local_drive_root(&path)?;
+    Ok(path)
+}
+
+fn launch_explorer(path: &Path) -> Result<()> {
     let explorer = crate::win::paths::windows_dir()
         .context(crate::i18n::tr(
             "Не найден каталог Windows",
@@ -778,6 +857,37 @@ fn journal(event: serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_directory_mismatch_does_not_call_broker_or_return_path() {
+        let fixture = tempfile::tempdir().unwrap();
+        let held = fixture.path().join("held");
+        let label = fixture.path().join("other");
+        std::fs::create_dir(&held).unwrap();
+        std::fs::create_dir(&label).unwrap();
+        let pin = crate::core::path_guard::GuardedPath::pin(&held).unwrap();
+        let result = super::handoff_directory(&label, &pin, |_| panic!("broker must not run"));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn verified_folder_handoff_reports_only_the_actual_brokered_path() {
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().join("verified");
+        std::fs::create_dir(&folder).unwrap();
+        let pin = crate::core::path_guard::GuardedPath::pin(&folder).unwrap();
+        let mut brokered = None;
+        let shown = super::handoff_directory(&folder, &pin, |path| {
+            assert_eq!(
+                super::verify_install_directory(path)?.identity()?,
+                pin.identity()?
+            );
+            brokered = Some(path.to_owned());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(brokered, Some(shown));
+    }
 
     #[test]
     fn splits_quoted_command() {

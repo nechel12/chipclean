@@ -28,6 +28,7 @@ enum ToggleEvent {
 pub struct PendingToggle {
     pub tab: StartupTab,
     pub index: usize,
+    pub identifier: String,
     pub title: String,
     pub command: String,
     pub enabling: bool,
@@ -250,6 +251,7 @@ impl StartupState {
             StartupTab::Run => self.entries.get(index).map(|entry| PendingToggle {
                 tab: StartupTab::Run,
                 index,
+                identifier: entry.title.clone(),
                 title: entry.title.clone(),
                 command: entry.command.clone(),
                 enabling: !entry.enabled,
@@ -265,6 +267,7 @@ impl StartupState {
                 .map(|entry| PendingToggle {
                     tab: StartupTab::Tasks,
                     index,
+                    identifier: entry.path.clone(),
                     title: entry.title.clone(),
                     command: format!("{}\n{}", entry.path, entry.command),
                     enabling: !entry.enabled,
@@ -280,6 +283,7 @@ impl StartupState {
                 .map(|entry| PendingToggle {
                     tab: StartupTab::Services,
                     index,
+                    identifier: entry.name.clone(),
                     title: entry.title.clone(),
                     command: entry.confirmation_command(),
                     enabling: !entry.enabled,

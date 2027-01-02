@@ -74,7 +74,7 @@ pub fn show(ui: &mut Ui) {
             "Лицензия",
             vec![
                 "ChipClean — свободная программа (Apache-2.0).",
-                "Твики и совместимые правила перенесены из открытого конфигурационного файла Reg Organizer (ChemTable Software).",
+                "Происхождение и условия использования сторонних правил требуют отдельной проверки.",
                 "Используйте на свой риск; проверяйте выбранные секции очистки.",
             ],
         ),
@@ -82,7 +82,7 @@ pub fn show(ui: &mut Ui) {
             "License",
             vec![
                 "ChipClean is free software (Apache-2.0).",
-                "Tweaks and compatible rules were ported from the open configuration file of Reg Organizer (ChemTable Software).",
+                "The provenance and usage terms of third-party rules require separate review.",
                 "Use at your own risk; review selected cleanup sections.",
             ],
         ),
@@ -98,34 +98,13 @@ pub fn show(ui: &mut Ui) {
         });
 }
 
+type GuideFeedback = (Option<std::path::PathBuf>, String, bool);
+
 fn guide_action(ui: &mut Ui) {
-    type Feedback = (Option<std::path::PathBuf>, String, bool);
     let id = egui::Id::new("help-guide-feedback");
     if ui.button(t("open_guide")).clicked() {
-        let feedback: Feedback = match crate::core::guide::generate_guide() {
-            Ok(path) => {
-                let opened = path.parent().map(crate::config::open_dir).transpose();
-                match opened {
-                    Ok(_) => (
-                        Some(path),
-                        tr(
-                            "Руководство создано. Откройте HTML-файл в папке.",
-                            "Guide created. Open the HTML file from its folder.",
-                        )
-                        .to_owned(),
-                        false,
-                    ),
-                    Err(err) => (
-                        Some(path),
-                        crate::trf!(
-                            "Руководство создано, но папку не удалось открыть: {}. Откройте файл вручную.",
-                            "Guide created, but the folder could not be opened: {}. Open the file manually.",
-                            err
-                        ),
-                        true,
-                    ),
-                }
-            }
+        let feedback: GuideFeedback = match crate::core::guide::generate_guide() {
+            Ok(guide) => guide_open_feedback(guide.open_folder()),
             Err(err) => (
                 None,
                 crate::trf!(
@@ -138,7 +117,7 @@ fn guide_action(ui: &mut Ui) {
         };
         ui.ctx().data_mut(|data| data.insert_temp(id, feedback));
     }
-    if let Some((path, message, error)) = ui.ctx().data(|data| data.get_temp::<Feedback>(id)) {
+    if let Some((path, message, error)) = ui.ctx().data(|data| data.get_temp::<GuideFeedback>(id)) {
         ui.colored_label(if error { ERROR_TEXT } else { TEXT_MUTED }, message);
         if let Some(path) = path {
             let display = path.display().to_string();
@@ -150,6 +129,29 @@ fn guide_action(ui: &mut Ui) {
     }
 }
 
+fn guide_open_feedback(result: anyhow::Result<std::path::PathBuf>) -> GuideFeedback {
+    match result {
+        Ok(actual_path) => (
+            Some(actual_path),
+            tr(
+                "Руководство создано. Откройте HTML-файл в папке.",
+                "Guide created. Open the HTML file from its folder.",
+            )
+            .to_owned(),
+            false,
+        ),
+        Err(err) => (
+            None,
+            crate::trf!(
+                "Руководство записано, но передать проверенную папку Проводнику не удалось: {}",
+                "The guide was written, but its verified folder could not be opened: {}",
+                err
+            ),
+            true,
+        ),
+    }
+}
+
 fn card(ui: &mut Ui, title: &str, lines: &[&str]) {
     Frame::new()
         .fill(SURFACE)
@@ -157,15 +159,31 @@ fn card(ui: &mut Ui, title: &str, lines: &[&str]) {
         .corner_radius(CornerRadius::same(13))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.label(RichText::new(title).font(font_semibold(13.0)).color(TEXT));
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.label(RichText::new(title).font(font_semibold(14.0)).color(TEXT));
             ui.add_space(10.0);
             for line in lines {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("•").font(font(11.0)).color(ACCENT));
-                    ui.label(RichText::new(*line).font(font(10.5)).color(TEXT_MUTED));
+                    ui.add(
+                        egui::Label::new(RichText::new(*line).font(font(12.0)).color(TEXT_MUTED))
+                            .wrap(),
+                    );
                 });
                 ui.add_space(4.0);
             }
         });
     ui.add_space(12.0);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn failed_guide_handoff_does_not_offer_a_path_to_copy() {
+        let (path, _, is_error) = super::guide_open_feedback(Err(anyhow::anyhow!("fixture")));
+        assert!(is_error);
+        assert!(path.is_none());
+    }
 }
