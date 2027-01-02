@@ -813,6 +813,12 @@ mod tests {
 
         assert!(state.validate_cleanup_confirmation(7, false, true).is_err());
         state.advanced_ack = true;
+        // Acknowledgement alone cannot bypass the actual Advanced stage.
+        assert!(state.validate_cleanup_confirmation(7, false, true).is_err());
+        state.pending_cleanup = Some(ConfirmStage::Advanced);
+        state.advanced_ack = false;
+        assert!(state.validate_cleanup_confirmation(7, false, true).is_err());
+        state.advanced_ack = true;
         assert!(
             state
                 .validate_cleanup_confirmation(7, false, false)

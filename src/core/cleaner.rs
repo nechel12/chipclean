@@ -347,6 +347,21 @@ fn validate_general_plan(
     Ok(())
 }
 
+fn validate_retention(
+    stamp: path_guard::FileStamp,
+    days: u32,
+    now: SystemTime,
+) -> std::io::Result<()> {
+    if scanner::classify_times(stamp.basic_times(), days, None, now) == scanner::FileAge::Eligible {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(crate::i18n::tr(
+            "Срок хранения файла больше не подтверждён. Файл пропущен.",
+            "File age could not be confirmed again. The file was skipped.",
+        )))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clean_planned_category(
     category: &CleanupCategory,
@@ -410,20 +425,16 @@ fn clean_planned_category(
             break;
         }
         // The plan freezes the stricter target / Downloads / scheduled floor.
-        // Fail closed on a backward clock step; the exact file stamp is still
-        // compared on the held delete handle before any disposition.
+        // Recheck wall time using the actual held stamp after the final identity
+        // check, as close to disposition as possible. A backward clock step
+        // during path opening cannot make the scan's old approval sufficient.
         let days = category.id.manual_minimum_days(entry.minimum_days, 0);
-        let result =
-            if scanner::classify_times(entry.stamp.basic_times(), days, None, SystemTime::now())
-                == scanner::FileAge::Eligible
-            {
-                path_guard::delete_file_scoped(&entry.path, entry.stamp, Some(entry.root))
-            } else {
-                Err(std::io::Error::other(crate::i18n::tr(
-                    "Срок хранения файла больше не подтверждён. Файл пропущен.",
-                    "File age could not be confirmed again. The file was skipped.",
-                )))
-            };
+        let result = path_guard::delete_file_scoped_checked(
+            &entry.path,
+            entry.stamp,
+            Some(entry.root),
+            |actual| validate_retention(actual, days, SystemTime::now()),
+        );
         match result {
             Ok(()) => {
                 outcome.bytes = outcome.bytes.saturating_add(entry.stamp.size);
@@ -518,6 +529,46 @@ mod tests {
         assert!(
             validate_general_plan(CategoryId::RecycleBin, CategoryId::RecycleBin, true).is_ok()
         );
+    }
+
+    #[test]
+    fn held_age_recheck_vetoes_clock_rollback_without_removing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("age-fixture.tmp");
+        std::fs::write(&file, b"fixture").unwrap();
+        let stamp = path_guard::GuardedPath::observe(&file)
+            .unwrap()
+            .stamp()
+            .unwrap();
+        let root = path_guard::GuardedPath::pin(dir.path())
+            .unwrap()
+            .identity()
+            .unwrap();
+        let future = SystemTime::now() + Duration::from_secs(8 * 86_400);
+        assert!(validate_retention(stamp, 7, future).is_ok());
+        // Inject a rollback between approval and the actual held-handle gate.
+        // No real clock, file timestamps or data outside the fixture are changed.
+        let called = std::cell::Cell::new(false);
+        let err = path_guard::delete_file_scoped_checked(&file, stamp, Some(root), |actual| {
+            called.set(true);
+            assert_eq!(actual, stamp);
+            validate_retention(actual, 7, SystemTime::UNIX_EPOCH)
+        })
+        .unwrap_err();
+        assert!(called.get());
+        assert_eq!(
+            err.to_string(),
+            crate::i18n::tr(
+                "Срок хранения файла больше не подтверждён. Файл пропущен.",
+                "File age could not be confirmed again. The file was skipped.",
+            )
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"fixture");
+        path_guard::delete_file_scoped_checked(&file, stamp, Some(root), |actual| {
+            validate_retention(actual, 7, future)
+        })
+        .unwrap();
+        assert!(!file.exists());
     }
 
     #[test]
