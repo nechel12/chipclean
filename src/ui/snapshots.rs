@@ -119,8 +119,19 @@ fn create_card(ui: &mut Ui, state: &mut SnapshotState) {
                     ui.add_space(8.0);
                     ui.spinner();
                     ui.label(RichText::new(label).font(font(9.5)).color(TEXT_MUTED));
-                    if widgets::secondary_button(ui, tr("Отмена", "Cancel")).clicked() {
-                        state.cancel();
+                    if state.can_cancel() {
+                        if widgets::secondary_button(ui, tr("Отмена", "Cancel")).clicked() {
+                            state.cancel();
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new(tr(
+                                "Начатое восстановление нельзя отменить.",
+                                "Restore cannot be cancelled after it starts.",
+                            ))
+                            .font(font(9.5))
+                            .color(WARNING),
+                        );
                     }
                 }
             });
