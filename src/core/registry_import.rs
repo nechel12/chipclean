@@ -196,37 +196,138 @@ fn manual_bound(plan: &ImportPreview, actor: Actor) -> Result<BoundView> {
 }
 
 fn validate_manual_scope(plan: &ImportPreview, bound: &BoundView) -> Result<()> {
-    if plan.view != bound.view
-        || plan.keys.is_empty()
-        || !plan
-            .keys
-            .iter()
-            .all(|key| bound.actor.manual_target(key.hive, &key.path))
-    {
+    validate_manual_scope_batch(std::slice::from_ref(plan), bound)
+}
+
+/// Call only after manual_target passed. HKCU and HKU\<same SID> name
+/// the same physical user hive, including their unnamed root values.
+pub(crate) fn physical_scope(hive: EditorHive, path: &str) -> (EditorHive, &str) {
+    match hive {
+        EditorHive::Hku => (
+            EditorHive::Hkcu,
+            path.split_once('\\').map_or("", |(_, p)| p),
+        ),
+        hive => (hive, path),
+    }
+}
+
+/// Registry names are case-insensitive, not linguistic. Use the OS ordinal
+/// uppercase table rather than Rust's Unicode lowercase expansions.
+fn ordinal_compare(left: &[u16], right: &[u16]) -> Result<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    use windows::Win32::Globalization::{
+        CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
+    };
+    if left.is_empty() || right.is_empty() {
+        return Ok(left.len().cmp(&right.len()));
+    }
+    match unsafe { CompareStringOrdinal(left, right, true) } {
+        CSTR_EQUAL => Ok(Ordering::Equal),
+        CSTR_LESS_THAN => Ok(Ordering::Less),
+        CSTR_GREATER_THAN => Ok(Ordering::Greater),
+        _ => bail!("Registry name comparison failed."),
+    }
+}
+
+pub(crate) fn registry_path_contains(parent: &str, path: &str) -> Result<bool> {
+    if parent.is_empty() {
+        return Ok(true);
+    }
+    let mut child_parts = path.split('\\');
+    for piece in parent.split('\\') {
+        let Some(child) = child_parts.next() else {
+            return Ok(false);
+        };
+        if !ordinal_compare(
+            &piece.encode_utf16().collect::<Vec<_>>(),
+            &child.encode_utf16().collect::<Vec<_>>(),
+        )?
+        .is_eq()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn duplicate_target_notice() -> &'static str {
+    crate::i18n::tr(
+        "Повторяется одно физическое значение или раздел реестра в нескольких копиях. Импорт отменён до изменений.",
+        "A physical registry value is repeated, or several backups address the same key. Nothing was changed.",
+    )
+}
+
+/// Validate all paths and targets, including the last file of a multi-root
+/// snapshot, before any registry I/O or safety backup. A snapshot may have
+/// captured overlapping roots at different times: reject even identical
+/// duplicate keys across files instead of arbitrarily choosing a winner.
+pub(crate) fn validate_manual_scope_batch(
+    plans: &[ImportPreview],
+    bound: &BoundView,
+) -> Result<()> {
+    use crate::core::registry_export::{check_key_path, check_value_name};
+    let mut keys = Vec::new();
+    if plans.is_empty() {
         bail!(registry_policy::manual_blocked());
     }
-    // HKCU and HKU\<same SID> name the same user hive. Do not write a
-    // valid first occurrence and discover the alias only on the next guard.
-    let mut targets = std::collections::BTreeMap::new();
-    for key in &plan.keys {
-        let (hive, path) = match key.hive {
-            EditorHive::Hku => (
-                EditorHive::Hkcu,
-                key.path.split_once('\\').map_or("", |(_, p)| p),
-            ),
-            hive => (hive, key.path.as_str()),
-        };
-        let names = targets
-            .entry((hive.short(), path.to_lowercase()))
-            .or_insert_with(std::collections::BTreeSet::new);
-        for value in &key.values {
-            if !names.insert(value.name.to_lowercase()) {
-                bail!(crate::i18n::tr(
-                    "В файле повторяется одно физическое значение реестра. Импорт отменён до изменений.",
-                    "The file addresses a physical registry value twice. Nothing was changed."
-                ));
-            }
+    for (index, plan) in plans.iter().enumerate() {
+        if plan.view != bound.view || plan.keys.is_empty() {
+            bail!(registry_policy::manual_blocked());
         }
+        for key in &plan.keys {
+            if !bound.actor.manual_target(key.hive, &key.path) {
+                bail!(registry_policy::manual_blocked());
+            }
+            check_key_path(&key.path)?;
+            for value in &key.values {
+                check_value_name(&value.name)?;
+            }
+            let (hive, path) = physical_scope(key.hive, &key.path);
+            keys.push((
+                hive.short(),
+                path.encode_utf16().collect::<Vec<_>>(),
+                index,
+                key,
+            ));
+        }
+    }
+
+    // Sort only key paths here, not a path copy per value. An unexpected
+    // comparison error never authorizes a write.
+    let failed = std::cell::Cell::new(false);
+    let compare = |left: &[u16], right: &[u16]| {
+        ordinal_compare(left, right).unwrap_or_else(|_| {
+            failed.set(true);
+            left.cmp(right)
+        })
+    };
+    keys.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| compare(&a.1, &b.1)));
+    if failed.get() {
+        bail!("Registry name comparison failed.");
+    }
+
+    for group in keys.chunk_by(|a, b| a.0 == b.0 && compare(&a.1, &b.1).is_eq()) {
+        // Several header blocks in a single .reg are allowed only if their
+        // physical value names do not overlap. Multiple backup files are
+        // independent captures, so reject their shared key outright.
+        if group.iter().any(|entry| entry.2 != group[0].2) {
+            bail!(duplicate_target_notice());
+        }
+        let mut names: Vec<Vec<u16>> = group
+            .iter()
+            .flat_map(|entry| &entry.3.values)
+            .map(|value| value.name.encode_utf16().collect())
+            .collect();
+        names.sort_unstable_by(|a, b| compare(a, b));
+        if names
+            .windows(2)
+            .any(|pair| compare(&pair[0], &pair[1]).is_eq())
+        {
+            bail!(duplicate_target_notice());
+        }
+    }
+    if failed.get() {
+        bail!("Registry name comparison failed.");
     }
     Ok(())
 }
@@ -286,11 +387,13 @@ fn parse_preview(
                 continue;
             };
             let delete = rest.starts_with('-');
-            let key = rest.trim_start_matches('-').trim_matches('\\');
-            let Some((hive, path)) = reg_file::parse_key_path(key) else {
+            let key = rest.strip_prefix('-').unwrap_or(rest);
+            let (hive_name, path) = key.split_once('\\').unwrap_or((key, ""));
+            let Some(hive) = reg_file::parse_hive(hive_name) else {
                 skipped_keys += 1;
                 continue;
             };
+            let path = path.to_owned();
             if keys.len() >= MAX_KEYS {
                 bail!(
                     "Файл затрагивает больше {MAX_KEYS} разделов; импорт через интерфейс ограничен"
@@ -624,6 +727,13 @@ fn preview_bytes(bytes: &[u8]) -> String {
     output
 }
 
+pub(crate) fn confirmed_preview_mismatch() -> &'static str {
+    crate::i18n::tr(
+        "Содержимое или область файла не соответствует подтверждённому предпросмотру.",
+        "The file contents or physical registry scope do not match the confirmed preview.",
+    )
+}
+
 pub fn import(preview: &ImportPreview) -> Result<ImportReport> {
     // Cleanup copies are never eligible for generic import, even without an actor.
     if preview.cleanup_candidate_backup {
@@ -697,10 +807,7 @@ fn import_at_view(
         || actual.skipped_keys != preview.skipped_keys
         || actual.skipped_values != preview.skipped_values
     {
-        bail!(crate::i18n::tr(
-            "Содержимое или область файла не соответствует подтверждённому предпросмотру.",
-            "The file contents or physical registry scope do not match the confirmed preview."
-        ));
+        bail!(confirmed_preview_mismatch());
     }
     drop(actual);
     drop(bytes);
@@ -986,6 +1093,82 @@ mod tests {
         assert!(manual_bound(&plan, Actor::fixture_user()).is_err());
         plan.keys[1].values[0].name = "Different".into();
         assert!(manual_bound(&plan, Actor::fixture_user()).is_ok());
+    }
+
+    #[test]
+    fn preflight_checks_every_component_even_after_a_missing_ancestor() {
+        // File fixture only. No registry handle, create, or delete is used.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("malformed.reg");
+        let malformed = [
+            r"Software\ChipCleanNeverOpened\..",
+            r"Software\ChipCleanNeverOpened\.",
+            r"Software\ChipCleanNeverOpened\\AfterEmpty",
+            r"Software\ChipCleanNeverOpened\",
+        ];
+        for invalid in malformed.into_iter().map(str::to_owned).chain([format!(
+            r"Software\ChipCleanNeverOpened\{}",
+            "a".repeat(256)
+        )]) {
+            fs::write(
+                &path,
+                format!(
+                    "Windows Registry Editor Version 5.00\r\n[HKEY_CURRENT_USER\\Software\\Valid]\r\n\"Value\"=\"one\"\r\n[HKEY_CURRENT_USER\\{invalid}]\r\n\"Value\"=\"two\"\r\n"
+                )
+            ).unwrap();
+            let raw = fs::read(&path).unwrap();
+            let plan = parse_preview(&path, &raw, false, RegistryView::Wow32).unwrap();
+            assert!(
+                manual_bound(&plan, Actor::fixture_user()).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(crate::core::registry_export::check_key_path("").is_ok());
+        assert!(crate::core::registry_export::check_key_path(r"Software\Normal").is_ok());
+    }
+
+    #[test]
+    fn manual_batch_rejects_physical_conflicts_before_any_work() {
+        let plan = |file: &str, body: &str| {
+            let raw = format!("Windows Registry Editor Version 5.00\r\n{body}");
+            parse_preview(Path::new(file), raw.as_bytes(), false, RegistryView::Wow64).unwrap()
+        };
+        let first = plan(
+            "parent.reg",
+            "[HKCU\\Software\\Demo]\r\n\"Parent\"=\"p\"\r\n[HKCU\\Software\\Demo\\Child]\r\n@=\"original\"\r\n",
+        );
+        let child = plan(
+            "child.reg",
+            "[HKCU\\SOFTWARE\\Demo\\Child]\r\n@=\"conflict\"\r\n",
+        );
+        let alias = plan(
+            "alias.reg",
+            "[HKU\\S-1-5-21-1-2-3-1001\\SOFTWARE\\Demo\\Child]\r\n@=\"original\"\r\n",
+        );
+        let independent = plan(
+            "other.reg",
+            "[HKCU\\Software\\Demo2]\r\n@=\"different key\"\r\n",
+        );
+        let bound = manual_bound(&first, Actor::fixture_user()).unwrap();
+        assert!(validate_manual_scope_batch(&[first.clone(), independent], &bound).is_ok());
+        for conflict in [child, alias] {
+            assert_eq!(
+                validate_manual_scope_batch(&[first.clone(), conflict], &bound)
+                    .unwrap_err()
+                    .to_string(),
+                duplicate_target_notice()
+            );
+        }
+        let unicode = plan(
+            "unicode.reg",
+            "[HKCU\\Software\\Demo]\r\n\"Σ\"=\"a\"\r\n\"ς\"=\"b\"\r\n",
+        );
+        assert_eq!(
+            manual_bound(&unicode, Actor::fixture_user())
+                .unwrap_err()
+                .to_string(),
+            duplicate_target_notice()
+        );
     }
 
     #[test]

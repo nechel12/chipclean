@@ -68,7 +68,10 @@ fn key_access(view: ExportView, write: bool) -> REG_SAM_FLAGS {
 }
 
 pub(crate) fn check_value_name(name: &str) -> Result<()> {
-    if name.contains('\0') || name.eq_ignore_ascii_case("SymbolicLinkValue") {
+    if name.contains('\0')
+        || name.eq_ignore_ascii_case("SymbolicLinkValue")
+        || name.encode_utf16().count() > 16_383
+    {
         bail!(crate::i18n::tr(
             "Недопустимое или зарезервированное имя значения реестра.",
             "Invalid or reserved registry value name."
@@ -78,13 +81,28 @@ pub(crate) fn check_value_name(name: &str) -> Result<()> {
 }
 
 fn checked_component(name: &str) -> Result<Vec<u16>> {
-    if name.is_empty() || name.contains(['\\', '\0', '\r', '\n']) || matches!(name, "." | "..") {
+    if name.is_empty()
+        || name.contains(['\\', '\0', '\r', '\n'])
+        || matches!(name, "." | "..")
+        || name.encode_utf16().count() > 255
+    {
         bail!(crate::i18n::tr(
             "Недопустимый компонент пути реестра.",
             "Invalid registry path component."
         ));
     }
     Ok(crate::win::wide(name))
+}
+
+/// Validate the complete relative path without opening any registry handle.
+/// An absent ancestor must not hide an invalid suffix until creation.
+pub(crate) fn check_key_path(path: &str) -> Result<()> {
+    if !path.is_empty() {
+        for component in path.split('\\') {
+            checked_component(component)?;
+        }
+    }
+    Ok(())
 }
 
 /// A registry link has the reserved SymbolicLinkValue value. Query only its
@@ -202,6 +220,7 @@ pub(crate) fn open_checked_before_create(
     create: bool,
     recheck: &dyn Fn() -> Result<()>,
 ) -> Result<Option<Key>> {
+    check_key_path(path)?;
     if path.is_empty() {
         return open_component(root, "", view, write);
     }

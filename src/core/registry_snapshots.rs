@@ -480,12 +480,30 @@ pub(crate) fn snapshot_restore_bound(
 ) -> Result<super::registry_policy::BoundView> {
     let view =
         snapshot_view(meta).context("Snapshot has no physical view; restore is unavailable.")?;
-    if meta.roots.is_empty()
-        || meta.roots.iter().any(|root| {
-            parse_hive(&root.hive).map_or(true, |hive| !actor.manual_target(hive, &root.path))
-        })
-    {
+    if meta.roots.is_empty() || meta.roots.len() > 32 {
         bail!(super::registry_policy::manual_blocked());
+    }
+    let mut scopes: Vec<(EditorHive, &str)> = Vec::new();
+    for root in &meta.roots {
+        let hive = parse_hive(&root.hive)?;
+        let path = root.path.trim_matches('\\');
+        if !actor.manual_target(hive, path) {
+            bail!(super::registry_policy::manual_blocked());
+        }
+        registry_export::check_key_path(path)?;
+        let (hive, path) = registry_import::physical_scope(hive, path);
+        for (previous_hive, previous_path) in &scopes {
+            if hive == *previous_hive
+                && (registry_import::registry_path_contains(previous_path, path)?
+                    || registry_import::registry_path_contains(path, previous_path)?)
+            {
+                bail!(crate::i18n::tr(
+                    "Корни снимка пересекаются в физическом реестре. Восстановление отменено до изменений.",
+                    "Snapshot roots overlap in the physical registry. Nothing was changed.",
+                ));
+            }
+        }
+        scopes.push((hive, path));
     }
     super::registry_policy::BoundView::new(actor, view)
 }
@@ -542,19 +560,16 @@ fn restore_snapshot_with(
             bail!("Резервная копия снимка изменена или неполна: {name}");
         }
         let hive = parse_hive(&root.hive)?;
-        let expected = root.path.trim_matches('\\').to_lowercase();
+        let expected = root.path.trim_matches('\\');
         let mut has_root = false;
         for key in &plan.keys {
-            let path = key.path.to_lowercase();
             if !bound.actor.manual_target(key.hive, &key.path)
                 || key.hive != hive
-                || !(expected.is_empty()
-                    || path == expected
-                    || path.starts_with(&format!("{expected}\\")))
+                || !registry_import::registry_path_contains(expected, &key.path)?
             {
                 bail!("Снимок содержит раздел вне заявленной области: {name}");
             }
-            if path == expected {
+            if registry_import::registry_path_contains(&key.path, expected)? {
                 has_root = true;
             }
         }
@@ -568,6 +583,7 @@ fn restore_snapshot_with(
         plans.push(plan);
     }
 
+    registry_import::validate_manual_scope_batch(&plans, bound)?;
     registry_editor::with_view(view, || -> Result<()> {
         for plan in &plans {
             for key in &plan.keys {
@@ -876,6 +892,36 @@ mod tests {
             view: None,
             backup_error: None,
         }
+    }
+
+    #[test]
+    fn snapshot_scope_rejects_overlapping_physical_roots() {
+        use crate::core::registry_policy::Actor;
+        let root = |hive: &str, path: &str| SnapshotRoot {
+            hive: hive.into(),
+            path: path.into(),
+            label: String::new(),
+        };
+        let mut meta = meta_with("snapshot-test", "snapshot-test.json");
+        meta.view = Some("wow64".into());
+        let first = root("HKCU", r"Software\Demo");
+        let second = root("HKCU", r"SOFTWARE\Demo\Child");
+        let alias = root("HKU", r"S-1-5-21-1-2-3-1001\software\demo");
+        let other = root("HKCU", r"Software\Demo2");
+        for conflict in [second, alias] {
+            for roots in [
+                vec![first.clone(), conflict.clone()],
+                vec![conflict, first.clone()],
+            ] {
+                meta.roots = roots;
+                assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_err());
+            }
+        }
+        meta.roots = vec![first.clone(), other];
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_ok());
+        meta.roots = vec![first, root("HKLM", r"Software\Demo")];
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_admin()).is_ok());
+        assert!(snapshot_restore_bound(&meta, Actor::fixture_user()).is_err());
     }
 
     #[test]

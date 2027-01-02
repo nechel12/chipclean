@@ -790,12 +790,24 @@ mod tests {
         fs::write(&file, text).unwrap();
         let mut preview = registry_import::preview_at(&file, root.path()).unwrap();
         assert!(!preview.cleanup_candidate_backup);
+        assert_eq!(preview.keys.len(), 1);
+        assert_eq!(preview.keys[0].path, r"Software\ChipCleanTestNeverOpened");
+        let bound = super::super::registry_policy::BoundView::new(
+            super::super::registry_policy::Actor::fixture_user(),
+            preview.view,
+        )
+        .unwrap();
+        assert!(
+            registry_import::validate_manual_scope_batch(std::slice::from_ref(&preview), &bound)
+                .is_ok()
+        );
+        // Matching file hash alone must not authorize a forged empty AST.
         preview.keys.clear();
         assert_eq!(
             registry_import::fixture_import_at(&preview, root.path(), true)
                 .unwrap_err()
                 .to_string(),
-            "Предпросмотр не содержит разделов"
+            registry_import::confirmed_preview_mismatch()
         );
     }
 
