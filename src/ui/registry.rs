@@ -258,6 +258,9 @@ fn summary(ui: &mut Ui, state: &mut RegistryState) {
 }
 
 fn status_line(ui: &mut Ui, state: &RegistryState) {
+    // Cleanup recovery and the latest scan have independent lifetimes.
+    // Keeping a valid undo record must never suppress a new read failure.
+    scan_status(ui, state);
     match &state.clean {
         RegistryCleanState::Cleaning { done, total, .. } => {
             ui.label(
@@ -275,13 +278,13 @@ fn status_line(ui: &mut Ui, state: &RegistryState) {
         } => {
             let mut text = if *cancelled {
                 format!(
-                    "Очистка остановлена · удалено {} · {}",
+                    "Последняя очистка остановлена · удалено {} · {}",
                     format::records(*deleted as u64),
                     format::elapsed(*elapsed)
                 )
             } else {
                 format!(
-                    "Удалено {} · {}",
+                    "Последняя очистка: удалено {} · {}",
                     format::records(*deleted as u64),
                     format::elapsed(*elapsed)
                 )
@@ -296,71 +299,83 @@ fn status_line(ui: &mut Ui, state: &RegistryState) {
             }));
         }
         RegistryCleanState::Failed(message) => {
+            ui.label(
+                RichText::new(crate::trf!(
+                    "Последняя очистка: {}",
+                    "Last cleanup: {}",
+                    message
+                ))
+                .font(font(10.5))
+                .color(ACCENT),
+            );
+        }
+        RegistryCleanState::Idle => {}
+    }
+}
+
+fn scan_status(ui: &mut Ui, state: &RegistryState) {
+    match &state.scan {
+        RegistryScanState::Idle => {
+            ui.label(
+                RichText::new("Проверка ещё не запускалась")
+                    .font(font(10.5))
+                    .color(TEXT_DIM),
+            );
+        }
+        RegistryScanState::Scanning {
+            done,
+            total,
+            started,
+            ..
+        } => {
+            ui.label(
+                RichText::new(format!(
+                    "Идёт проверка реестра · {done} из {total} · {}",
+                    format::elapsed(started.elapsed())
+                ))
+                .font(font(10.5))
+                .color(TEXT_MUTED),
+            );
+        }
+        RegistryScanState::Done {
+            findings,
+            elapsed,
+            cancelled,
+        } => {
+            let text = if *cancelled {
+                format!(
+                    "Проверка остановлена · найдено {} · {}",
+                    format::records(*findings as u64),
+                    format::elapsed(*elapsed)
+                )
+            } else if !state.scan_matches_selection() {
+                crate::i18n::tr(
+                    "Набор проверок изменён. Проверьте текущий выбор.",
+                    "The selection has changed. Scan the current selection.",
+                )
+                .to_owned()
+            } else if *findings == 0 {
+                crate::trf!(
+                    "Среди доступных записей находок нет · {}",
+                    "No findings among the readable entries · {}",
+                    format::elapsed(*elapsed)
+                )
+            } else {
+                format!(
+                    "Найдено {} · {}",
+                    format::records(*findings as u64),
+                    format::elapsed(*elapsed)
+                )
+            };
+            ui.label(RichText::new(text).font(font(10.5)).color(if *cancelled {
+                WARNING
+            } else {
+                TEXT_MUTED
+            }));
+        }
+        RegistryScanState::Failed(message) => {
             ui.label(RichText::new(message).font(font(10.5)).color(ACCENT));
         }
-        RegistryCleanState::Idle => match &state.scan {
-            RegistryScanState::Idle => {
-                ui.label(
-                    RichText::new("Проверка ещё не запускалась")
-                        .font(font(10.5))
-                        .color(TEXT_DIM),
-                );
-            }
-            RegistryScanState::Scanning {
-                done,
-                total,
-                started,
-                ..
-            } => {
-                ui.label(
-                    RichText::new(format!(
-                        "Идёт проверка реестра · {done} из {total} · {}",
-                        format::elapsed(started.elapsed())
-                    ))
-                    .font(font(10.5))
-                    .color(TEXT_MUTED),
-                );
-            }
-            RegistryScanState::Done {
-                findings,
-                elapsed,
-                cancelled,
-            } => {
-                let text = if *cancelled {
-                    format!(
-                        "Проверка остановлена · найдено {} · {}",
-                        format::records(*findings as u64),
-                        format::elapsed(*elapsed)
-                    )
-                } else if !state.scan_matches_selection() {
-                    crate::i18n::tr(
-                        "Набор проверок изменён. Проверьте текущий выбор.",
-                        "The selection has changed. Scan the current selection.",
-                    )
-                    .to_owned()
-                } else if *findings == 0 {
-                    crate::trf!(
-                        "В проверенных разделах находок нет · {}",
-                        "No findings reported in the scanned categories · {}",
-                        format::elapsed(*elapsed)
-                    )
-                } else {
-                    format!(
-                        "Найдено {} · {}",
-                        format::records(*findings as u64),
-                        format::elapsed(*elapsed)
-                    )
-                };
-                ui.label(RichText::new(text).font(font(10.5)).color(if *cancelled {
-                    WARNING
-                } else {
-                    TEXT_MUTED
-                }));
-            }
-            RegistryScanState::Failed(message) => {
-                ui.label(RichText::new(message).font(font(10.5)).color(ACCENT));
-            }
-        },
     }
 }
 
@@ -466,14 +481,14 @@ fn findings(ui: &mut Ui, state: &mut RegistryState) {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(ph::CHECK_CIRCLE)
+                        RichText::new(ph::INFO)
                             .font(FontId::new(18.0, FontFamily::Proportional))
-                            .color(SUCCESS),
+                            .color(TEXT_MUTED),
                     );
                     ui.label(
                         RichText::new(crate::i18n::tr(
-                            "В проверенных разделах находок нет.",
-                            "No findings reported in the scanned categories.",
+                            "Среди доступных записей находок нет. Недоступные ветви могли быть пропущены.",
+                            "No findings among the readable entries. Inaccessible keys may have been skipped.",
                         ))
                         .font(font(11.0))
                         .color(TEXT_MUTED),
@@ -915,8 +930,8 @@ mod source_status_tests {
             };
         };
         let no_findings = |s: &str| {
-            s.contains("В проверенных разделах находок нет")
-                || s.contains("No findings reported in the scanned categories")
+            s.contains("Среди доступных записей находок нет")
+                || s.contains("No findings among the readable entries")
         };
         let render = |s: &mut RegistryState| {
             crate::ui::painted_labels(|ui| {
@@ -937,5 +952,32 @@ mod source_status_tests {
                 || labels.contains("does not cover the current")
         );
         assert!(!no_findings(&labels));
+    }
+    #[test]
+    fn new_scan_failure_is_visible_while_earlier_cleanup_remains_recoverable() {
+        let mut state = RegistryState::with_ignored(Default::default());
+        let backup = std::path::PathBuf::from("fixture-backup-do-not-open");
+        let digest = [0xa5; 32];
+        state.clean = RegistryCleanState::Done {
+            deleted: 1,
+            errors: 0,
+            elapsed: Default::default(),
+            cancelled: false,
+            backup_dir: backup.clone(),
+            undo_digest: digest,
+        };
+        state.scan = RegistryScanState::Failed("second-scan-incomplete-fixture".into());
+        let labels = crate::ui::painted_labels(|ui| summary(ui, &mut state));
+        assert!(labels.contains("second-scan-incomplete-fixture"));
+        assert!(labels.contains("fixture-backup-do-not-open"));
+        assert!(
+            matches!(&state.clean,RegistryCleanState::Done{backup_dir,undo_digest,..} if backup_dir==&backup && undo_digest==&digest)
+        );
+        state.clean = RegistryCleanState::Failed("previous-cleanup-failed-fixture".into());
+        let labels = crate::ui::painted_labels(|ui| status_line(ui, &state));
+        assert!(
+            labels.contains("second-scan-incomplete-fixture")
+                && labels.contains("previous-cleanup-failed-fixture")
+        );
     }
 }

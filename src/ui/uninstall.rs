@@ -736,6 +736,11 @@ mod source_status_tests {
         ));
         state.confirm_uninstall();
         assert!(state.pending_uninstall.is_none() && state.last_launched.is_none());
-        assert!(state.message.as_ref().is_some_and(|msg| msg.is_error));
+        assert!(
+            state.message.as_ref().is_some_and(|msg| msg.is_error
+                && (msg.text.contains("Список программ изменился")
+                    || msg.text.contains("The program list changed"))),
+            "stale-source guard must reject before calling the launcher or capturing a snapshot"
+        );
     }
 }
