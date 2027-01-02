@@ -10,8 +10,8 @@ use crate::{
     core::{
         job::{self, Job},
         registry_editor::{
-            self, EditorHive, KeyStats, REG_DWORD, REG_SZ, RegValueRow, ReplaceHit, ReplaceReport,
-            SearchHit, join_path, split_parent,
+            self, EditorHive, KeyStats, REG_DWORD, REG_SZ, ReadOutcome, RegValueRow, ReplaceHit,
+            ReplaceReport, SearchHit, join_path, split_parent,
         },
         registry_import::{self, ImportPreview, ImportReport},
         registry_monitor::{MonitorEvent, RegistryMonitor},
@@ -27,12 +27,12 @@ enum SearchEvent {
     Finished {
         hive: EditorHive,
         query: String,
-        result: Result<(Vec<SearchHit>, bool), String>,
+        result: Result<ReadOutcome<SearchHit>, String>,
     },
 }
 
 enum ReplaceEvent {
-    Found(Result<(Vec<ReplaceHit>, bool), String>),
+    Found(Result<ReadOutcome<ReplaceHit>, String>),
     Replaced(Result<ReplaceReport, String>),
 }
 
@@ -135,6 +135,7 @@ pub struct EditorState {
     import_job: Option<Job<ImportEvent>>,
     import_applying: bool,
     queued_imports: VecDeque<std::path::PathBuf>,
+    previews_paused: bool,
     export_job: Option<Job<ExportEvent>>,
     mutation_job: Option<Job<MutationEvent>>,
     stats_job: Option<Job<StatsEvent>>,
@@ -188,6 +189,7 @@ impl EditorState {
             import_job: None,
             import_applying: false,
             queued_imports: VecDeque::new(),
+            previews_paused: false,
             export_job: None,
             mutation_job: None,
             stats_job: None,
@@ -349,6 +351,8 @@ impl EditorState {
         }
 
         self.abort_search();
+        self.search_hits.clear();
+        self.search_open = false;
         self.search_truncated = false;
         let hive = self.hive;
         self.message = Some(Message {
@@ -427,6 +431,7 @@ impl EditorState {
     pub fn poll_monitor(&mut self) {
         let mut changed = 0_usize;
         let mut failed = None;
+        let mut stopped = false;
         if let Some(monitor) = &self.monitor {
             loop {
                 match monitor.try_recv() {
@@ -437,7 +442,11 @@ impl EditorState {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        failed = Some("поток монитора завершился".to_owned());
+                        if monitor.stopping() {
+                            stopped = true;
+                        } else {
+                            failed = Some("поток монитора завершился".to_owned());
+                        }
                         break;
                     }
                 }
@@ -448,7 +457,11 @@ impl EditorState {
             self.set_error(format!("Монитор остановлен: {err}"));
             return;
         }
-        if changed > 0 {
+        if stopped {
+            self.stop_monitor();
+            return;
+        }
+        if changed > 0 && !self.previews_paused {
             if self.dialog.is_some() || self.is_mutating() {
                 // A monitor reload may select a parent when the original key
                 // vanished. Do not silently retarget an open mutation dialog.
@@ -465,6 +478,39 @@ impl EditorState {
                 is_error: false,
             });
         }
+    }
+
+    /// Keep every handle until its own poller consumes the terminal result.
+    /// Never request cancellation of import/apply, replace/apply, export or mutation.
+    pub fn pause_for_close(&mut self) {
+        self.previews_paused = true;
+        if let Some(job) = &self.search_job {
+            job.cancel();
+        }
+        if let Some(job) = &self.stats_job {
+            job.cancel();
+        }
+        if !self.replace_applying
+            && let Some(job) = &self.replace_job
+        {
+            job.cancel();
+        }
+        if !self.import_applying
+            && let Some(job) = &self.import_job
+        {
+            job.cancel();
+        }
+        if let Some(monitor) = &self.monitor {
+            monitor.request_stop();
+        }
+    }
+
+    pub fn resume_after_close(&mut self) {
+        self.previews_paused = false;
+    }
+
+    pub fn has_close_review(&self) -> bool {
+        !self.queued_imports.is_empty() || self.dialog.is_some() || self.replace_open
     }
 
     pub fn is_busy(&self) -> bool {
@@ -490,8 +536,17 @@ impl EditorState {
                     if hive != self.hive || query != self.search_query.trim() {
                         continue;
                     }
+                    // A close request may arrive after the worker queued a
+                    // result, but before we consume it. Discard that result too.
+                    let result = if self.search_job.as_ref().is_some_and(Job::cancel_requested)
+                        && result.is_ok()
+                    {
+                        Ok(ReadOutcome::Cancelled)
+                    } else {
+                        result
+                    };
                     match result {
-                        Ok((hits, truncated)) => {
+                        Ok(ReadOutcome::Complete { hits, truncated }) => {
                             self.search_open = true;
                             self.search_truncated = truncated;
                             self.message = Some(Message {
@@ -509,7 +564,22 @@ impl EditorState {
                             });
                             self.search_hits = hits;
                         }
+                        Ok(ReadOutcome::Cancelled) => {
+                            self.search_hits.clear();
+                            self.search_truncated = false;
+                            self.search_open = false;
+                            self.message = Some(Message {
+                                text: crate::i18n::tr(
+                                    "Поиск отменён. Неполные результаты отброшены.",
+                                    "Search cancelled. Partial results were discarded.",
+                                )
+                                .to_owned(),
+                                is_error: true,
+                            });
+                        }
                         Err(err) => {
+                            self.search_hits.clear();
+                            self.search_truncated = false;
                             self.search_open = false;
                             self.set_error(err);
                         }
@@ -525,6 +595,8 @@ impl EditorState {
             job.finish();
         }
         if !finished {
+            self.search_hits.clear();
+            self.search_truncated = false;
             self.search_open = false;
             self.set_error("Поиск прерван: поток завершился неожиданно.".to_owned());
         }
@@ -672,33 +744,53 @@ impl EditorState {
         for event in events {
             finished = true;
             match event {
-                ReplaceEvent::Found(result) => match result {
-                    Ok((hits, truncated)) => {
-                        self.replace_truncated = truncated;
-                        self.replace_message = Some(Message {
-                            text: if hits.is_empty() {
-                                "Совпадений не найдено.".to_owned()
-                            } else if truncated {
-                                format!(
-                                    "Найдено значений: {} (список неполный: достигнут лимит)",
-                                    hits.len()
+                ReplaceEvent::Found(result) => {
+                    let result = if self.replace_job.as_ref().is_some_and(Job::cancel_requested)
+                        && result.is_ok()
+                    {
+                        Ok(ReadOutcome::Cancelled)
+                    } else {
+                        result
+                    };
+                    match result {
+                        Ok(ReadOutcome::Complete { hits, truncated }) => {
+                            self.replace_ack = false;
+                            self.replace_truncated = truncated;
+                            self.replace_message = Some(Message {
+                                text: if hits.is_empty() {
+                                    "Совпадений не найдено.".to_owned()
+                                } else if truncated {
+                                    format!(
+                                        "Найдено значений: {} (список неполный: достигнут лимит)",
+                                        hits.len()
+                                    )
+                                } else {
+                                    format!("Найдено значений: {}", hits.len())
+                                },
+                                is_error: false,
+                            });
+                            self.replace_hits = Some(hits);
+                        }
+                        Ok(ReadOutcome::Cancelled) => {
+                            self.clear_replace_results();
+                            self.replace_message = Some(Message {
+                                text: crate::i18n::tr(
+                                    "Поиск для замены отменён. Неполные результаты отброшены.",
+                                    "Replacement search cancelled. Partial results were discarded.",
                                 )
-                            } else {
-                                format!("Найдено значений: {}", hits.len())
-                            },
-                            is_error: false,
-                        });
-                        self.replace_hits = Some(hits);
+                                .to_owned(),
+                                is_error: true,
+                            });
+                        }
+                        Err(err) => {
+                            self.clear_replace_results();
+                            self.replace_message = Some(Message {
+                                text: err,
+                                is_error: true,
+                            });
+                        }
                     }
-                    Err(err) => {
-                        self.replace_hits = None;
-                        self.replace_truncated = false;
-                        self.replace_message = Some(Message {
-                            text: err,
-                            is_error: true,
-                        });
-                    }
-                },
+                }
                 ReplaceEvent::Replaced(result) => {
                     self.replace_applying = false;
                     match result {
@@ -734,6 +826,7 @@ impl EditorState {
         }
         self.replace_applying = false;
         if !finished {
+            self.clear_replace_results();
             self.replace_message = Some(Message {
                 text: "Операция прервана: поток завершился неожиданно.".to_owned(),
                 is_error: true,
@@ -826,7 +919,7 @@ impl EditorState {
     /// Returns true only when the bounded UI queue accepts the request.
     pub fn enqueue_import_path(&mut self, path: std::path::PathBuf) -> bool {
         const MAX_QUEUED_IMPORTS: usize = 32;
-        if self.queued_imports.len() >= MAX_QUEUED_IMPORTS {
+        if self.previews_paused || self.queued_imports.len() >= MAX_QUEUED_IMPORTS {
             return false;
         }
         self.queued_imports.push_back(path);
@@ -834,6 +927,9 @@ impl EditorState {
     }
 
     pub fn open_import_path(&mut self, path: std::path::PathBuf) {
+        if self.previews_paused {
+            return;
+        }
         // An IPC request can arrive while a different import is writing.
         // Never detach that worker or discard its completion.
         if self.import_job.is_some()
@@ -922,7 +1018,8 @@ impl EditorState {
     }
 
     pub fn poll_import(&mut self) {
-        if self.import_job.is_none()
+        if !self.previews_paused
+            && self.import_job.is_none()
             && self.dialog.is_none()
             && !self.is_mutating()
             && !self.replace_applying
@@ -1459,6 +1556,87 @@ mod tests {
         state
     }
 
+    /// Inject worker results rather than opening a registry key. Never call the
+    /// real replacement writer; success requires no plan to have survived.
+    #[test]
+    fn close_cancellation_discards_editor_previews_even_if_results_were_queued() {
+        use std::{sync::mpsc::channel, time::Duration};
+        for (replacement, searched, request_cancel) in [
+            (ReadOutcome::Cancelled, ReadOutcome::Cancelled, false),
+            (
+                ReadOutcome::Complete {
+                    hits: vec![sample_hit()],
+                    truncated: false,
+                },
+                ReadOutcome::Complete {
+                    hits: vec![],
+                    truncated: false,
+                },
+                true,
+            ),
+        ] {
+            let mut state = armed_state();
+            state.replace_ack = true;
+            state.search_query = "query".into();
+            state.search_open = true;
+            let sample = SearchHit {
+                path: "fixture".into(),
+                value_name: None,
+                detail: "fixture".into(),
+            };
+            state.search_hits.push(sample);
+            let (done_r, ready_r) = channel();
+            state.replace_job = Some(Job::spawn("inert-replace-preview", move |_, tx| {
+                tx.send(ReplaceEvent::Found(Ok(replacement))).unwrap();
+                done_r.send(()).unwrap();
+            }));
+            let hive = state.hive;
+            let (done_s, ready_s) = channel();
+            state.search_job = Some(Job::spawn("inert-search-preview", move |_, tx| {
+                tx.send(SearchEvent::Finished {
+                    hive,
+                    query: "query".into(),
+                    result: Ok(searched),
+                })
+                .unwrap();
+                done_s.send(()).unwrap();
+            }));
+            ready_r.recv_timeout(Duration::from_secs(5)).unwrap();
+            ready_s.recv_timeout(Duration::from_secs(5)).unwrap();
+            if request_cancel {
+                state.pause_for_close();
+            }
+            state.poll_replace();
+            state.poll_search();
+            state.resume_after_close();
+            assert!(!state.is_busy() && state.replace_hits.is_none() && !state.replace_ack);
+            assert!(
+                state.replace_find_used.is_none()
+                    && state.replace_with_used.is_none()
+                    && state.replace_scope_used.is_none()
+            );
+            assert!(
+                !state.replace_truncated
+                    && !state.search_open
+                    && state.search_hits.is_empty()
+                    && !state.search_truncated
+            );
+            let replace_message = state.replace_message.as_ref().unwrap();
+            let search_message = state.message.as_ref().unwrap();
+            // No global language mutation: parallel tests may independently set it.
+            assert!(
+                replace_message.is_error
+                    && (replace_message.text.contains("отменён")
+                        || replace_message.text.contains("cancelled"))
+            );
+            assert!(
+                search_message.is_error
+                    && (search_message.text.contains("отменён")
+                        || search_message.text.contains("cancelled"))
+            );
+        }
+    }
+
     #[test]
     fn replace_params_match_right_after_search() {
         let state = armed_state();
@@ -1616,5 +1794,87 @@ mod tests {
             &state.dialog,
             Some(EditorDialog::Import { error: Some(_), .. })
         ));
+    }
+}
+
+#[cfg(test)]
+mod close_guard_tests {
+    use super::*;
+    use std::{
+        sync::mpsc::{self, Receiver, Sender},
+        time::Duration,
+    };
+
+    /// Terminal errors prevent any registry reload in these fixture jobs.
+    fn held<T: Send + 'static>(event: T) -> (Job<T>, Sender<()>, Receiver<bool>) {
+        let (open, wait) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let job = Job::spawn("test-close-fixture", move |cancel, tx| {
+            wait.recv_timeout(Duration::from_secs(8))
+                .expect("fixture did not release worker");
+            tx.send(event).expect("worker handle was detached early");
+            done.send(cancel.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap();
+        });
+        (job, open, result)
+    }
+    #[test]
+    fn close_retains_apply_handles_and_results_and_never_starts_queued_preview() {
+        let mut e = EditorState::new();
+        let (imp, release_i, cancel_i) =
+            held(ImportEvent::Imported(Err("fixture import outcome".into())));
+        let (rep, release_r, cancel_r) = held(ReplaceEvent::Replaced(Err(
+            "fixture replace outcome".into(),
+        )));
+        let (read, release_s, cancel_s) = held(SearchEvent::Finished {
+            hive: e.hive,
+            query: String::new(),
+            result: Err("fixture search outcome".into()),
+        });
+        e.import_applying = true;
+        e.replace_applying = true;
+        e.import_job = Some(imp);
+        e.replace_job = Some(rep);
+        e.search_job = Some(read);
+        assert!(e.enqueue_import_path("queued-fixture.reg".into()));
+        e.pause_for_close();
+        assert!(
+            e.has_close_review()
+                && e.is_busy()
+                && e.is_importing()
+                && e.is_replace_busy()
+                && e.is_searching()
+        );
+        assert!(!e.enqueue_import_path("second-fixture.reg".into()));
+        e.poll_import();
+        e.poll_replace();
+        e.poll_search();
+        assert_eq!(e.queued_imports.len(), 1);
+        assert!(e.is_importing() && e.is_replace_busy() && e.is_searching());
+        for release in [release_i, release_r, release_s] {
+            release.send(()).unwrap();
+        }
+        assert!(!cancel_i.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(!cancel_r.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(cancel_s.recv_timeout(Duration::from_secs(5)).unwrap());
+        e.poll_import();
+        e.poll_replace();
+        e.poll_search();
+        assert!(!e.is_busy());
+        assert!(
+            matches!(e.dialog,Some(EditorDialog::Import{error:Some(ref s),..}) if s=="fixture import outcome")
+        );
+        assert!(
+            e.replace_message
+                .as_ref()
+                .is_some_and(|m| m.is_error && m.text == "fixture replace outcome")
+        );
+        e.dialog = None;
+        e.poll_import();
+        assert!(!e.is_importing() && e.queued_imports.len() == 1);
+        e.resume_after_close();
+        assert!(e.enqueue_import_path("second-fixture.reg".into()));
+        // No real preview was issued; both paths are inert queue entries.
+        assert_eq!(e.queued_imports.len(), 2);
     }
 }

@@ -123,8 +123,15 @@ impl RegistryMonitor {
         self.rx.try_recv()
     }
 
-    pub fn stop(&mut self) {
+    pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&mut self) {
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
