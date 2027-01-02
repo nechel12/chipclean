@@ -218,6 +218,10 @@ impl SnapshotState {
     pub fn cancel(&mut self) {
         if let Some(job) = &self.job {
             job.cancel();
+            if self.busy == Some(Busy::Compare) {
+                self.diff = None;
+                self.message = None;
+            }
         }
     }
 
@@ -233,14 +237,26 @@ impl SnapshotState {
 
     pub fn busy_label(&self) -> Option<&'static str> {
         self.busy.map(|busy| match busy {
-            Busy::Create => "Создание снимка…",
-            Busy::Compare => "Сравнение снимка с реестром…",
-            Busy::Restore => "Восстановление из снимка…",
+            Busy::Create => crate::i18n::tr("Создание снимка…", "Creating snapshot…"),
+            Busy::Compare if self.job.as_ref().is_some_and(Job::cancel_requested) => {
+                crate::i18n::tr("Отмена сравнения…", "Cancelling comparison…")
+            }
+            Busy::Compare => crate::i18n::tr(
+                "Сравнение снимка с реестром…",
+                "Comparing snapshot with the registry…",
+            ),
+            Busy::Restore => {
+                crate::i18n::tr("Восстановление из снимка…", "Restoring from snapshot…")
+            }
         })
     }
 
     pub fn poll(&mut self) {
         let (events, disconnected) = job::drain(&self.job);
+        // A result queued before a cancellation request must not be presented
+        // as a current comparison after cancellation.
+        let comparison_cancelled = self.busy == Some(Busy::Compare)
+            && self.job.as_ref().is_some_and(Job::cancel_requested);
         let mut finished = false;
         for event in events {
             match event {
@@ -249,7 +265,11 @@ impl SnapshotState {
                     finished = true;
                 }
                 Event::Compared(result) => {
-                    self.compared(result);
+                    if comparison_cancelled {
+                        self.comparison_cancelled();
+                    } else {
+                        self.compared(result);
+                    }
                     finished = true;
                 }
                 Event::Restored(result) => {
@@ -265,9 +285,21 @@ impl SnapshotState {
         if let Some(mut job) = self.job.take() {
             job.finish();
         }
+        let was_comparing = self.busy == Some(Busy::Compare);
         self.busy = None;
         if !finished {
-            self.set_error("Операция прервана: поток завершился неожиданно.".to_owned());
+            if was_comparing {
+                self.diff = None;
+                self.set_error(
+                    crate::i18n::tr(
+                        "Сравнение прервано: поток завершился без результата.",
+                        "Comparison stopped: the worker ended without a result.",
+                    )
+                    .to_owned(),
+                );
+            } else {
+                self.set_error("Операция прервана: поток завершился неожиданно.".to_owned());
+            }
         }
     }
 
@@ -289,50 +321,65 @@ impl SnapshotState {
         if self.is_busy() {
             return;
         }
+        if self.selected.as_deref() != Some(id.as_str()) {
+            self.message = None;
+        }
         self.selected = Some(id);
         self.diff = None;
     }
 
     pub fn compare(&mut self) {
-        if self.is_busy() {
-            return;
-        }
-        let Some(meta) = self.selected_meta().cloned() else {
-            self.set_error("Выберите снимок.".to_owned());
-            return;
-        };
-
-        self.busy = Some(Busy::Compare);
-        self.job = Some(Job::spawn(
-            "chipclean-snapshot-compare",
-            move |cancel, tx| {
+        self.compare_with(|meta| {
+            Job::spawn("chipclean-snapshot-compare", move |cancel, tx| {
                 let result =
                     registry_snapshots::compare(&meta, &cancel).map_err(|err| err.to_string());
                 let _ = tx.send(Event::Compared(result));
-            },
-        ));
+            })
+        });
+    }
+
+    fn compare_with(&mut self, spawn: impl FnOnce(SnapshotMeta) -> Job<Event>) {
+        if self.is_busy() {
+            return;
+        }
+        // Old observations no longer describe the comparison being requested.
+        // Clear the card and its previous status before even checking selection.
+        self.diff = None;
+        self.message = None;
+        let Some(meta) = self.selected_meta().cloned() else {
+            self.set_error(crate::i18n::tr("Выберите снимок.", "Select a snapshot.").to_owned());
+            return;
+        };
+        self.busy = Some(Busy::Compare);
+        self.job = Some(spawn(meta));
     }
 
     fn compared(&mut self, result: Result<SnapshotDiff, String>) {
+        self.diff = None;
         match result {
             Ok(diff) => {
-                let count = diff.added_keys.len()
-                    + diff.removed_keys.len()
-                    + diff.added_values.len()
-                    + diff.removed_values.len()
-                    + diff.changed_values.len();
-                self.message = Some(Message {
-                    text: if diff.is_empty() {
-                        "Изменений не найдено.".to_owned()
-                    } else {
-                        format!("Найдено изменений: {count}")
-                    },
-                    is_error: false,
-                });
+                // There is one result display, the comparison card. It can
+                // distinguish complete, incomplete, and truncated reports.
+                self.message = None;
                 self.diff = Some(diff);
             }
-            Err(err) => self.set_error(err),
+            Err(err) => self.set_error(crate::trf!(
+                "Не удалось завершить сравнение: {}",
+                "Could not finish the comparison: {}",
+                err
+            )),
         }
+    }
+
+    fn comparison_cancelled(&mut self) {
+        self.diff = None;
+        self.set_error(
+            crate::i18n::tr(
+                "Сравнение отменено. Результат не сохранён.",
+                "Comparison cancelled. No result was retained.",
+            )
+            .to_owned(),
+        );
     }
 
     pub fn request_restore(&mut self, meta: &SnapshotMeta) {
@@ -551,5 +598,128 @@ mod close_guard_tests {
             assert!(!s.is_busy() && s.job.is_none());
             assert!(s.message.as_ref().is_some_and(|m| m.is_error));
         }
+    }
+}
+
+#[cfg(test)]
+mod comparison_outcome_tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    fn selected_fixture() -> SnapshotState {
+        let mut state = SnapshotState::new();
+        // Metadata and workers are synthetic. No registry or snapshot storage
+        // calls are made by these tests.
+        let meta: SnapshotMeta = serde_json::from_value(serde_json::json!({
+            "id": "snapshot-fixture", "name": "fixture",
+            "created_at": "2027-01-02T00:00:00Z", "roots": [],
+            "file": "snapshot-fixture.json", "keys": 0, "values": 0,
+            "truncated": false
+        }))
+        .unwrap();
+        state.selected = Some(meta.id.clone());
+        state.snapshots.push(meta);
+        state.diff = Some(SnapshotDiff {
+            removed_keys: vec!["old fixture".into()],
+            ..Default::default()
+        });
+        state.set_ok("old fixture message".into());
+        state
+    }
+
+    #[test]
+    fn new_comparison_revokes_old_card_and_failure_cannot_restore_it() {
+        let mut state = selected_fixture();
+        let (release, wait) = mpsc::channel();
+        let (done, ready) = mpsc::channel();
+        state.compare_with(|_| {
+            Job::spawn("inert-compare-error", move |_, tx| {
+                wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                tx.send(Event::Compared(Err("fixture read error".into())))
+                    .unwrap();
+                done.send(()).unwrap();
+            })
+        });
+        assert!(state.is_busy());
+        assert!(state.diff.is_none() && state.message.is_none());
+        release.send(()).unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.poll();
+        assert!(!state.is_busy() && state.diff.is_none());
+        assert!(
+            state
+                .message
+                .as_ref()
+                .is_some_and(|m| m.is_error && m.text.contains("fixture read error"))
+        );
+    }
+
+    #[test]
+    fn queued_success_after_cancel_is_not_presented_as_current() {
+        for close in [false, true] {
+            let mut state = selected_fixture();
+            let (done, ready) = mpsc::channel();
+            state.compare_with(|_| {
+                Job::spawn("inert-compare-success", move |_, tx| {
+                    tx.send(Event::Compared(Ok(SnapshotDiff::default())))
+                        .unwrap();
+                    done.send(()).unwrap();
+                })
+            });
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            if close {
+                state.cancel_comparison_for_close();
+            } else {
+                state.cancel();
+            }
+            state.poll();
+            assert!(!state.is_busy() && state.diff.is_none());
+            assert!(state.message.as_ref().is_some_and(
+                |m| m.is_error && (m.text.contains("отменено") || m.text.contains("cancelled"))
+            ));
+        }
+    }
+
+    #[test]
+    fn incomplete_comparison_has_one_result_card_and_no_separate_success_message() {
+        for truncated in [false, true] {
+            let mut state = selected_fixture();
+            state.compared(Ok(SnapshotDiff {
+                truncated,
+                ..Default::default()
+            }));
+            assert!(
+                state
+                    .diff
+                    .as_ref()
+                    .is_some_and(|d| d.truncated == truncated && d.is_empty())
+            );
+            assert!(state.message.is_none());
+        }
+    }
+
+    #[test]
+    fn disconnected_comparison_leaves_no_current_card() {
+        let mut state = selected_fixture();
+        let (done, ready) = mpsc::channel();
+        state.compare_with(|_| {
+            Job::spawn("inert-compare-disconnect", move |_, tx| {
+                drop(tx);
+                done.send(()).unwrap();
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.poll();
+        assert!(!state.is_busy() && state.diff.is_none());
+        assert!(state.message.as_ref().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn no_selection_revokes_old_result_without_spawning() {
+        let mut state = selected_fixture();
+        state.selected = None;
+        state.compare_with(|_| panic!("no snapshot selected"));
+        assert!(!state.is_busy() && state.diff.is_none());
+        assert!(state.message.as_ref().is_some_and(|m| m.is_error));
     }
 }

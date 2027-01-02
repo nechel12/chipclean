@@ -46,7 +46,7 @@ fn guide_html(lang: Lang) -> String {
     let (title, intro, sections, safety, license) = match lang {
         Lang::Ru => (
             "ChipClean — Руководство",
-            "ChipClean — сканер и безопасная очистка Windows, вдохновлённая Reg Organizer. Обновление правил требует подключения к интернету.",
+            "ChipClean — утилита Windows для поиска и проверки объектов перед очисткой. Загрузка дополнительной базы правил требует подключения к интернету.",
             vec![
                 (
                     "Очистка системы",
@@ -58,39 +58,48 @@ fn guide_html(lang: Lang) -> String {
                 ),
                 (
                     "Автозагрузка",
-                    "Run/RunOnce, папки автозагрузки, задачи планировщика, службы — отключение с карантином.",
+                    "Run/RunOnce и папки автозагрузки доступны для просмотра в окне администратора. Изменения задач и служб требуют проверки точной конфигурации.",
                 ),
                 (
                     "Личные данные",
-                    "История браузеров, недавние документы и списки файлов.",
+                    "Проверка истории браузеров, недавних документов и списков файлов. История Firefox и записи реестра здесь доступны только для просмотра.",
                 ),
                 (
                     "Чистка сообществом",
-                    "Правила winapp2.ini с обновлением базы из интернета.",
+                    "Проверка по дополнительной базе winapp2.ini. Поддерживаются не все правила; проверяйте список найденных объектов.",
                 ),
-                ("Твики", "Настройки Windows и резервные копии .reg."),
+                (
+                    "Твики",
+                    "Текущий устаревший каталог доступен только для просмотра. Изменение настроек отключено; старые резервные копии сохранены.",
+                ),
                 (
                     "Фоновая очистка",
-                    "Ежедневная задача и проверка при входе через Планировщик заданий.",
+                    "Необязательная задача планировщика без интерактивного подтверждения при каждом запуске. Область ограничена временными файлами профиля старше семи дней и проверенными кэшами.",
                 ),
-                ("Экспресс-проверка", "Один запуск всех сканов."),
-                ("Анализ диска", "Крупнейшие файлы и занятость тома."),
+                (
+                    "Экспресс-проверка",
+                    "Проверка файлов системы, личных данных и автозагрузки одной кнопкой.",
+                ),
+                (
+                    "Анализ диска",
+                    "Крупнейшие доступные файлы; итог — сумма размеров прочитанных файлов, а не занятое место.",
+                ),
             ],
             vec![
                 "Проверяйте журнал операций после изменений реестра и файлов.",
-                "Перед применением твиков проверьте, что резервная копия доступна.",
+                "Файл .reg не восстанавливает личные файлы или исходные права разделов. Перед изменениями проверьте доступность и назначение резервной копии.",
                 "Перед ручной очисткой проверяйте предпросмотр и подтверждение. Фоновая очистка выполняется без участия пользователя.",
-                "База правил скачивается при обновлении. Проверьте происхождение правил перед использованием.",
+                "Только проверка не удаляет данные. Результат эвристического поиска не доказывает, что объект безопасно удалить.",
             ],
             vec![
-                "ChipClean — свободная программа (Apache-2.0).",
+                "Собственный код ChipClean распространяется по Apache-2.0.",
                 "Происхождение и условия использования сторонних правил требуют отдельной проверки.",
                 "Используйте на свой риск; проверяйте выбранные секции очистки.",
             ],
         ),
         Lang::En => (
             "ChipClean — User Guide",
-            "ChipClean — a scanner and safe Windows cleaner inspired by Reg Organizer. Rule updates download the database over the internet.",
+            "ChipClean is a Windows utility for scanning and reviewing cleanup candidates. Downloading the optional rule database requires an internet connection.",
             vec![
                 (
                     "System Cleanup",
@@ -102,35 +111,41 @@ fn guide_html(lang: Lang) -> String {
                 ),
                 (
                     "Startup",
-                    "Run/RunOnce, startup folders, Task Scheduler tasks, services — disable with quarantine.",
+                    "Run/RunOnce and startup folders are read-only in the administrator window. Task and service changes require an exact configuration review.",
                 ),
                 (
                     "Privacy",
-                    "Browser history, recent documents and file lists.",
+                    "Inspect browser history, recent documents and file lists. Firefox history and registry records are read-only here.",
                 ),
                 (
                     "Community Cleanup",
-                    "winapp2.ini rules with online database updates.",
+                    "Scan using the optional winapp2.ini database. Not all rules are supported; review the reported items.",
                 ),
-                ("Tweaks", "Windows settings and .reg backups."),
+                (
+                    "Tweaks",
+                    "The current legacy catalogue is read-only. Settings cannot be changed here; existing backups are preserved.",
+                ),
                 (
                     "Background Cleanup",
-                    "Daily task and logon check via Task Scheduler.",
+                    "An optional scheduled task without an interactive confirmation at each run. Its scope is limited to profile temporary files older than seven days and reviewed caches.",
                 ),
-                ("Express Check", "Run all scans with one button."),
+                (
+                    "Express Check",
+                    "Scan system files, privacy data and startup together.",
+                ),
                 (
                     "Disk Analysis",
-                    "Largest accessible files and estimated size.",
+                    "Largest readable files; totals sum all readable file sizes, not allocated disk space.",
                 ),
             ],
             vec![
                 "Review the operations journal after registry and file changes.",
-                "Check that a backup is available before applying tweaks.",
+                ".reg files do not restore personal files or original registry key permissions. Check the backup and its scope before applying changes.",
                 "Review the preview and confirmation before manual cleanup. Background cleanup is unattended.",
-                "Rule updates download the database. Review the source of the rules before using them.",
+                "A scan alone does not delete data. A heuristic match does not prove that an item is safe to remove.",
             ],
             vec![
-                "ChipClean is free software (Apache-2.0).",
+                "ChipClean's own code is licensed under Apache-2.0.",
                 "The provenance and usage terms of third-party rules require separate review.",
                 "Use at your own risk; review selected cleanup sections.",
             ],
@@ -196,11 +211,41 @@ code{background:#f0f0f0;padding:1px 5px;border-radius:4px}",
 
     html.push_str("<div class=\"note\">");
     html.push_str(if lang == Lang::Ru {
-        "Справка сгенерирована ChipClean и открыта локально. Данные не покидают компьютер."
+        "Справка создаётся ChipClean локально. При её создании данные не отправляются."
     } else {
-        "This guide was generated by ChipClean and opened locally. No data leaves your computer."
+        "ChipClean generates this guide locally. Generating it does not upload data."
     });
     html.push_str("</div></body></html>");
 
     html
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn both_localized_guides_describe_scan_limits_and_backup_scope() {
+        for lang in [Lang::Ru, Lang::En] {
+            let html = guide_html(lang);
+            assert!(html.contains(&format!("lang=\"{}\"", lang.code())));
+            for required in lang.pick(
+                [
+                    "доступны для просмотра в окне администратора",
+                    "История Firefox и записи реестра здесь доступны только для просмотра",
+                    "исходные права разделов",
+                    "без интерактивного подтверждения",
+                    "устаревший каталог доступен только для просмотра",
+                ],
+                [
+                    "read-only in the administrator window",
+                    "Firefox history and registry records are read-only here",
+                    "original registry key permissions",
+                    "without an interactive confirmation",
+                    "legacy catalogue is read-only",
+                ],
+            ) {
+                assert!(html.contains(required), "Missing restriction: {required}");
+            }
+        }
+    }
 }
