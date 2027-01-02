@@ -374,6 +374,21 @@ pub fn save(settings: &Settings) -> Result<()> {
     save_settings_at(&path, settings)
 }
 
+// Compare the authorized settings snapshot before changing unattended
+// operation permissions. Refuse an external edit instead of overwriting it.
+pub(crate) fn save_if_current(before: &Settings, after: &Settings) -> Result<()> {
+    let _guard = verified_config_dir(true)?.context("settings directory missing")?;
+    save_if_current_at(&settings_path(), before, after)
+}
+
+fn save_if_current_at(path: &Path, before: &Settings, after: &Settings) -> Result<()> {
+    let snapshot = SettingsSnapshot::read(path)?;
+    if snapshot.settings != *before {
+        bail!("Settings changed since review; reopen ChipClean");
+    }
+    snapshot.replace(after)
+}
+
 fn save_settings_at(path: &Path, settings: &Settings) -> Result<()> {
     SettingsSnapshot::read(path)?.replace(settings)
 }
@@ -386,6 +401,28 @@ pub fn open_dir(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedule_setting_write_requires_the_reviewed_settings_snapshot() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("settings.json");
+        let before = Settings {
+            background_cleanup_enabled: true,
+            ..Default::default()
+        };
+        save_settings_at(&path, &before).unwrap();
+        let mut external = before.clone();
+        external.downloads_older_than_days = 99;
+        save_settings_at(&path, &external).unwrap();
+        let mut disabled = before.clone();
+        disabled.background_cleanup_enabled = false;
+        assert!(save_if_current_at(&path, &before, &disabled).is_err());
+        assert_eq!(read_settings_or_default(&path).unwrap(), external);
+        let mut reviewed = external.clone();
+        reviewed.background_cleanup_enabled = false;
+        assert!(save_if_current_at(&path, &external, &reviewed).is_ok());
+        assert_eq!(read_settings_or_default(&path).unwrap(), reviewed);
+    }
 
     #[test]
     fn rejected_actor_never_resolves_or_creates_profile_storage() {
