@@ -2,6 +2,7 @@
 
 mod app;
 mod cli;
+mod close_guard;
 mod config;
 mod core;
 mod i18n;

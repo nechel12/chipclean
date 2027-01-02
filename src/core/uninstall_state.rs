@@ -1,5 +1,6 @@
 use super::{
-    job::{self, Job},
+    job::Job,
+    source_list::SourceList,
     tracked_uninstall::{self, RegistrySnapshotEntry},
     uninstall::{self, PreparedUninstall, ProgramEntry},
 };
@@ -27,8 +28,7 @@ pub struct Message {
 }
 
 pub struct UninstallState {
-    pub entries: Vec<ProgramEntry>,
-    pub loaded: bool,
+    pub source: SourceList<ProgramEntry>,
     pub query: String,
     pub sort: ProgramSort,
     pub message: Option<Message>,
@@ -44,8 +44,7 @@ pub struct UninstallState {
 impl UninstallState {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
-            loaded: false,
+            source: SourceList::NotRead,
             query: String::new(),
             sort: ProgramSort::Name,
             message: None,
@@ -60,7 +59,7 @@ impl UninstallState {
     }
 
     pub fn ensure_loaded(&mut self) {
-        if !self.loaded {
+        if matches!(self.source, SourceList::NotRead) {
             self.reload();
         }
     }
@@ -69,43 +68,15 @@ impl UninstallState {
         if self.job.is_some() {
             return;
         }
+        self.cancel_uninstall();
+        self.source = SourceList::Loading;
         self.job = Some(Job::spawn("chipclean-programs-scan", |_cancel, tx| {
             let _ = tx.send(uninstall::scan_programs().map_err(|err| err.to_string()));
         }));
     }
 
     pub fn poll(&mut self) {
-        let (events, disconnected) = job::drain(&self.job);
-        let mut finished = false;
-        for event in events {
-            match event {
-                Ok(entries) => {
-                    self.entries = entries;
-                    self.loaded = true;
-                }
-                Err(err) => {
-                    self.loaded = true;
-                    self.message = Some(Message {
-                        text: format!("Не удалось загрузить программы: {err}"),
-                        is_error: true,
-                    });
-                }
-            }
-            finished = true;
-        }
-        if !finished && !disconnected {
-            return;
-        }
-        if let Some(mut job) = self.job.take() {
-            job.finish();
-        }
-        if !finished {
-            self.loaded = true;
-            self.message = Some(Message {
-                text: "Не удалось загрузить программы: поток завершился.".to_owned(),
-                is_error: true,
-            });
-        }
+        self.source.poll(&mut self.job);
     }
 
     pub fn is_loading(&self) -> bool {
@@ -118,8 +89,9 @@ impl UninstallState {
 
     pub fn open_install_folder(&mut self, index: usize) {
         let Some(location) = self
-            .entries
-            .get(index)
+            .source
+            .rows()
+            .and_then(|rows| rows.get(index))
             .and_then(|entry| entry.install_location.as_ref())
         else {
             return;
@@ -140,8 +112,10 @@ impl UninstallState {
 
     pub fn filtered_indices(&self) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
-        let mut indices: Vec<usize> = self
-            .entries
+        let Some(rows) = self.source.rows() else {
+            return Vec::new();
+        };
+        let mut indices: Vec<usize> = rows
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
@@ -153,8 +127,8 @@ impl UninstallState {
             .collect();
 
         indices.sort_by(|left, right| {
-            let left = &self.entries[*left];
-            let right = &self.entries[*right];
+            let left = &rows[*left];
+            let right = &rows[*right];
 
             match self.sort {
                 ProgramSort::Name => left
@@ -187,7 +161,7 @@ impl UninstallState {
         }
         self.pending_uninstall = None;
         self.snapshot_requested = false;
-        let Some(entry) = self.entries.get(index) else {
+        let Some(entry) = self.source.rows().and_then(|rows| rows.get(index)) else {
             return;
         };
 
@@ -226,7 +200,12 @@ impl UninstallState {
         let Some(prepared) = self.pending_uninstall.take() else {
             return;
         };
-        if self.is_loading() || !self.entries.contains(&prepared.entry) {
+        if self.is_loading()
+            || !self
+                .source
+                .rows()
+                .is_some_and(|rows| rows.contains(&prepared.entry))
+        {
             self.snapshot_requested = false;
             self.message = Some(Message {
                 text: crate::i18n::tr(
@@ -286,6 +265,12 @@ impl UninstallState {
         if let Some(program) = self.last_launched.clone() {
             self.traces_request = Some(program);
         }
+    }
+
+    pub fn has_close_review(&self) -> bool {
+        self.pending_uninstall.is_some()
+            || self.traces_request.is_some()
+            || self.tracked_before.is_some()
     }
 
     pub fn take_traces_request(&mut self) -> Option<String> {

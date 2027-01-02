@@ -74,21 +74,34 @@ fn summary(ui: &mut Ui, state: &mut UninstallState) {
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.vertical(|ui| {
-                    let total = state.entries.len();
-                    let shown = state.filtered_indices().len();
-                    ui.label(
-                        RichText::new(format!("Установлено {total} программ"))
+                    if let Some(rows) = state.source.rows() {
+                        ui.label(
+                            RichText::new(crate::trf!(
+                                "Прочитано записей программ: {}",
+                                "Program registrations read: {}",
+                                rows.len()
+                            ))
                             .font(font_semibold(15.0))
                             .color(TEXT),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "Показано {shown} · после деинсталляции нажмите «Обновить», затем проверьте следы"
-                        ))
-                        .font(font(10.5))
-                        .color(TEXT_MUTED),
-                    );
+                        );
+                        ui.label(
+                            RichText::new(crate::trf!(
+                                "Показано по фильтру: {}",
+                                "Shown by filter: {}",
+                                state.filtered_indices().len()
+                            ))
+                            .font(font(10.5))
+                            .color(TEXT_MUTED),
+                        );
+                    } else if let Some(status) = state.source.unavailable_message() {
+                        ui.label(RichText::new(status).font(font_semibold(13.0)).color(
+                            if state.source.failed() {
+                                WARNING
+                            } else {
+                                TEXT_MUTED
+                            },
+                        ));
+                    }
 
                     if let Some(message) = &state.message {
                         ui.add_space(4.0);
@@ -253,14 +266,29 @@ fn filter_bar(ui: &mut Ui, state: &mut UninstallState) {
 }
 
 fn list(ui: &mut Ui, state: &mut UninstallState) {
+    let Some(rows) = state.source.rows() else {
+        return;
+    };
     let indices = state.filtered_indices();
 
-    if state.entries.is_empty() {
-        empty_card(ui, "Программы не найдены.");
+    if rows.is_empty() {
+        empty_card(
+            ui,
+            crate::i18n::tr(
+                "В доступных записях программ нет.",
+                "No programs in the readable registrations.",
+            ),
+        );
         return;
     }
     if indices.is_empty() {
-        empty_card(ui, "По запросу ничего не найдено.");
+        empty_card(
+            ui,
+            crate::i18n::tr(
+                "По запросу ничего не найдено.",
+                "No programs match this filter.",
+            ),
+        );
         return;
     }
 
@@ -271,7 +299,7 @@ fn list(ui: &mut Ui, state: &mut UninstallState) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for index in indices {
-                let entry = &state.entries[index];
+                let entry = &rows[index];
                 let action = program_row(ui, entry, index);
                 if action != ProgramRowAction::None {
                     clicked = Some((index, action));
@@ -717,5 +745,63 @@ mod dialog_layout_tests {
             Some(command.as_str())
         );
         assert!(state.last_launched.is_none());
+    }
+}
+
+#[cfg(test)]
+mod source_status_tests {
+    use super::*;
+    use crate::core::{
+        source_list::SourceList,
+        uninstall::{PreparedUninstall, ProgramSource},
+    };
+    #[test]
+    fn filter_miss_is_not_a_failed_source_and_stale_review_cannot_launch() {
+        let visible = ProgramEntry {
+            display_name: "Fixture App".into(),
+            publisher: "Fixture Author".into(),
+            version: "1".into(),
+            size_kb: 0,
+            source: ProgramSource::CurrentUser,
+            command: None,
+            command_display: String::new(),
+            quiet: false,
+            key_display: "mock".into(),
+            install_location: None,
+            registration: None,
+        };
+        let mut state = UninstallState::new();
+        state.source = SourceList::Ready(vec![visible.clone()]);
+        state.query = "absent-publisher".into();
+        let miss = |s: &str| {
+            s.contains("No programs match this filter")
+                || s.contains("По запросу ничего не найдено")
+        };
+        let labels = crate::ui::painted_labels(|ui| {
+            summary(ui, &mut state);
+            list(ui, &mut state);
+        });
+        assert!(miss(&labels));
+        state.source = SourceList::Failed("program-reader-denied-fixture".into());
+        let labels = crate::ui::painted_labels(|ui| {
+            summary(ui, &mut state);
+            list(ui, &mut state);
+        });
+        assert!(labels.contains("program-reader-denied-fixture"));
+        assert!(!miss(&labels) && !labels.contains("Fixture App"));
+        state.request_uninstall(0);
+        assert!(state.pending_uninstall.is_none());
+        state.pending_uninstall = Some(PreparedUninstall::fixture(
+            visible,
+            "unrunnable fixture".into(),
+        ));
+        state.confirm_uninstall();
+        assert!(state.pending_uninstall.is_none() && state.last_launched.is_none());
+        assert!(
+            state.message.as_ref().is_some_and(|msg| msg.is_error
+                && (msg.text.contains("Список программ изменился")
+                    || msg.text.contains("The program list changed"))),
+            "stale-source guard must reject before calling the launcher or capturing a snapshot"
+        );
     }
 }

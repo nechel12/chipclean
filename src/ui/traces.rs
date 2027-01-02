@@ -101,7 +101,7 @@ fn summary(ui: &mut Ui, state: &mut TracesState) {
                     ui.add_space(2.0);
                     status_line(ui, state);
 
-                    if let Some(message) = &state.message {
+                    for message in [&state.mutation_message, &state.message].into_iter().flatten() {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(&message.text)
@@ -227,9 +227,19 @@ fn status_line(ui: &mut Ui, state: &TracesState) {
     match &state.scan {
         TraceScanState::Idle => {
             ui.label(
-                RichText::new("Проверка ещё не запускалась")
-                    .font(font(10.5))
-                    .color(TEXT_DIM),
+                RichText::new(if state.refresh_deferred() {
+                    crate::i18n::tr(
+                        "Требуется новая проверка после операции",
+                        "A new scan is required after the operation",
+                    )
+                } else {
+                    crate::i18n::tr(
+                        "Нет текущего результата проверки",
+                        "No current scan results",
+                    )
+                })
+                .font(font(10.5))
+                .color(TEXT_DIM),
             );
         }
         TraceScanState::Scanning {
