@@ -190,11 +190,7 @@ impl ChipCleanApp {
                 self.rollback.is_busy(),
                 self.rollback.pending.is_some(),
             ),
-            (
-                Page::Privacy,
-                self.privacy.is_scanning() || self.privacy.is_cleaning(),
-                self.privacy.pending_clean,
-            ),
+            (Page::Privacy, self.privacy.is_scanning(), false),
             (
                 Page::Community,
                 self.community.busy(),
@@ -301,7 +297,6 @@ impl eframe::App for ChipCleanApp {
         self.snapshots.poll();
         self.rollback.poll();
         self.privacy.poll_scan();
-        self.privacy.poll_clean();
         self.community.poll_scan();
         self.community.poll_clean();
         self.community.poll_update();
@@ -334,7 +329,6 @@ impl eframe::App for ChipCleanApp {
             || self.snapshots.is_busy()
             || self.rollback.is_busy()
             || self.privacy.is_scanning()
-            || self.privacy.is_cleaning()
             || self.community.is_scanning()
             || self.community.is_cleaning()
             || self.startup.has_active_jobs()

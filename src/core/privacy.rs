@@ -10,12 +10,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OpenFlags};
-use serde_json::json;
 use walkdir::WalkDir;
 
 use crate::core::{
     community::rules::{FileExclusion, Masks},
-    journal::Journal,
     registry_editor::{EditorHive, full_path},
     safety::{self, Risk, expand_env},
 };
@@ -59,6 +57,7 @@ pub struct DataTarget {
 pub(crate) const FIREFOX_MANUAL: &str = "История Firefox не изменяется. В Firefox нажмите Ctrl+Shift+Delete и выберите историю посещений; проверьте остальные флажки перед подтверждением.";
 
 pub(crate) const REGISTRY_READ_ONLY: &str = "Сейчас здесь можно только посмотреть историю реестра. ChipClean не удаляет эти записи или разделы.";
+pub(crate) const PERSONAL_SCAN_ONLY: &str = "Здесь личные данные доступны только для просмотра.";
 impl DataTarget {
     pub(crate) fn read_only_reason(&self) -> Option<&'static str> {
         if !self.registry.is_empty() {
@@ -66,10 +65,11 @@ impl DataTarget {
         } else if !self.history.is_empty() {
             Some(FIREFOX_MANUAL)
         } else {
-            None
+            Some(PERSONAL_SCAN_ONLY)
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn supports_cleanup(&self) -> bool {
         self.read_only_reason().is_none()
     }
@@ -419,77 +419,18 @@ pub fn scan_target(target: &DataTarget) -> TargetScan {
     scan
 }
 
+/// Legacy catalogue entries are diagnostics only. A forged id/selected flag or
+/// changes to a downloaded catalogue can never enable arbitrary path deletion.
 pub fn clean_target(target: &DataTarget) -> CleanReport {
-    if !super::community_state::CAN_APPLY_RULES && target.id.starts_with("winapp2-") {
-        return CleanReport {
-            errors: vec!["Очистка базы сообщества временно отключена: только проверка.".into()],
-            ..Default::default()
-        };
+    CleanReport {
+        errors: vec![
+            target
+                .read_only_reason()
+                .unwrap_or(PERSONAL_SCAN_ONLY)
+                .into(),
+        ],
+        ..Default::default()
     }
-    if let Some(reason) = target.read_only_reason() {
-        return CleanReport {
-            errors: vec![reason.into()],
-            ..Default::default()
-        };
-    }
-    let mut report = CleanReport::default();
-    let mut seen = HashSet::new();
-    for spec in &target.files {
-        if safety::classify_file_pattern(&spec.pattern) == Risk::Blocked {
-            report
-                .errors
-                .push(format!("{}: защищённый путь пропущен", spec.pattern));
-            continue;
-        }
-        match collect_files(target, spec) {
-            Ok(files) => {
-                for (path, size) in files {
-                    if !seen.insert(path.clone()) {
-                        continue;
-                    }
-                    if safety::classify_file(&path) == Risk::Blocked {
-                        report
-                            .errors
-                            .push(format!("{}: защищённый путь пропущен", path.display()));
-                        continue;
-                    }
-                    let Ok(meta) = fs::symlink_metadata(&path) else {
-                        report
-                            .errors
-                            .push(format!("{}: нет доступа", path.display()));
-                        continue;
-                    };
-                    if !meta.file_type().is_file() {
-                        continue;
-                    }
-                    match fs::remove_file(&path) {
-                        Ok(()) => {
-                            report.files += 1;
-                            report.bytes += size;
-                        }
-                        Err(err) => report.errors.push(format!("{}: {err}", path.display())),
-                    }
-                }
-            }
-            Err(err) => report.errors.push(err.to_string()),
-        }
-    }
-
-    if let Some(err) = journal(json!({
-        "ts": chrono::Utc::now().to_rfc3339(),
-        "event": "privacy_clean",
-        "target": target.id,
-        "files": report.files,
-        "bytes": report.bytes,
-        "history": report.history,
-        "registry": report.registry,
-        "errors": report.errors.len(),
-    })) {
-        report
-            .errors
-            .push(format!("не удалось записать журнал: {err}"));
-    }
-    report
 }
 
 pub fn expand_pattern(pattern: &str) -> Vec<PathBuf> {
@@ -981,23 +922,6 @@ fn target(
     }
 }
 
-fn journal(event: serde_json::Value) -> Option<String> {
-    match Journal::open() {
-        Ok(mut journal) => journal
-            .record(event)
-            .and_then(|()| journal.flush())
-            .err()
-            .map(|err| {
-                tracing::warn!(%err, "failed to write privacy journal event");
-                err.to_string()
-            }),
-        Err(err) => {
-            tracing::warn!(%err, "failed to open operations journal");
-            Some(err.to_string())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1063,6 +987,30 @@ mod tests {
         fs::write(&side, b"fixture marker").unwrap();
         assert!(count_visits(&path).is_err());
         assert_eq!(fs::read(&side).unwrap(), b"fixture marker");
+    }
+
+    #[test]
+    fn arbitrary_file_only_catalogue_entry_cannot_enable_deletion_or_journal() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("private.tmp");
+        fs::write(&p, b"keep").unwrap();
+        for id in ["recent", "jumplists", "not-a-community-id", "winapp2-test"] {
+            let t = target(
+                id,
+                "fixture",
+                "",
+                "",
+                true,
+                None,
+                vec![file(p.to_str().unwrap(), false)],
+                vec![],
+            );
+            let r = clean_target(&t);
+            assert_eq!(r.errors, [PERSONAL_SCAN_ONLY]);
+            assert_eq!(r.files, 0);
+            assert_eq!(r.bytes, 0);
+            assert_eq!(fs::read(&p).unwrap(), b"keep");
+        }
     }
 
     #[test]

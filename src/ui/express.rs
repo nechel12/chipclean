@@ -262,7 +262,6 @@ pub fn show(
     let busy = cleanup.is_scanning()
         || cleanup.is_cleaning()
         || privacy.is_scanning()
-        || privacy.is_cleaning()
         || startup.has_active_jobs()
         || startup.pending.is_some()
         || tweaks.busy;
@@ -379,9 +378,7 @@ fn card_privacy(ui: &mut Ui, privacy: &PrivacyState) -> bool {
     let (bytes, files) = privacy.scans.values().fold((0u64, 0u64), |(b, f), scan| {
         (b + scan.bytes, f + scan.files)
     });
-    let status = if privacy.is_cleaning() {
-        tr("Идёт очистка…", "Cleaning…")
-    } else if privacy.is_scanning() {
+    let status = if privacy.is_scanning() {
         tr("Идёт сканирование…", "Scanning…")
     } else if privacy.scans.is_empty() {
         tr("Нет результатов сканирования", "No scan results")
