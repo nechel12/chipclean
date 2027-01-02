@@ -217,7 +217,16 @@ impl SnapshotState {
         ));
     }
 
+    pub fn can_cancel(&self) -> bool {
+        matches!(self.busy, Some(Busy::Create | Busy::Compare))
+    }
+
     pub fn cancel(&mut self) {
+        // Restoration has already accepted the write operation. Its worker
+        // does not support cancellation; never send a misleading request.
+        if !self.can_cancel() {
+            return;
+        }
         if let Some(job) = &self.job {
             job.cancel();
             if self.busy == Some(Busy::Compare) {
@@ -739,5 +748,33 @@ mod comparison_outcome_tests {
         state.compare_with(|_| panic!("no snapshot selected"));
         assert!(!state.is_busy() && state.diff.is_none());
         assert!(state.message.as_ref().is_some_and(|m| m.is_error));
+    }
+
+    #[test]
+    fn cancellation_control_only_signals_supported_snapshot_operations() {
+        assert!(!SnapshotState::new().can_cancel());
+        for kind in [Busy::Create, Busy::Compare, Busy::Restore] {
+            let mut state = SnapshotState::new();
+            let (release, wait) = mpsc::channel();
+            let (report, seen) = mpsc::channel();
+            state.busy = Some(kind);
+            state.job = Some(Job::spawn("inert-snapshot-cancel", move |cancel, _| {
+                wait.recv_timeout(Duration::from_secs(8)).unwrap();
+                report
+                    .send(cancel.load(std::sync::atomic::Ordering::Relaxed))
+                    .unwrap();
+            }));
+            let supported = kind != Busy::Restore;
+            assert_eq!(state.can_cancel(), supported);
+            state.cancel();
+            assert!(state.is_busy());
+            assert_eq!(state.job.as_ref().unwrap().cancel_requested(), supported);
+            release.send(()).unwrap();
+            assert_eq!(
+                seen.recv_timeout(Duration::from_secs(5)).unwrap(),
+                supported
+            );
+            state.job.take().unwrap().finish();
+        }
     }
 }
