@@ -60,6 +60,8 @@ pub struct TracesState {
     pub pending_action: Option<TraceAction>,
     pub confirm_ack: bool,
     pub message: Option<Message>,
+    pub mutation_message: Option<Message>,
+    refresh_pending: bool,
     pub focus_program: Option<String>,
     loaded: bool,
     mutations_enabled: bool,
@@ -89,6 +91,8 @@ impl TracesState {
             pending_action: None,
             confirm_ack: false,
             message: None,
+            mutation_message: None,
+            refresh_pending: false,
             focus_program: None,
             loaded: false,
             mutations_enabled: !crate::win::elevation::is_elevated(),
@@ -111,6 +115,7 @@ impl TracesState {
             return;
         }
 
+        self.refresh_pending = false;
         self.entries.clear();
         self.selected_rows.clear();
         self.scanned_categories = self.selected.clone();
@@ -206,6 +211,7 @@ impl TracesState {
 
     pub fn can_process(&self) -> bool {
         self.mutations_enabled()
+            && !self.refresh_pending
             && self.focus_program.is_none()
             && matches!(
                 self.scan,
@@ -279,6 +285,7 @@ impl TracesState {
 
         self.pending_action = None;
         self.confirm_ack = false;
+        self.mutation_message = None;
         self.mutation_job = Some(Job::spawn(
             "chipclean-traces-mutation",
             move |_cancel, tx| {
@@ -302,13 +309,18 @@ impl TracesState {
     }
 
     pub fn restore(&mut self, index: usize) {
-        if !self.mutations_enabled() || self.focus_program.is_some() || self.is_mutating() {
+        if !self.mutations_enabled()
+            || self.refresh_pending
+            || self.focus_program.is_some()
+            || self.is_mutating()
+        {
             return;
         }
         let Some(entry) = self.quarantined.get(index).cloned() else {
             return;
         };
 
+        self.mutation_message = None;
         self.mutation_job = Some(Job::spawn(
             "chipclean-traces-restore",
             move |_cancel, tx| {
@@ -325,31 +337,65 @@ impl TracesState {
         self.mutation_job.is_some()
     }
 
-    pub fn poll_mutation(&mut self) {
+    pub fn poll_mutation(&mut self, allow_followup: bool) {
+        self.poll_mutation_with(allow_followup, Self::start_scan);
+    }
+
+    fn poll_mutation_with(&mut self, allow_followup: bool, refresh: impl FnOnce(&mut Self)) {
         let (events, disconnected) = job::drain(&self.mutation_job);
         let mut finished = false;
         for event in events {
             finished = true;
             match event {
                 TraceMutationEvent::Done { text, is_error } => {
-                    self.message = Some(Message { text, is_error });
+                    self.mutation_message = Some(Message { text, is_error });
                 }
             }
         }
 
-        if !finished && !disconnected {
-            return;
+        if finished || disconnected {
+            if let Some(mut job) = self.mutation_job.take() {
+                job.finish();
+            }
+            if !finished {
+                self.mutation_message = Some(Message {
+                    text: "Операция прервана: поток завершился неожиданно.".to_owned(),
+                    is_error: true,
+                });
+            }
+            // Every attempted mutation (including a partial failure) consumes
+            // the old observations. Never leave them actionable while waiting
+            // for a deferred diagnostic refresh on Stay open.
+            self.refresh_pending = true;
+            self.invalidate_consumed_results();
         }
-        if let Some(mut job) = self.mutation_job.take() {
-            job.finish();
+        if allow_followup
+            && self.refresh_pending
+            && !self.is_scanning()
+            && !self.is_mutating()
+            && !self.selected.is_empty()
+        {
+            refresh(self);
         }
-        if !finished {
-            self.message = Some(Message {
-                text: "Операция прервана: поток завершился неожиданно.".to_owned(),
-                is_error: true,
-            });
+    }
+
+    fn invalidate_consumed_results(&mut self) {
+        self.entries.clear();
+        self.selected_rows.clear();
+        self.scanned_categories.clear();
+        self.quarantined.clear();
+        self.cancel_action();
+        if self.is_scanning() {
+            // A concurrent pre-mutation scan may still be winding down. Drain
+            // it to terminal without re-installing its now-stale observations.
+            self.cancel_scan();
+        } else {
+            self.scan = TraceScanState::Idle;
         }
-        self.start_scan();
+    }
+
+    pub fn refresh_deferred(&self) -> bool {
+        self.refresh_pending
     }
 
     pub fn poll(&mut self) {
@@ -376,7 +422,9 @@ impl TracesState {
                     }
                 }
                 Ok(TraceScanEvent::CategoryFinished { entries, error, .. }) => {
-                    self.entries.extend(entries);
+                    if !self.refresh_pending {
+                        self.entries.extend(entries);
+                    }
                     if let TraceScanState::Scanning { done, .. } = &mut self.scan {
                         *done += 1;
                     }
@@ -413,6 +461,9 @@ impl TracesState {
             self.rx = None;
             if let Some(handle) = self.handle.take() {
                 let _ = handle.join();
+            }
+            if self.refresh_pending {
+                self.invalidate_consumed_results();
             }
         } else {
             self.rx = Some(rx);
@@ -478,5 +529,87 @@ mod tests {
             cancelled: true,
         };
         assert!(!state.can_process());
+    }
+    #[test]
+    fn trace_mutation_consumes_old_plan_and_defers_refresh_until_stay_open() {
+        use std::{path::PathBuf, sync::mpsc::channel};
+        let mut state = TracesState::new();
+        state.mutations_enabled = true;
+        state.scanned_categories = state.selected.clone();
+        state.selected_rows.insert(0);
+        state.pending_action = Some(TraceAction::Delete);
+        state.confirm_ack = true;
+        state.scan = TraceScanState::Done {
+            findings: 1,
+            elapsed: Duration::ZERO,
+            cancelled: false,
+        };
+        // Temporary fixture only. Mutation events and refreshes are synthetic.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old-fixture.lnk");
+        std::fs::write(&path, b"fixture").unwrap();
+        let stamp = crate::core::path_guard::GuardedPath::observe(&path)
+            .unwrap()
+            .stamp()
+            .unwrap();
+        state.entries.push(TraceEntry {
+            category: TraceCategoryId::BrokenShortcuts,
+            title: "fixture".into(),
+            detail: "".into(),
+            path,
+            stamp,
+            kind: traces::TraceKind::Shortcut {
+                target: PathBuf::from("fixture-missing.exe"),
+            },
+        });
+        assert!(state.can_process());
+        state.quarantined.push(
+            serde_json::from_value(serde_json::json!({
+                "category": "BrokenShortcuts", "title": "fixture", "detail": "",
+                "original_path": "fixture-old.lnk", "stored_path": "fixture-stored.lnk",
+                "quarantined_at": "fixture"
+            }))
+            .unwrap(),
+        );
+        let (done, ready) = channel();
+        state.mutation_job = Some(Job::spawn("inert-trace-mutation", move |_, tx| {
+            tx.send(TraceMutationEvent::Done {
+                text: "fixture partial failure".into(),
+                is_error: true,
+            })
+            .unwrap();
+            done.send(()).unwrap();
+        }));
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        state.poll_mutation_with(false, |_| panic!("refresh while holding"));
+        assert!(!state.is_mutating() && !state.can_process() && state.refresh_deferred());
+        assert!(matches!(state.scan, TraceScanState::Idle));
+        assert!(
+            state.entries.is_empty()
+                && state.selected_rows.is_empty()
+                && state.scanned_categories.is_empty()
+                && state.quarantined.is_empty()
+        );
+        assert!(state.pending_action.is_none() && !state.confirm_ack);
+        assert!(
+            state
+                .mutation_message
+                .as_ref()
+                .is_some_and(|m| m.is_error && m.text == "fixture partial failure")
+        );
+        let mut refreshed = 0;
+        state.poll_mutation_with(true, |s| {
+            refreshed += 1;
+            assert!(!s.can_process());
+            s.refresh_pending = false;
+        });
+        state.poll_mutation_with(true, |_| panic!("refresh repeated"));
+        assert_eq!(refreshed, 1);
+        assert!(
+            state
+                .mutation_message
+                .as_ref()
+                .is_some_and(|m| m.is_error && m.text == "fixture partial failure")
+        );
     }
 }

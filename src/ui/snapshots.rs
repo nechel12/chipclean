@@ -379,6 +379,9 @@ fn diff_card(ui: &mut Ui, state: &mut SnapshotState) {
     let Some(diff) = state.diff.clone() else {
         return;
     };
+    let lang = i18n::current();
+    let incomplete = diff.truncated || diff.lists_truncated;
+    let (stats, sections) = comparison_labels(lang, diff.truncated);
     Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
@@ -387,7 +390,11 @@ fn diff_card(ui: &mut Ui, state: &mut SnapshotState) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(tr("Изменения после снимка", "Changes since snapshot"))
+                    RichText::new(if diff.truncated {
+                        lang.pick("Возможные изменения после снимка", "Possible changes since snapshot")
+                    } else {
+                        lang.pick("Изменения после снимка", "Changes since snapshot")
+                    })
                         .font(font_semibold(13.0))
                         .color(TEXT),
                 );
@@ -399,100 +406,140 @@ fn diff_card(ui: &mut Ui, state: &mut SnapshotState) {
             });
             if diff.is_empty() {
                 ui.add_space(8.0);
-                let (message, color) =
-                    empty_comparison_copy(i18n::current(), diff.truncated || diff.lists_truncated);
+                let (message, color) = empty_comparison_copy(lang, incomplete);
                 ui.label(RichText::new(message).font(font(10.5)).color(color));
                 return;
             }
 
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                diff_stat(
-                    ui,
-                    tr("Разделы +", "Keys +"),
-                    diff.added_keys.len(),
-                    SUCCESS,
-                );
-                diff_stat(
-                    ui,
-                    tr("Разделы −", "Keys −"),
-                    diff.removed_keys.len(),
-                    ACCENT,
-                );
-                diff_stat(
-                    ui,
-                    tr("Значения +", "Values +"),
-                    diff.added_values.len(),
-                    SUCCESS,
-                );
-                diff_stat(
-                    ui,
-                    tr("Значения −", "Values −"),
-                    diff.removed_values.len(),
-                    ACCENT,
-                );
-                diff_stat(
-                    ui,
-                    tr("Изменено", "Changed"),
-                    diff.changed_values.len(),
-                    WARNING,
-                );
-            });
             if diff.truncated {
-                ui.add_space(6.0);
                 ui.label(
-                    RichText::new(tr(
-                        "Результат сравнения неполный: возможны ошибки чтения или достигнут лимит.",
-                        "The comparison is incomplete: some data may be unreadable or a limit was reached.",
+                    RichText::new(lang.pick(
+                        "Сравнение неполное. Записи в этих списках — возможные изменения: отсутствие раздела или значения в наблюдении не доказывает его удаление.",
+                        "The comparison is incomplete. These are possible changes: a key or value missing from an observation is not proof of deletion.",
                     ))
-                    .font(font(9.0))
+                    .font(font(10.0))
                     .color(WARNING),
                 );
             }
             if diff.lists_truncated {
-                ui.add_space(6.0);
                 ui.label(
-                    RichText::new(tr(
-                        "Списки изменений сокращены до 5000 в категории.",
-                        "Change lists are limited to 5,000 per category.",
+                    RichText::new(lang.pick(
+                        "Отчёт ограничен 5000 записями на категорию; показанные числа не являются полными итогами.",
+                        "The report is capped at 5,000 entries per category; these counts are not complete totals.",
                     ))
                     .font(font(9.0))
                     .color(WARNING),
                 );
             }
+            let counts = [
+                diff.added_keys.len(),
+                diff.removed_keys.len(),
+                diff.added_values.len(),
+                diff.removed_values.len(),
+                diff.changed_values.len(),
+            ];
+            let colors = [SUCCESS, ACCENT, SUCCESS, ACCENT, WARNING];
+            ui.horizontal_wrapped(|ui| {
+                for ((label, count), color) in stats.into_iter().zip(counts).zip(colors) {
+                    diff_stat(ui, label, count, comparison_color(incomplete, color));
+                }
+            });
 
             ui.add_space(8.0);
-            diff_section(
-                ui,
-                "added-keys",
-                tr("Добавленные разделы", "Added keys"),
-                &diff.added_keys,
-            );
-            diff_section(
-                ui,
-                "removed-keys",
-                tr("Удалённые разделы", "Removed keys"),
-                &diff.removed_keys,
-            );
-            diff_values_section(
-                ui,
-                "added-values",
-                tr("Добавленные значения", "Added values"),
-                &diff.added_values,
-            );
-            diff_values_section(
-                ui,
-                "removed-values",
-                tr("Удалённые значения", "Removed values"),
-                &diff.removed_values,
-            );
-            diff_values_section(
-                ui,
-                "changed-values",
-                tr("Изменённые значения", "Changed values"),
-                &diff.changed_values,
-            );
+            diff_section(ui, "added-keys", sections[0], &diff.added_keys, lang);
+            diff_section(ui, "removed-keys", sections[1], &diff.removed_keys, lang);
+            diff_values_section(ui, "added-values", sections[2], &diff.added_values, lang, incomplete);
+            diff_values_section(ui, "removed-values", sections[3], &diff.removed_values, lang, incomplete);
+            diff_values_section(ui, "changed-values", sections[4], &diff.changed_values, lang, incomplete);
         });
+}
+
+fn comparison_labels(lang: Lang, uncertain: bool) -> ([&'static str; 5], [&'static str; 5]) {
+    if uncertain {
+        (
+            lang.pick(
+                [
+                    "Разделы +?",
+                    "Разделы −?",
+                    "Значения +?",
+                    "Значения −?",
+                    "Изменено?",
+                ],
+                ["Keys +?", "Keys −?", "Values +?", "Values −?", "Changed?"],
+            ),
+            lang.pick(
+                [
+                    "Возможно добавленные разделы",
+                    "Возможно удалённые разделы",
+                    "Возможно добавленные значения",
+                    "Возможно удалённые значения",
+                    "Возможно изменённые значения",
+                ],
+                [
+                    "Possibly added keys",
+                    "Possibly removed keys",
+                    "Possibly added values",
+                    "Possibly removed values",
+                    "Possibly changed values",
+                ],
+            ),
+        )
+    } else {
+        (
+            lang.pick(
+                [
+                    "Разделы +",
+                    "Разделы −",
+                    "Значения +",
+                    "Значения −",
+                    "Изменено",
+                ],
+                ["Keys +", "Keys −", "Values +", "Values −", "Changed"],
+            ),
+            lang.pick(
+                [
+                    "Добавленные разделы",
+                    "Удалённые разделы",
+                    "Добавленные значения",
+                    "Удалённые значения",
+                    "Изменённые значения",
+                ],
+                [
+                    "Added keys",
+                    "Removed keys",
+                    "Added values",
+                    "Removed values",
+                    "Changed values",
+                ],
+            ),
+        )
+    }
+}
+
+fn comparison_color(incomplete: bool, normal: Color32) -> Color32 {
+    if incomplete { WARNING } else { normal }
+}
+
+const KEY_DISPLAY_LIMIT: usize = 500;
+const VALUE_DISPLAY_LIMIT: usize = 400;
+
+// The backend count and the number of rows displayed are different. Keep
+// both visible even while the list is collapsed.
+fn comparison_list_caption(
+    lang: Lang,
+    title: &str,
+    recorded: usize,
+    display_limit: usize,
+) -> String {
+    if recorded > display_limit {
+        match lang {
+            Lang::Ru => format!("{title} · показано {display_limit} из {recorded}"),
+            Lang::En => format!("{title} · showing {display_limit} of {recorded}"),
+        }
+    } else {
+        format!("{title} · {recorded}")
+    }
 }
 
 fn empty_comparison_copy(lang: Lang, incomplete: bool) -> (&'static str, Color32) {
@@ -527,26 +574,31 @@ fn diff_stat(ui: &mut Ui, label: &str, count: usize, color: Color32) {
     ui.add_space(18.0);
 }
 
-fn diff_section(ui: &mut Ui, id: &str, title: &str, items: &[String]) {
+fn diff_section(ui: &mut Ui, id: &str, title: &str, items: &[String], lang: Lang) {
     if items.is_empty() {
         return;
     }
-    egui::CollapsingHeader::new(format!("{title} · {}", items.len()))
-        .id_salt(id)
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(format!("{id}-list"))
-                .max_height(150.0)
-                .show(ui, |ui| {
-                    for item in items.iter().take(500) {
-                        ui.label(
-                            RichText::new(item)
-                                .font(FontId::new(8.5, FontFamily::Monospace))
-                                .color(TEXT_MUTED),
-                        );
-                    }
-                });
-        });
+    egui::CollapsingHeader::new(comparison_list_caption(
+        lang,
+        title,
+        items.len(),
+        KEY_DISPLAY_LIMIT,
+    ))
+    .id_salt(id)
+    .show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(format!("{id}-list"))
+            .max_height(150.0)
+            .show(ui, |ui| {
+                for item in items.iter().take(KEY_DISPLAY_LIMIT) {
+                    ui.label(
+                        RichText::new(item)
+                            .font(FontId::new(8.5, FontFamily::Monospace))
+                            .color(TEXT_MUTED),
+                    );
+                }
+            });
+    });
 }
 
 fn diff_values_section(
@@ -554,57 +606,64 @@ fn diff_values_section(
     id: &str,
     title: &str,
     items: &[crate::core::registry_snapshots::ValueDiff],
+    lang: Lang,
+    incomplete: bool,
 ) {
     if items.is_empty() {
         return;
     }
-    egui::CollapsingHeader::new(format!("{title} · {}", items.len()))
-        .id_salt(id)
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(format!("{id}-list"))
-                .max_height(180.0)
-                .show(ui, |ui| {
-                    for item in items.iter().take(400) {
+    egui::CollapsingHeader::new(comparison_list_caption(
+        lang,
+        title,
+        items.len(),
+        VALUE_DISPLAY_LIMIT,
+    ))
+    .id_salt(id)
+    .show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(format!("{id}-list"))
+            .max_height(180.0)
+            .show(ui, |ui| {
+                for item in items.iter().take(VALUE_DISPLAY_LIMIT) {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}\\{}",
+                            item.path,
+                            if item.name.is_empty() {
+                                tr("(По умолчанию)", "(Default)")
+                            } else {
+                                &item.name
+                            }
+                        ))
+                        .font(FontId::new(8.5, FontFamily::Monospace))
+                        .color(TEXT),
+                    );
+                    if let Some(before) = &item.before {
                         ui.label(
-                            RichText::new(format!(
-                                "{}\\{}",
-                                item.path,
-                                if item.name.is_empty() {
-                                    tr("(По умолчанию)", "(Default)")
-                                } else {
-                                    &item.name
-                                }
+                            RichText::new(crate::trf!(
+                                "было: {}",
+                                "before: {}",
+                                value_preview(before)
                             ))
-                            .font(FontId::new(8.5, FontFamily::Monospace))
-                            .color(TEXT),
+                            .font(font(8.0))
+                            .color(TEXT_DIM),
                         );
-                        if let Some(before) = &item.before {
-                            ui.label(
-                                RichText::new(crate::trf!(
-                                    "было: {}",
-                                    "before: {}",
-                                    value_preview(before)
-                                ))
-                                .font(font(8.0))
-                                .color(TEXT_DIM),
-                            );
-                        }
-                        if let Some(after) = &item.after {
-                            ui.label(
-                                RichText::new(crate::trf!(
-                                    "стало: {}",
-                                    "after: {}",
-                                    value_preview(after)
-                                ))
-                                .font(font(8.0))
-                                .color(SUCCESS),
-                            );
-                        }
-                        ui.add_space(3.0);
                     }
-                });
-        });
+                    if let Some(after) = &item.after {
+                        ui.label(
+                            RichText::new(crate::trf!(
+                                "стало: {}",
+                                "after: {}",
+                                value_preview(after)
+                            ))
+                            .font(font(8.0))
+                            .color(comparison_color(incomplete, SUCCESS)),
+                        );
+                    }
+                    ui.add_space(3.0);
+                }
+            });
+    });
 }
 
 fn value_preview(value: &SnapshotValue) -> String {
@@ -721,6 +780,13 @@ fn delete_modal(ctx: &egui::Context, state: &mut SnapshotState) {
     }
 }
 
+fn restore_scope_warning(lang: Lang) -> &'static str {
+    lang.pick(
+        "В существующие разделы импортируются значения, записанные в снимке. Значения, добавленные позже, не удаляются. Если нужный раздел отсутствует, восстановление отклоняется вместо создания раздела. Перед импортом создаются страховые .reg-копии.",
+        "Values recorded in the snapshot are imported into existing keys. Later-added values are not deleted. If a required key is missing, restoration is refused rather than recreating the key. Safety .reg backups are created before import.",
+    )
+}
+
 fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
     let Some(meta) = state.pending_restore.clone() else {
         return;
@@ -742,59 +808,76 @@ fn restore_modal(ctx: &egui::Context, state: &mut SnapshotState) {
                     .color(TEXT),
             );
             ui.add_space(6.0);
-            egui::ScrollArea::vertical().id_salt("snapshot-restore-target").max_height((ctx.content_rect().height()-290.0).clamp(100.0,260.0)).show(ui,|ui|{
-                snapshot_review_target(ui,&meta);
-            ui.add_space(8.0);
-            if !meta.backup_error.as_deref().unwrap_or_default().is_empty() {
-                widgets::inline_hint(
-                    ui,
-                    ph::WARNING,
-                    &crate::trf!(
-                        "Полная копия не была создана: {}", "A full backup was not created: {}",
-                        meta.backup_error.as_deref().unwrap_or_default()
-                    ),
-                    WARNING,
-                );
-            } else {
-                for root in &meta.roots {
-                    ui.add(egui::Label::new(
-                        RichText::new(format!(
-                            "{} · {}",
-                            root_label(i18n::current(), root.label.as_str()),
-                            root.display()
-                        ))
-                        .font(FontId::new(11.0, FontFamily::Monospace))
-                        .color(TEXT_MUTED)).wrap().selectable(true));
-                }
-            }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt("snapshot-restore-target")
+                .max_height((ctx.content_rect().height() - 290.0).clamp(100.0, 260.0))
+                .show(ui, |ui| {
+                    snapshot_review_target(ui, &meta);
+                    ui.add_space(8.0);
+                    if !meta.backup_error.as_deref().unwrap_or_default().is_empty() {
+                        widgets::inline_hint(
+                            ui,
+                            ph::WARNING,
+                            &crate::trf!(
+                                "Полная копия не была создана: {}",
+                                "A full backup was not created: {}",
+                                meta.backup_error.as_deref().unwrap_or_default()
+                            ),
+                            WARNING,
+                        );
+                    } else {
+                        for root in &meta.roots {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{} · {}",
+                                        root_label(i18n::current(), root.label.as_str()),
+                                        root.display()
+                                    ))
+                                    .font(FontId::new(11.0, FontFamily::Monospace))
+                                    .color(TEXT_MUTED),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                    }
+                });
             ui.add_space(8.0);
             widgets::inline_hint(
                 ui,
                 ph::WARNING,
-                tr("Текущие значения выбранных веток будут заменены данными снимка. Перед импортом создаются страховые .reg-копии.", "Current values in the selected branches will be replaced with snapshot data. Safety .reg backups are created before import."),
+                restore_scope_warning(i18n::current()),
                 WARNING,
             );
             ui.add_space(8.0);
             widgets::confirmation_checkbox(
                 ui,
                 &mut state.restore_ack,
-                tr("Я понимаю, что реестр будет изменён", "I understand that the registry will be modified"),
+                tr(
+                    "Я понимаю, что реестр будет изменён",
+                    "I understand that the registry will be modified",
+                ),
             );
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.horizontal_wrapped(|ui| {
-if widgets::secondary_button(ui, tr("Отмена", "Cancel")).clicked() {
+                    if widgets::secondary_button(ui, tr("Отмена", "Cancel")).clicked() {
                         action = RestoreAction::Cancel;
                     }
-let ready = state.restore_ack && !state.is_busy();
-                    if widgets::primary_button(ui, tr("Восстановить", "Restore"), ph::CLOCK_COUNTER_CLOCKWISE, ready)
-                        .clicked()
+                    let ready = state.restore_ack && !state.is_busy();
+                    if widgets::primary_button(
+                        ui,
+                        tr("Восстановить", "Restore"),
+                        ph::CLOCK_COUNTER_CLOCKWISE,
+                        ready,
+                    )
+                    .clicked()
                         && ready
                     {
                         action = RestoreAction::Confirm;
                     }
-});
+                });
             });
         });
 
@@ -854,6 +937,53 @@ mod localization_tests {
             assert_eq!(complete_color, SUCCESS);
             assert_eq!(incomplete_color, WARNING);
             assert!(incomplete.contains(lang.pick("неполное", "incomplete")));
+        }
+    }
+    #[test]
+    fn incomplete_read_labels_are_uncertain_and_never_green() {
+        for lang in [Lang::Ru, Lang::En] {
+            let (stats, uncertain) = comparison_labels(lang, true);
+            let (_, complete) = comparison_labels(lang, false);
+            assert!(stats.iter().all(|label| label.ends_with('?')));
+            assert!(
+                uncertain
+                    .iter()
+                    .all(|label| label.starts_with(lang.pick("Возможно", "Possibly")))
+            );
+            assert_ne!(uncertain, complete);
+        }
+        assert_eq!(comparison_color(true, SUCCESS), WARNING);
+        assert_eq!(comparison_color(false, SUCCESS), SUCCESS);
+        assert_eq!(comparison_color(true, ACCENT), WARNING);
+    }
+
+    #[test]
+    fn display_limits_are_visible_and_distinct_from_report_counts() {
+        for lang in [Lang::Ru, Lang::En] {
+            assert_eq!(
+                comparison_list_caption(lang, "fixture", 12, KEY_DISPLAY_LIMIT),
+                "fixture · 12"
+            );
+            let keys = comparison_list_caption(lang, "fixture", 5000, KEY_DISPLAY_LIMIT);
+            let values = comparison_list_caption(lang, "fixture", 5000, VALUE_DISPLAY_LIMIT);
+            assert!(keys.contains(lang.pick("показано 500 из 5000", "showing 500 of 5000")));
+            assert!(values.contains(lang.pick("показано 400 из 5000", "showing 400 of 5000")));
+            assert_ne!(keys, values);
+        }
+    }
+
+    #[test]
+    fn restore_copy_describes_merge_not_exact_rollback() {
+        for lang in [Lang::Ru, Lang::En] {
+            let copy = restore_scope_warning(lang);
+            assert!(copy.contains(lang.pick(
+                "добавленные позже, не удаляются",
+                "Later-added values are not deleted"
+            )));
+            assert!(copy.contains(lang.pick(
+                "восстановление отклоняется вместо создания раздела",
+                "restoration is refused rather than recreating the key"
+            )));
         }
     }
 }

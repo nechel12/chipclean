@@ -70,7 +70,7 @@ fn guide_html(lang: Lang) -> String {
                 ),
                 (
                     "Твики",
-                    "Просмотр настроек Windows. Изменяйте только поддерживаемые и проверенные параметры.",
+                    "Текущий устаревший каталог доступен только для просмотра. Изменение настроек отключено; старые резервные копии сохранены.",
                 ),
                 (
                     "Фоновая очистка",
@@ -123,7 +123,7 @@ fn guide_html(lang: Lang) -> String {
                 ),
                 (
                     "Tweaks",
-                    "Inspect Windows settings. Change only supported, reviewed parameters.",
+                    "The current legacy catalogue is read-only. Settings cannot be changed here; existing backups are preserved.",
                 ),
                 (
                     "Background Cleanup",
@@ -234,12 +234,14 @@ mod tests {
                     "История Firefox и записи реестра здесь доступны только для просмотра",
                     "исходные права разделов",
                     "без интерактивного подтверждения",
+                    "устаревший каталог доступен только для просмотра",
                 ],
                 [
                     "read-only in the administrator window",
                     "Firefox history and registry records are read-only here",
                     "original registry key permissions",
                     "without an interactive confirmation",
+                    "legacy catalogue is read-only",
                 ],
             ) {
                 assert!(html.contains(required), "Missing restriction: {required}");
