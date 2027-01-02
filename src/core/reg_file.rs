@@ -199,6 +199,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_origin_uses_whole_markers_directory_components_and_numbered_reg_names() {
+        use std::path::Path;
+
+        let marker = CLEANUP_BACKUP_MARKER.to_ascii_uppercase();
+        assert!(cleanup_candidate_text(&format!(
+            "REGEDIT4\r\n  {marker}\t\r\n"
+        )));
+        assert!(!cleanup_candidate_text(&format!("; Note: {marker}")));
+        assert!(!cleanup_candidate_text(&format!("{marker}-extra")));
+        assert!(cleanup_candidate_path(Path::new(
+            r"C:\backup\ReGiStRy-2027\nested\copy.reg"
+        )));
+        assert!(!cleanup_candidate_path(Path::new(
+            r"C:\backup\not-registry-fixture\copy.reg"
+        )));
+        assert!(!cleanup_candidate_path(Path::new(
+            r"C:\backup\registry-copy.reg"
+        )));
+        for name in ["001-name.reg", "0001-old-name.REG"] {
+            assert!(legacy_cleanup_filename(Path::new(name)), "{name}");
+        }
+        for name in [
+            "01-name.reg",
+            "001-.reg",
+            "00A-name.reg",
+            "００１-name.reg",
+            "001-a.reg.bak",
+        ] {
+            assert!(!legacy_cleanup_filename(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn strict_decoder_preserves_non_bmp_text_and_rejects_malformed_bom_payloads() {
+        // U+1F680 is a surrogate pair; explicitly encoded independent fixtures.
+        let be = [0xfe, 0xff, 0x00, 0x41, 0xd8, 0x3d, 0xde, 0x80];
+        let le = [0xff, 0xfe, 0x41, 0x00, 0x3d, 0xd8, 0x80, 0xde];
+        for data in [&be[..], &le, b"\xef\xbb\xbfA\xf0\x9f\x9a\x80"] {
+            assert_eq!(decode_text_checked(data).unwrap(), "A🚀");
+        }
+        for data in [
+            &[0xfe, 0xff, 0x00][..],
+            &[0xff, 0xfe, 0x3d, 0xd8],
+            &[0xfe, 0xff, 0xde, 0x80],
+            &[0xef, 0xbb, 0xbf, 0xff],
+        ] {
+            assert!(decode_text_checked(data).is_err(), "{data:x?}");
+        }
+    }
+
+    #[test]
     fn parses_supported_hives() {
         assert_eq!(
             parse_key_path(r"HKEY_CURRENT_USER\Software\A"),
