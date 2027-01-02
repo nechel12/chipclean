@@ -59,6 +59,13 @@ pub(crate) struct FileStamp {
     attrs: u32,
 }
 
+impl FileStamp {
+    /// FILE_BASIC_INFO creation, last write and metadata change, as NT FILETIME ticks.
+    pub(crate) fn basic_times(self) -> [i64; 3] {
+        [self.created, self.modified, self.changed]
+    }
+}
+
 /// A successful disposition call may still leave a delete-pending name or
 /// an object held by a reader. Report only a confirmed old-name removal.
 #[derive(Debug)]
@@ -367,13 +374,32 @@ impl GuardedPath {
         expected: FileIdentity,
         leaf_name: &std::ffi::OsStr,
     ) -> io::Result<RemovalOutcome> {
+        self.remove_and_confirm_absence_checked(directory, expected, leaf_name, |_| Ok(()))
+    }
+
+    fn remove_and_confirm_absence_checked(
+        self,
+        directory: bool,
+        expected: FileIdentity,
+        leaf_name: &std::ffi::OsStr,
+        validate: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<RemovalOutcome> {
         let parent = self.parent_guard()?;
-        self.remove(directory, expected)?;
+        self.remove_checked(directory, expected, validate)?;
         drop(self);
         Ok(confirm_old_name_absence(&parent, leaf_name, expected))
     }
 
     pub(crate) fn remove(&self, directory: bool, expected: FileIdentity) -> io::Result<()> {
+        self.remove_checked(directory, expected, |_| Ok(()))
+    }
+
+    fn remove_checked(
+        &self,
+        directory: bool,
+        expected: FileIdentity,
+        validate: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         let metadata = self.metadata()?;
         if self.identity()? != expected
             || is_reparse(&metadata)
@@ -381,6 +407,9 @@ impl GuardedPath {
         {
             return Err(io::Error::other("Объект изменился после проверки"));
         }
+        // The extra predicate sees the actual held DELETE object. No further
+        // path or object queries are needed before issuing disposition.
+        validate(self)?;
         let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
         unsafe {
             SetFileInformationByHandle(
@@ -813,6 +842,26 @@ pub(crate) fn delete_file_scoped(
     expected: FileStamp,
     scope: Option<FileIdentity>,
 ) -> io::Result<()> {
+    delete_file_scoped_with(path, expected, scope, None)
+}
+
+/// The supplied predicate runs on a freshly verified held stamp immediately
+/// before disposition. It may veto the removal, e.g. if wall time rolled back.
+pub(crate) fn delete_file_scoped_checked(
+    path: &Path,
+    expected: FileStamp,
+    scope: Option<FileIdentity>,
+    validate: impl Fn(FileStamp) -> io::Result<()>,
+) -> io::Result<()> {
+    delete_file_scoped_with(path, expected, scope, Some(&validate))
+}
+
+fn delete_file_scoped_with(
+    path: &Path,
+    expected: FileStamp,
+    scope: Option<FileIdentity>,
+    validate: Option<&dyn Fn(FileStamp) -> io::Result<()>>,
+) -> io::Result<()> {
     let name = path.file_name().ok_or_else(invalid_path)?;
     let parent = GuardedPath::pin(path.parent().ok_or_else(invalid_path)?)?;
     // A catalog entry can designate either a directory tree or one file.
@@ -854,7 +903,19 @@ pub(crate) fn delete_file_scoped(
             ));
         }
     }
-    match file.remove_and_confirm_absence(false, expected.identity, name)? {
+    let removal = match validate {
+        Some(check) => {
+            file.remove_and_confirm_absence_checked(false, expected.identity, name, |held| {
+                let actual = held.stamp()?;
+                if actual != expected {
+                    return Err(io::Error::other("Файл изменился после проверки"));
+                }
+                check(actual)
+            })
+        }
+        None => file.remove_and_confirm_absence(false, expected.identity, name),
+    }?;
+    match removal {
         RemovalOutcome::Confirmed => Ok(()),
         RemovalOutcome::Unconfirmed(err) => Err(io::Error::other(format!(
             "Удаление запрошено, но отсутствие файла не подтверждено: {err}"

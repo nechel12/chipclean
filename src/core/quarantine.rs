@@ -1,3 +1,4 @@
+#[cfg(test)]
 use anyhow::{Result, bail};
 use std::sync::{Mutex, MutexGuard};
 
@@ -6,14 +7,6 @@ static MUTATION_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn lock_mutations() -> MutexGuard<'static, ()> {
     MUTATION_LOCK.lock().unwrap_or_else(|err| err.into_inner())
-}
-
-/// A live recursive deletion is not an approved quarantine snapshot. Keep all
-/// contents and indexes intact until the indexed, immutable purge plan exists.
-pub fn purge() -> Result<()> {
-    bail!(
-        "Очистка карантина временно недоступна: требуется подтверждённый список объектов. Записи сохранены."
-    )
 }
 
 #[cfg(test)]
@@ -76,7 +69,6 @@ mod tests {
         assert_eq!(stats.files, 2);
         assert_eq!(stats.bytes, 10);
 
-        assert!(purge().is_err());
         assert_eq!(fs::read(quarantine.join("a.tmp")).unwrap(), b"1234");
         assert_eq!(fs::read(nested.join("b.tmp")).unwrap(), b"123456");
     }
@@ -92,7 +84,6 @@ mod tests {
         let result = stats_in(std::slice::from_ref(&link));
         assert!(result.errors > 0);
         assert_eq!(result.files, 0);
-        assert!(purge().is_err());
         assert_eq!(fs::read(outside.join("keep")).unwrap(), b"keep");
         fs::remove_dir(&link).unwrap();
     }
