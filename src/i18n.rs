@@ -3,6 +3,8 @@
 //! Язык хранится в настройках (`Settings.lang`) и устанавливается при старте
 //! через `set_lang_force`. Все UI-строки читают текущий язык через `current()`.
 
+use std::borrow::Cow;
+
 use crate::app::Page;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +78,73 @@ macro_rules! trf {
             $crate::i18n::Lang::En => format!($en $(, $arg)*),
         }
     };
+}
+
+/// An owned or static pair of user-facing messages. Store the pair rather
+/// than a string picked by the worker's language at the time of an event.
+/// This is presentation data only: never use it for IDs, paths, or lookups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalizedCopy {
+    ru: Cow<'static, str>,
+    en: Cow<'static, str>,
+}
+
+impl LocalizedCopy {
+    pub(crate) fn new(ru: impl Into<Cow<'static, str>>, en: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            ru: ru.into(),
+            en: en.into(),
+        }
+    }
+
+    pub(crate) fn in_lang(&self, lang: Lang) -> &str {
+        lang.pick(self.ru.as_ref(), self.en.as_ref())
+    }
+}
+
+/// A warning describes an actual limited or incomplete result, not success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageTone {
+    Success,
+    Warning,
+    Error,
+}
+
+/// Ephemeral feedback: stable user-facing copy plus optional verbatim
+/// technical detail. The display layer chooses the active language each
+/// time; details are preserved as supplied, not translated or parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UiMessage {
+    copy: LocalizedCopy,
+    tone: MessageTone,
+    technical_detail: Option<String>,
+}
+
+impl UiMessage {
+    pub(crate) fn new(tone: MessageTone, copy: LocalizedCopy) -> Self {
+        Self {
+            copy,
+            tone,
+            technical_detail: None,
+        }
+    }
+
+    pub(crate) fn with_technical_detail(mut self, detail: impl Into<String>) -> Self {
+        self.technical_detail = Some(detail.into());
+        self
+    }
+
+    pub(crate) fn text(&self, lang: Lang) -> &str {
+        self.copy.in_lang(lang)
+    }
+
+    pub(crate) fn tone(&self) -> MessageTone {
+        self.tone
+    }
+
+    pub(crate) fn technical_detail(&self) -> Option<&str> {
+        self.technical_detail.as_deref()
+    }
 }
 
 pub fn t(key: &str) -> &'static str {
@@ -316,5 +385,43 @@ mod tests {
         });
         assert!(["Файлов: 42", "Files: 42"].contains(&display.as_str()));
         assert_eq!(calls, 1);
+    }
+    #[test]
+    fn stored_message_uses_render_language_without_changing_details_or_tone() {
+        let path = r"D:\fixture\пример.reg";
+        let detail = "ERROR_ACCESS_DENIED: путь не изменён";
+        let feedback = UiMessage::new(
+            MessageTone::Warning,
+            LocalizedCopy::new(
+                format!("Проверьте файл {path}"),
+                format!("Review file {path}"),
+            ),
+        )
+        .with_technical_detail(detail);
+        // No global language mutation: this tests the same stored message
+        // rendered after an arbitrary language change.
+        for lang in [Lang::Ru, Lang::En, Lang::Ru] {
+            let text = feedback.text(lang);
+            assert_eq!(
+                text,
+                lang.pick(
+                    format!("Проверьте файл {path}"),
+                    format!("Review file {path}")
+                )
+            );
+            assert!(text.contains(path));
+            assert!(!text.contains(detail));
+            assert_eq!(feedback.technical_detail(), Some(detail));
+            assert_eq!(feedback.tone(), MessageTone::Warning);
+        }
+    }
+
+    #[test]
+    fn static_copy_does_not_invent_error_details() {
+        let message = UiMessage::new(MessageTone::Success, LocalizedCopy::new("Готово", "Done"));
+        assert_eq!(message.text(Lang::Ru), "Готово");
+        assert_eq!(message.text(Lang::En), "Done");
+        assert_eq!(message.technical_detail(), None);
+        assert_eq!(message.tone(), MessageTone::Success);
     }
 }

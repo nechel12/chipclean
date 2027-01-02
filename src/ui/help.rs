@@ -2,7 +2,7 @@ use egui::{CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 
 use crate::{
     app::Page,
-    i18n::{Lang, current, t, tr},
+    i18n::{Lang, LocalizedCopy, MessageTone, UiMessage, current, t, tr},
     theme::*,
     ui::common,
 };
@@ -98,28 +98,39 @@ pub fn show(ui: &mut Ui) {
         });
 }
 
-type GuideFeedback = (Option<std::path::PathBuf>, String, bool);
+#[derive(Clone)]
+struct GuideFeedback {
+    path: Option<std::path::PathBuf>,
+    message: UiMessage,
+}
 
 fn guide_action(ui: &mut Ui) {
     let id = egui::Id::new("help-guide-feedback");
     if ui.button(t("open_guide")).clicked() {
-        let feedback: GuideFeedback = match crate::core::guide::generate_guide() {
+        let feedback = match crate::core::guide::generate_guide() {
             Ok(guide) => guide_open_feedback(guide.open_folder()),
-            Err(err) => (
-                None,
-                crate::trf!(
-                    "Не удалось создать руководство: {}",
-                    "Could not create the guide: {}",
-                    err
-                ),
-                true,
-            ),
+            Err(err) => guide_generation_failed(err.to_string()),
         };
         ui.ctx().data_mut(|data| data.insert_temp(id, feedback));
     }
-    if let Some((path, message, error)) = ui.ctx().data(|data| data.get_temp::<GuideFeedback>(id)) {
-        ui.colored_label(if error { ERROR_TEXT } else { TEXT_MUTED }, message);
-        if let Some(path) = path {
+    if let Some(feedback) = ui.ctx().data(|data| data.get_temp::<GuideFeedback>(id)) {
+        // This is the locale at render time, not when the guide was generated.
+        let lang = current();
+        let color = match feedback.message.tone() {
+            MessageTone::Success => SUCCESS,
+            MessageTone::Warning => WARNING,
+            MessageTone::Error => ERROR_TEXT,
+        };
+        ui.colored_label(color, feedback.message.text(lang));
+        if let Some(detail) = feedback.message.technical_detail() {
+            ui.label(
+                RichText::new(lang.pick("Технические детали", "Technical details"))
+                    .font(font_semibold(10.0))
+                    .color(TEXT_MUTED),
+            );
+            ui.add(egui::Label::new(detail).wrap().selectable(true));
+        }
+        if let Some(path) = feedback.path {
             let display = path.display().to_string();
             ui.label(&display);
             if ui.button(tr("Скопировать путь", "Copy path")).clicked() {
@@ -129,26 +140,43 @@ fn guide_action(ui: &mut Ui) {
     }
 }
 
+fn guide_generation_failed(detail: String) -> GuideFeedback {
+    GuideFeedback {
+        path: None,
+        message: UiMessage::new(
+            MessageTone::Error,
+            LocalizedCopy::new(
+                "Не удалось создать руководство.",
+                "Could not create the guide.",
+            ),
+        )
+        .with_technical_detail(detail),
+    }
+}
+
 fn guide_open_feedback(result: anyhow::Result<std::path::PathBuf>) -> GuideFeedback {
     match result {
-        Ok(actual_path) => (
-            Some(actual_path),
-            tr(
-                "Руководство создано. Откройте HTML-файл в папке.",
-                "Guide created. Open the HTML file from its folder.",
-            )
-            .to_owned(),
-            false,
-        ),
-        Err(err) => (
-            None,
-            crate::trf!(
-                "Руководство записано, но передать проверенную папку Проводнику не удалось: {}",
-                "The guide was written, but its verified folder could not be opened: {}",
-                err
+        Ok(actual_path) => GuideFeedback {
+            path: Some(actual_path),
+            message: UiMessage::new(
+                MessageTone::Success,
+                LocalizedCopy::new(
+                    "Руководство создано. Откройте HTML-файл в папке.",
+                    "Guide created. Open the HTML file from its folder.",
+                ),
             ),
-            true,
-        ),
+        },
+        Err(err) => GuideFeedback {
+            path: None,
+            message: UiMessage::new(
+                MessageTone::Warning,
+                LocalizedCopy::new(
+                    "Руководство записано, но его проверенную папку не удалось открыть.",
+                    "The guide was written, but its verified folder could not be opened.",
+                ),
+            )
+            .with_technical_detail(err.to_string()),
+        },
     }
 }
 
@@ -180,10 +208,57 @@ fn card(ui: &mut Ui, title: &str, lines: &[&str]) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn failed_guide_handoff_does_not_offer_a_path_to_copy() {
-        let (path, _, is_error) = super::guide_open_feedback(Err(anyhow::anyhow!("fixture")));
-        assert!(is_error);
-        assert!(path.is_none());
+        let feedback = guide_open_feedback(Err(anyhow::anyhow!("fixture detail")));
+        assert_eq!(feedback.message.tone(), MessageTone::Warning);
+        assert!(feedback.path.is_none());
+        for lang in [Lang::Ru, Lang::En] {
+            assert!(
+                feedback
+                    .message
+                    .text(lang)
+                    .contains(lang.pick("записано", "written"))
+            );
+            assert!(!feedback.message.text(lang).contains("fixture detail"));
+            assert_eq!(feedback.message.technical_detail(), Some("fixture detail"));
+        }
+    }
+
+    #[test]
+    fn stored_guide_success_uses_current_language_and_exact_path() {
+        let path = std::path::PathBuf::from(r"D:\fixture\guide.html");
+        let feedback = guide_open_feedback(Ok(path.clone()));
+        assert_eq!(feedback.message.tone(), MessageTone::Success);
+        assert_eq!(feedback.message.technical_detail(), None);
+        for lang in [Lang::Ru, Lang::En, Lang::Ru] {
+            assert!(
+                feedback
+                    .message
+                    .text(lang)
+                    .contains(lang.pick("Руководство создано", "Guide created"))
+            );
+            assert_eq!(feedback.path.as_ref(), Some(&path));
+        }
+    }
+
+    #[test]
+    fn generation_failure_preserves_raw_detail_without_path_or_success() {
+        let detail = "ERROR_ACCESS_DENIED: путь недоступен";
+        let feedback = guide_generation_failed(detail.to_owned());
+        assert_eq!(feedback.message.tone(), MessageTone::Error);
+        assert!(feedback.path.is_none());
+        for lang in [Lang::Ru, Lang::En] {
+            assert!(
+                feedback
+                    .message
+                    .text(lang)
+                    .contains(lang.pick("Не удалось", "Could not"))
+            );
+            assert!(!feedback.message.text(lang).contains(detail));
+            assert_eq!(feedback.message.technical_detail(), Some(detail));
+        }
     }
 }
